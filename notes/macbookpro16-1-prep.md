@@ -2,21 +2,20 @@
 
 Companion to macbookpro16-1-plan.md. These are the driver designs and the stick
 additions, worked out from Linux mainline (torvalds/linux master, 2026-11-20)
-and t2linux (apple-bce-drv c7448ca, linux-t2-patches HEAD). I keep the reference
-copies locally (not in git). The amdgpu Navi 14 work is part of the Radeon
-work.
+and t2linux (apple-bce-drv c7448ca, linux-t2-patches HEAD). The reference copies
+are on the Linux workstation in ~/src/mbp16-ref (not in git). The amdgpu Navi 14 work belongs
+to the Radeon session.
 
 Nothing here is tested on a 16,1 yet; everything marked "verify" needs the
 machine.
 
 ## Status (2026-11-20 evening)
 
-Drafts in notes/macbookpro16-1/ at the time (since then in ports/applesmc
-and notes/illumos-nvme-apple-ans2). They were not in osnet-apple or
-ports/applesmc yet, so the r1 rebuilds are untouched.
+Drafts in notes/macbookpro16-1/. They are not in osnet-apple or
+ports/applesmc yet, so local_d1cf371d's r1 rebuilds are untouched.
 
 - **0014-nvme-apple-ans2-t2-quirks.patch:** against illumos-gate 586678ac,
-  142+/14-. It applies cleanly; gcc on my Linux PC against the gate headers is
+  142+/14-. It applies cleanly; gcc on the Linux workstation against the gate headers is
   clean for the stock and the patched nvme.c.
   - nvme_ans2_test.c: the CID ring and the 128-byte stride, extracted from
     the patched source. It passes, and fails on a mutated nvme_next_cid().
@@ -204,16 +203,16 @@ does not depend on it.
 
 ## 4. The OI-Apple stick for the 16,1
 
-- **Base:** the r1 ISO being built now: the MacBook's
-  exact package set from the r1 release repositories (oi-local, amix).
+- **Base:** the r1 ISO that local_d1cf371d is building now: the MacBook's
+  exact package set from the release repos ~/oi-mac-r1/{oi-local,amix}.
 - **16,1 additions:**
   - driver/storage/nvme with the ANS2 quirks (osnet-apple 0014);
   - applesmc with MMIO;
   - later t2bce, t2bce-vhci, appletb, t2audio.
 - **Delivery:** as an "r1 + 16,1" variant on the same release repos, only
   after r1 itself is finished and tested. Do not disturb r1's clean
-  rebuilds: build on the VM at nice -n 19, next to the r1
-  build.
+  rebuilds: build on the VM at nice -n 19 and coordinate with
+  local_d1cf371d.
 - **First-day essentials:**
   - all ports on the 16,1 are Thunderbolt 3 USB-C (Titan Ridge). On the
     14,3, the Alpine Ridge xHCIs attached but enumerated nothing; the stick
@@ -261,7 +260,7 @@ does not depend on it.
    automatic.
 6. **Then the BCE work begins,** with the step 2 reference logs.
 
-## Notes for the Radeon work
+## Notes for the Radeon session
 
 linux-t2-patches has:
 - 7002-SMU-Add-Lower-power-limits-to-NAVI14-Apple-macs;

@@ -1,0 +1,117 @@
+#!/bin/sh
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright 2026 isoriano1968
+#
+
+# applebce-be-update.sh: put a new applebce build into a new boot
+# environment, active for the next boot only.  The running driver holds the
+# internal keyboard (console input), so it cannot be swapped live.
+#
+#   sudo sh applebce-be-update.sh [base [debug]]
+#                                          make the BE (a clone of base,
+#                                          default the running BE), active
+#                                          for the next boot only;
+#                                          debug: bring-up logging on
+#   sudo sh applebce-be-update.sh keep     after a good boot: keep this BE
+#
+# The module is ./applebce-test/applebce next to this script, checked
+# against applebce-test/applebce.sha256.  If applebce-test/ also holds
+# appletp (the multitouch trackpad, with appletp.sha256, appletp_link.so,
+# 60-appletp-trackpad.conf, appletp-xorg, appletp-xorg.xml), it goes into
+# the BE too, with what its package would install, bound to the trackpad
+# interface instead of hid.  If the new driver hangs the Mac,
+# a power cycle boots the old BE again (beadm activate -t).
+
+PATH=/usr/sbin:/usr/bin:/sbin
+export PATH
+dir=$(cd "$(dirname "$0")" && pwd)
+mod=$dir/applebce-test/applebce
+
+[ "$(id -u)" = 0 ] || { echo "run as root: sudo sh $0 $*"; exit 1; }
+
+if [ "$1" = keep ]; then
+	cur=$(beadm list -H | awk -F';' '$3 ~ /N/ {print $1}')
+	beadm activate "$cur" && echo "BE $cur is now the default"
+	exit $?
+fi
+
+[ -f "$mod" ] || { echo "no module $mod"; exit 1; }
+want=$(cat "$mod.sha256")
+have=$(digest -a sha256 "$mod")
+[ "$want" = "$have" ] || { echo "$mod: sha256 $have, expected $want"; exit 1; }
+
+cur=${1:-$(beadm list -H | awk -F';' '$3 ~ /N/ {print $1}')}
+beadm list -H | awk -F';' '{print $1}' | grep -qx "$cur" || {
+	echo "no BE $cur"; exit 1; }
+be=$(echo "$cur" | sed 's/-bce-[0-9a-f]*$//')-bce-$(echo "$have" | cut -c1-8)
+mnt=/tmp/applebce-be.$$
+echo "BE $cur -> $be (module $have)"
+beadm create -e "$cur" "$be" || exit 1
+mkdir -p "$mnt"
+beadm mount "$be" "$mnt" || exit 1
+grep -q '^applebce ' "$mnt/etc/name_to_major" || {
+	echo "applebce is not installed in $cur (use applebce-test.sh)"
+	beadm umount "$be"; beadm destroy -F "$be"; exit 1
+}
+cp "$mod" "$mnt/kernel/drv/amd64/applebce"
+chmod 755 "$mnt/kernel/drv/amd64/applebce"
+tp=$dir/applebce-test
+if [ -f "$tp/appletp" ]; then
+	if [ "$(cat "$tp/appletp.sha256")" != "$(digest -a sha256 "$tp/appletp")" ]
+	then
+		echo "appletp: wrong sha256"
+		beadm umount "$be"; beadm destroy -F "$be"; exit 1
+	fi
+	echo "appletp $(cat "$tp/appletp.sha256")"
+	cp "$tp/appletp" "$mnt/kernel/drv/amd64/appletp"
+	chmod 755 "$mnt/kernel/drv/amd64/appletp"
+	cp "$tp/appletp_link.so" "$mnt/usr/lib/devfsadm/linkmod/"
+	mkdir -p "$mnt/usr/share/appletp"
+	cp "$tp/60-appletp-trackpad.conf" "$mnt/usr/share/appletp/"
+	cp "$tp/appletp-xorg" "$mnt/lib/svc/method/"
+	chmod 555 "$mnt/lib/svc/method/appletp-xorg"
+	mkdir -p "$mnt/lib/svc/manifest/system/input"
+	cp "$tp/appletp-xorg.xml" "$mnt/lib/svc/manifest/system/input/"
+	grep -q '^appletp ' "$mnt/etc/name_to_major" ||
+	    add_drv -b "$mnt" -n -m '* 0666 root sys' \
+	    -i '"usbif5ac,340.config1.2"' appletp
+fi
+rm -f "$mnt/etc/system.d/applebce-test"
+# a patched usbvc (ports/usbvc-v4l2) for the test, if there is one
+if [ -f "$tp/usbvc" ]; then
+	if [ "$(cat "$tp/usbvc.sha256")" != "$(digest -a sha256 "$tp/usbvc")" ]
+	then
+		echo "usbvc: wrong sha256"
+		beadm umount "$be"; beadm destroy -F "$be"; exit 1
+	fi
+	echo "usbvc $(cat "$tp/usbvc.sha256")"
+	cp "$tp/usbvc" "$mnt/kernel/drv/amd64/usbvc"
+	chmod 755 "$mnt/kernel/drv/amd64/usbvc"
+fi
+# bring-up logging for the test boot (remove the file to quiet it)
+rm -f "$mnt/etc/system.d/applebce-debug"
+if [ "$2" = debug ]; then
+	echo "set applebce:applebce_debug = 1" > \
+	    "$mnt/etc/system.d/applebce-debug"
+fi
+digest -a sha256 "$mnt/kernel/drv/amd64/applebce"
+bootadm update-archive -R "$mnt"
+beadm umount "$be"
+rmdir "$mnt"
+beadm activate -t "$be" || exit 1
+beadm list
+echo
+echo "Reboot when ready: the next boot (only) uses $be."
+echo "If it hangs, power off and on: the Mac boots its default BE again."
+echo "After a good boot: sudo sh $0 keep"

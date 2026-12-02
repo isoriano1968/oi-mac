@@ -166,15 +166,15 @@ the internal keyboard.
 - 2026-11-26: stage 1 driver written (src/applebce.c, applebce_bce.c,
   applebce_vhci.c, Makefile): engine bring-up, the VHCI queues, controller
   enable and start, port power and status, and the T2's events, all
-  logged. It builds without warnings in an OI guest on my Linux PC (gcc 14), and
+  logged. It builds without warnings in the Linux workstation's OI guest (gcc 14), and
   every undefined symbol is in unix or genunix. Not run on hardware yet.
 - Test path without sticks: the 16,1 boots the stick's amdgpu entry with
-  attach=no. A test script on the stick's data partition (OIDATA) joins
-  Wi-Fi with the urtwn dongle (from a wifi.conf I write on the stick) and
-  installs my ssh key; then files/applebce-try.sh loads and binds the
-  module over ssh.
+  attach=no. OIDATA/navi14/tests/run.sh (notes/illumos-drm-amdgpu/
+  navi14-net-run.sh) joins Wi-Fi with the urtwn dongle (the user writes
+  wifi.conf with mk-wifi-conf.sh) and installs the Linux workstation's key for jack.
+  Then files/applebce-try.sh loads and binds the module over ssh.
 - 2026-11-26 evening, first run on the 16,1 (over ssh, Wi-Fi via the
-  stick's net script):
+  stick's net script; the Mac for jack):
   - pcplusmp gives a device at most 2 MSI vectors (apic_multi_msi_max),
     and the T2 folds its message numbers onto them. So every vector runs
     both handlers (mailbox and DMA); no tunable is needed.
@@ -191,3 +191,116 @@ the internal keyboard.
 - Next: the USBA host controller (root hub, DEVICE_CREATE, ep0 control
   transfers, interrupt IN) so hubd enumerates 05ac:0340 and hid/usbkbm
   bind.
+- 2026-12-02: step 2+3 (USBA host controller) reviewed against the
+  reference drivers' behaviour and fixed before the first hardware run
+  (src/applebce_usba.c, applebce_vhci.c):
+  - firmware requests on VHC1FirmwareCommands (ENDPOINT_REQUEST_STATE,
+    ENDPOINT_SET_STATE) are answered on VHC1HostSystemEvents with param2
+    0; PORT_STATUS_CHANGE and the transfer messages get no answer (the
+    first driver answered every T2 message on the host queue of its kind);
+  - ENDPOINT_CREATE: the burst field is maxp x (transactions per
+    microframe), not the raw mult bits; no SET_STATE after create (a new
+    endpoint is active);
+  - root hub port power comes from what we switched (the T2's status has
+    no power bit); PORT_RESET carries the feature number in param2 as the
+    reference does;
+  - transfers: IN = TRANSFER_REQUEST on the host async queue, then the
+    buffer; OUT in as many parts as the T2 asks for; a control status
+    that comes before the setup completion of a no-data request ends it;
+  - abort = pause the endpoint, flush its queues, make it active again
+    (aborted completions are otherwise ignored); a T2 pause/resume request
+    pauses/flushes and later re-posts the IN buffer; endpoint 0 is reset
+    (flush, ENDPOINT_RESET, active) after a failed control transfer;
+  - applebce_debug (default 1 in this test build): every control transfer,
+    every new root port status and the first interrupt IN data go to the
+    system log.
+  Builds without warnings on oi-x7 (gcc 14, gate 586678ac1b headers);
+  every undefined symbol is in the 16,1's own unix/genunix/usba.
+- Test on the 16,1 (OI on the internal SSD): files/applebce-test.sh with
+  the module in ~/applebce-test/ (sha256 checked). Before loading it writes
+  /etc/system.d/applebce-test (exclude: drv/applebce) and updates the boot
+  archive, so a hang + reset boots without the driver. The internal SSD
+  is the T2's function 0 (nvme on pci106b,1800): a hung T2 takes the root
+  disk too, so only the user starts the test. Report in
+  ~/applebce-test.log; `sudo sh ~/applebce-test.sh unload` removes it.
+  Known gap: a port reset while a device exists on the port (only
+  usb_reset_device does that) is logged, not handled as the reference
+  does (destroy and recreate the device and its endpoints).
+- 2026-12-02 22:08, first hardware run (user): internal keyboard works,
+  trackpad gives a basic pointer in X (/dev/mouse); the user made applebce
+  permanent. All 8 T2 devices enumerate (prtusb: 8233 iBridge, 8514
+  camera -> usbvc, 8262 ALS, 8103, 0340 keyboard/trackpad, 8302/8102
+  Touch Bar, 8104).
+- Problem: the FaceTime camera's green LED stays on once the camera is
+  enumerated; cfgadm disconnect (hubd only deletes the child: DEVICE_
+  DESTROY, no port command) leaves it on. Linux gets it off through USB
+  autosuspend: uvcvideo's idle device -> port suspend -> the VHCI's
+  PORT_SUSPEND, and the T2 powers the camera down.
+  illumos's USBA has no autosuspend (usb_set_device_pwrlvl3() is a stub;
+  hubd suspends a port only when PM powers a child off, and autopm is
+  off on this desktop), so applebce does it itself (applebce_usba.c,
+  "Selective suspend"): a device with no pipe open but ep 0 and no
+  request for applebce_autosuspend_ms (2000) gets PORT_SUSPEND; the next
+  transfer (queued, resumed from the task queue) or pipe open resumes it
+  with PORT_RESUME + 20 ms recovery. hubd never sees that suspend (PSS
+  only for hubd's own SET_FEATURE(SUSPEND); the T2's suspend bits are
+  hidden). A port whose device was removed is suspended too and resumed
+  before hubd resets it. Controller/port PM commands get the reference's
+  30 s timeout. Tunables applebce_autosuspend (1), _ms (2000).
+  Devices with an open interrupt pipe (keyboard, trackpad, Touch Bar fn
+  keys) never suspend; the camera (usbvc opens only isoc pipes, for
+  streaming), the ALS and other unopened devices do.
+- The internal keyboard's LED SET_REPORT (21 09 0201, if 1) stalls, and
+  the T2 refuses ENDPOINT_RESET on ep 0 (status 2): a protocol stall now
+  only ends the request (the next setup clears it); ep 0 is reset only
+  after a timeout.
+- Test of a new build while applebce holds the console keyboard: no live
+  swap; files/applebce-be-update.sh makes a BE with the new module,
+  `beadm activate -t` (next boot only), so a hang + power cycle comes
+  back on the old BE; `... keep` after a good boot.
+- 2026-12-02, multitouch trackpad (user: only a basic mouse, no tap,
+  no two-finger right click or scroll): new driver ports/appletp.
+  - Reference (study only): t2linux 4004 hid-magicmouse T2 support. The
+    driver takes the boot-mouse interface (if 2, ep 0x83) of 05ac:0340
+    (J152F), sends SET_REPORT feature 2 = 02 01 (multitouch), and reads
+    input report 2: the 8-byte HID mouse part, a 38-byte header (click at
+    byte 31, finger count at 30), 30-byte finger records from byte 46
+    (abs X +4, abs Y +6 with Y up, touch_major +18). That is the same
+    record layout as the 14,3's SPI trackpad (bcm5974 type 4), so
+    appletp takes over atopcase_tpad.c's gesture code (tap, two-finger
+    tap/click = right, three-finger tap = middle, two-finger scroll with
+    horizontal wheels, thumb strip, jump filter). 16,1 pad: X -7456..7976,
+    Y -163..9283, about 96 units/mm both axes, so one divisor
+    (appletp_tp_per 40) for X and Y (atopcase scales Y apart).
+  - Binding: alias usbif5ac,340.config1.2 (more specific than hid's
+    class alias); /dev/appletp/mouse (devfsadm link module), VUID events,
+    0666 (Xorg runs as the user under gdm here); Xorg snippet
+    60-appletp-trackpad.conf linked by svc:/system/input/appletp-xorg
+    only while the device exists (as atopcase-settings). Polled only
+    while open, with 1024-byte interrupt transfers.
+  - applebce: interrupt IN transfers now take the client's intr_len (the
+    T2 ends a transfer at a short packet); before, they were capped at
+    wMaxPacketSize (64), which would cut every multitouch frame. hid asks
+    for one packet, so the keyboard is unchanged.
+  - Test: files/applebce-be-update.sh installs appletp into the test BE
+    too when applebce-test/ holds it (add_drv -b, link module, snippet,
+    SMF). Not run yet (the camera-LED BE test first).
+- 2026-12-02 22:34 BE openindiana-mbp16-bce-e3265861 (user + coordinator):
+  multitouch trackpad works (report 2, 76 bytes, one finger). Camera LED
+  still on although port 2 is suspended: PORT_SUSPEND does not cut the
+  camera's power on this T2. The "all ports resume together" waves were
+  driver attaches at boot (22:34:59, 22:35:03: usbvc and hid attaching
+  again: string/report descriptors, SET_IDLE, SET_PROTOCOL), not periodic
+  and not applebce's.
+  Cause: usbvc's attach (usbvc_set_default_stream_fmt) probes AND
+  COMMITs the default format (log: 21 01 0100 / a1 81 0100 / 21 01 0200 on
+  interface 1). A VS commit makes a UVC camera ready to stream; Linux
+  uvcvideo only probes at probe time and commits at stream start, and
+  there the LED is off until a program streams. New ports/usbvc-v4l2 patch
+  0012: probe only at attach (usbvc commits at every stream start since
+  0007 and at S_FMT). Not yet verified on hardware. Also tried live: one
+  open/close of /dev/video0 (22:41:20) sends SET_INTERFACE alt 0 to the
+  streaming interface; ask the user whether the LED went off then.
+- applebce_debug defaults to 0 now; applebce-be-update.sh [base [debug]]
+  writes /etc/system.d/applebce-debug for a test boot, and installs a
+  patched usbvc from applebce-test/ too.

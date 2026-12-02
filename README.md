@@ -24,6 +24,11 @@ in `oi-upstream`.
 | `driver/input/atopcase` | `ports/atopcase` | MacBook 2015-2017 SPI keyboard and trackpad (port of FreeBSD atopcase/intelspi) |
 | `driver/input/appletb` | `ports/appletb` | MacBook Pro 2016-2017 Touch Bar (T1) in F-key mode |
 | `driver/graphics/applegmux` | `ports/applegmux` | Apple gmux backlight and mux state, `gmuxctl` |
+| `driver/usb/applebce` | `ports/applebce` | Apple T2 Buffer Copy Engine and the virtual USB host behind it (2018-2020 T2 Macs): internal keyboard, trackpad, Touch Bar and camera as USB devices; idle devices suspended |
+| `driver/input/appletp` | `ports/appletp` | T2 Mac multitouch trackpad: tap to click, two-finger click and scrolling, palm rejection; Xorg snippet linked by an SMF service |
+| `driver/graphics/usbvc` | `ports/usbvc-v4l2` | illumos usbvc with V4L2 for webcams (GStreamer, Chromium); patch 0012 keeps the T2 FaceTime camera (and its LED) off until a program streams |
+| `x11/server/xorg/config/amdgpu-kms` | `packages/x11/amdgpu-kms-config` | Xorg modesetting + glamor on illumos-drm's amdgpu (Xorg on illumos does not choose it by itself) |
+| `system/firmware/amdgpu-navi14` | `packages/system/amdgpu-navi14-firmware` | AMD Navi 14 (Radeon Pro 5500M) firmware from linux-firmware |
 | (patches for `bge`) | `ports/bge-57766` | Broadcom BCM57766 fixes for the iMac's Ethernet |
 | (patch for `nvme`) | `notes/illumos-nvme-apple-ans2` | the Apple ANS2 SSD of T2 Macs (PCI 106b:2005): driver alias and the four quirks Linux applies |
 | `system/font/console/spleen` | `packages/fonts/spleen-console` | Spleen console fonts up to 32x64 for Retina panels |
@@ -41,19 +46,28 @@ illumos changes are generic and will be offered to illumos-gate.
 
 Since 2026-12-02 OpenIndiana boots on the MacBookPro16,1 from its internal
 SSD, next to macOS and Ubuntu (`notes/macbookpro16-1/`: the image builder,
-the install from Ubuntu, the status):
+the install from Ubuntu, the status). What works:
 
 - the internal SSD (the T2's ANS2) with the nvme patch in
   `notes/illumos-nvme-apple-ans2`;
-- Wi-Fi through a urtwn USB stick (no driver for the internal BCM4364);
-- text console on the EFI framebuffer in Spleen 16x32; no graphics
-  acceleration (Navi 14 is not ported yet);
-- no internal keyboard, trackpad, Touch Bar or sound yet: they are behind
-  the T2's BCE, whose driver is the next step (USB keyboard and mouse
-  meanwhile);
+- the internal keyboard and the multitouch trackpad, through the T2:
+  `ports/applebce` (the T2's Buffer Copy Engine and its virtual USB host
+  controller, a USBA host driver) and `ports/appletp` (the trackpad in
+  multitouch mode); idle T2 devices are suspended;
+- the Radeon Pro 5500M (Navi 14) accelerated in test: illumos-drm's amdgpu
+  with Display Core for DCN 2.0 (branch `series/navi14-dc-20261202` of my
+  illumos-drm fork), the Navi 14 firmware, Xorg modesetting + glamor on
+  Mesa radeonsi (OpenGL 4.6) with `packages/x11/amdgpu-kms-config`;
 - applesmc reads the sensors through the T2 memory window; the fan preset
   write fails with an I/O error over the T2 SMC, so the fan services stay
-  off and the SMC runs the fans.
+  off and the SMC runs the fans;
+- Wi-Fi through a urtwn USB stick.
+
+Still to do: the camera LED fix (usbvc 0012) on the machine, sound (the
+T2's audio function), the Touch Bar, and the internal Wi-Fi (Broadcom
+BCM4364 on PCIe, not behind the T2: it needs a FullMAC PCIe driver and
+Apple's firmware). `notes/oi-mac-known-fixes.md` lists the fixes every
+new Mac needs before an image is built.
 
 ## Build
 
