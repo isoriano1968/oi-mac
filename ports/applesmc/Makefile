@@ -24,7 +24,10 @@
 # issue 18700); patches/0002 adds the fan minimum writes, smcfan(8), its SMF
 # service and rights profile (cmd/smcfan); patches/0003 lets the driver and
 # smcfan handle fans whose keys are "flt " instead of fpe2 (newer SMCs, the
-# MacBook Pro 2016-2017).  All apply to the whole tree.
+# MacBook Pro 2016-2017); patches/0004 adds the SMC's memory window of T2
+# Macs (2018-2020, MacBook Pro 16,1), used when APP0001 has one and it
+# answers, with the property smc-transport (mmio or ioport).  All apply to
+# the whole tree.
 # Only the directories the patches touch and the kernel headers the driver
 # includes that system/header does not ship (sys/sensors.h, sys/acpica.h,
 # sys/acpi/) are extracted.  Built out of tree as ports/audiohd-apple: the flags of
@@ -32,7 +35,9 @@
 # uts/i86pc/applesmc/Makefile (ld -r -dy -N misc/acpica); smcstat with the
 # flags of cmd/Makefile.cmd.64, and so is smcfan.  files/applesmc_fan_test.c
 # is a userland unit test of the driver's fan write policy, built from the
-# patched applesmc.c (gmake check runs it).
+# patched applesmc.c (gmake check runs it); files/applesmc_mmio_test.c runs
+# the memory window transport of the patched applesmc.c (smc_mmio_cmd,
+# smc_mmio_xfer) against a fake T2 SMC.
 #
 # The package is new (not part of OpenIndiana): driver/sensor/applesmc, the
 # same contents as the patch's usr/src/pkg/manifests/driver-sensor-applesmc.p5m,
@@ -60,6 +65,8 @@ MODULE=			applesmc
 LINKMOD=		applesmc_link.so
 
 CC=			/usr/gcc/10/bin/gcc
+# the userland tools and link modules get the same maps as the module
+CC+=		-ffile-prefix-map=$(HOME)=/build -ffile-prefix-map=$(CURDIR)=/usr/src/ports/applesmc
 LD=			/usr/bin/ld
 CTFCONVERT=		/opt/onbld/bin/i386/ctfconvert
 GTAR=			/usr/bin/gtar
@@ -75,6 +82,12 @@ EXTRACT=	usr/src/cmd/Makefile usr/src/cmd/devfsadm/i386 \
 
 # As ports/audiohd-apple (Makefile.master + uts/Makefile.uts + Makefile.intel).
 CFLAGS=		-m64 -Ui386 -U__i386 -O2 -std=gnu99
+# no build host paths in the objects (__FILE__, debug info): the port
+# maps to /usr/src/ports/applesmc, the rest of $(HOME) to /build
+CFLAGS+=	-ffile-prefix-map=$(HOME)=/build
+CFLAGS+=	-ffile-prefix-map=$(CURDIR)=/usr/src/ports/applesmc
+CFLAGS+=	-Wa,--debug-prefix-map,$(HOME)=/build
+CFLAGS+=	-Wa,--debug-prefix-map,$(CURDIR)=/usr/src/ports/applesmc
 CFLAGS+=	-mcmodel=kernel -mno-red-zone -ffreestanding -mno-mmx -mno-sse
 CFLAGS+=	-msave-args -fno-shrink-wrap
 CFLAGS+=	-mindirect-branch=thunk-extern -mindirect-branch-register
@@ -127,20 +140,21 @@ $(BUILD_DIR)/.patched: $(BUILD_DIR)/.unpacked $(wildcard patches/*.patch)
 	touch $@
 
 $(BUILD_DIR)/applesmc.o: $(BUILD_DIR)/.patched
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(CWARN) -c -o $@ $(UTS)/i86pc/io/applesmc.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(CWARN) -c -o $(@:$(CURDIR)/%=%) $(UTS)/i86pc/io/applesmc.c
 
 $(BUILD_DIR)/$(MODULE): $(BUILD_DIR)/applesmc.o
-	$(LD) -r -dy -N misc/acpica -o $@.tmp $<
+	# relative -o: ld -r names its output in a FILE symbol (no build path)
+	cd $(@D) && $(LD) -r -dy -N misc/acpica -o $(@F).tmp $<
 	$(CTFCONVERT) -l $(COMPONENT_NAME) -o $@.tmp $@.tmp
 	mv $@.tmp $@
 	/usr/bin/digest -a sha256 $@
 
 $(BUILD_DIR)/smcstat: $(BUILD_DIR)/.patched
-	$(CC) $(UCFLAGS) $(UCPPFLAGS) -o $@ $(SRC_DIR)/usr/src/cmd/smcstat/smcstat.c
+	$(CC) $(UCFLAGS) $(UCPPFLAGS) -o $(@:$(CURDIR)/%=%) $(SRC_DIR)/usr/src/cmd/smcstat/smcstat.c
 	/usr/bin/digest -a sha256 $@
 
 $(BUILD_DIR)/smcfan: $(BUILD_DIR)/.patched
-	$(CC) $(UCFLAGS) $(UCPPFLAGS) -o $@ $(SMCFAN_DIR)/smcfan.c
+	$(CC) $(UCFLAGS) $(UCPPFLAGS) -o $(@:$(CURDIR)/%=%) $(SMCFAN_DIR)/smcfan.c
 	/usr/bin/digest -a sha256 $@
 
 # The fan write policy of the driver, cut out of the patched applesmc.c,
@@ -152,7 +166,7 @@ $(BUILD_DIR)/applesmc_fan_policy.h: $(BUILD_DIR)/.patched
 
 $(BUILD_DIR)/applesmc_fan_test: files/applesmc_fan_test.c \
     $(BUILD_DIR)/applesmc_fan_policy.h
-	$(CC) $(UCFLAGS) -I$(BUILD_DIR) -o $@ files/applesmc_fan_test.c
+	$(CC) $(UCFLAGS) -I$(BUILD_DIR) -o $(@:$(CURDIR)/%=%) files/applesmc_fan_test.c
 
 # devfsadm link module for /dev/applesmc (files/applesmc_link.c; the same
 # rule as the patch's misc_link_i386.c).  32-bit, as devfsadm and its
@@ -160,15 +174,30 @@ $(BUILD_DIR)/applesmc_fan_test: files/applesmc_fan_test.c \
 $(BUILD_DIR)/$(LINKMOD): files/applesmc_link.c
 	mkdir -p $(BUILD_DIR)
 	$(CC) -m32 -O2 -std=gnu17 -Wall -Wextra -Werror -fPIC -shared \
-	    -Wl,-h$(LINKMOD) -o $@ $< -ldevinfo -lc
+	    -Wl,-h$(LINKMOD) -o $(@:$(CURDIR)/%=%) $< -ldevinfo -lc
 
 # Every symbol the module leaves undefined must be defined by the running
 # kernel (unix, genunix) or by misc/acpica (its -N dependency).
 KERNEL_OBJS=	/platform/i86pc/kernel/amd64/unix /kernel/amd64/genunix \
 		/kernel/misc/amd64/acpica
 # smcfan must fail cleanly (exit 3) where there is no /dev/applesmc.
-check: all $(BUILD_DIR)/applesmc_fan_test
+$(BUILD_DIR)/applesmc_mmio_test: files/applesmc_mmio_test.c $(BUILD_DIR)/.patched
+	rm -rf $(BUILD_DIR)/mmio-test
+	mkdir -p $(BUILD_DIR)/mmio-test
+	/usr/bin/sed -n '/^\/\* the memory window of T2 Macs \*\//,/^#define[	 ]*SMC_MIN_WAIT/p' \
+	    $(UTS)/i86pc/io/applesmc.c > $(BUILD_DIR)/mmio-test/defs.inc
+	/usr/bin/nawk '/^static int$$/ { h = $$0; next } \
+	    h != "" && /^smc_mmio_(cmd|xfer)\(/ { p = 1; print h } { h = "" } \
+	    p { print } p && /^}/ { p = 0 }' \
+	    $(UTS)/i86pc/io/applesmc.c > $(BUILD_DIR)/mmio-test/mmio.inc
+	test `grep -c '^smc_mmio_' $(BUILD_DIR)/mmio-test/mmio.inc` -eq 2
+	grep -q SMC_MIN_WAIT $(BUILD_DIR)/mmio-test/defs.inc
+	$(CC) $(UCFLAGS) -I$(BUILD_DIR)/mmio-test -o $(@:$(CURDIR)/%=%) \
+	    files/applesmc_mmio_test.c
+
+check: all $(BUILD_DIR)/applesmc_fan_test $(BUILD_DIR)/applesmc_mmio_test
 	$(BUILD_DIR)/applesmc_fan_test
+	$(BUILD_DIR)/applesmc_mmio_test
 	/usr/sbin/svccfg validate $(SMCFAN_DIR)/applesmc-fan.xml
 	/usr/bin/sh -n $(SMCFAN_DIR)/svc-applesmc-fan
 	test -c /dev/applesmc || { $(BUILD_DIR)/smcfan; test $$? -eq 3; }
@@ -189,10 +218,13 @@ check: all $(BUILD_DIR)/applesmc_fan_test
 # The package version: 0.5.11 as the osnet drivers, branch part = the
 # year, the OS build the module was built and tested against (the VM's),
 # and our revision.  Kernel interfaces used: DDI, ksensor(9E), acpica.
-PKG_VERSION=	0.5.11-2026.0.0.4
+PKG_VERSION=	0.5.11-2026.0.0.6
 MIN_OSNET=	0.5.11-2026.0.0.23344
 GATE_SHORT=	$(shell echo $(GATE_COMMIT) | cut -c1-10)
-REPO?=		$(HOME)/oi-repo
+REPO?=		$(HOME)/oi-local-repo
+# the publish gate (tools/oi-manifest-gate.sh): new version, no
+# build-host paths or names
+GATE?=		$(HOME)/src/oi-userland/tools/oi-manifest-gate
 PROTO=		$(BUILD_DIR)/proto
 
 publish: check
@@ -211,6 +243,7 @@ publish: check
 	    -D MIN_OSNET=$(MIN_OSNET) -D GATE_COMMIT=$(GATE_COMMIT) \
 	    -D GATE_SHORT=$(GATE_SHORT) $(COMPONENT_NAME).p5m > $(BUILD_DIR)/manifest
 	/usr/bin/pkglint $(BUILD_DIR)/manifest
+	$(GATE) $(REPO) $(BUILD_DIR)/manifest $(PROTO)
 	/usr/bin/pkgsend -s $(REPO) publish -d $(PROTO) \
 	    --fmri-in-manifest $(BUILD_DIR)/manifest
 
