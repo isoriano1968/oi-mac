@@ -8,7 +8,7 @@
 # Copyright 2026 isoriano1968. CDDL-1.0.
 
 PATH=/usr/sbin:/usr/bin:/sbin
-out=/export/navi14-logs/crash
+out=$HOME/navi14-logs/crash
 [ "$(id -u)" = 0 ] || { echo "run it with sudo"; exit 1; }
 beadm list
 dumpadm
@@ -26,6 +26,6 @@ else
 	n=$(cat /var/crash/bounds 2>/dev/null)
 	[ -n "$n" ] && [ "$n" -gt 0 ] && cp /var/crash/vmdump.$((n - 1)) "$out/"
 fi
-chown -R "${SUDO_USER:-root}":staff /export/navi14-logs
-chmod -R a+rX /export/navi14-logs
-ls -laR /export/navi14-logs | tail -30
+chown -R "${SUDO_USER:-root}":staff $HOME/navi14-logs
+chmod -R a+rX $HOME/navi14-logs
+ls -laR $HOME/navi14-logs | tail -30

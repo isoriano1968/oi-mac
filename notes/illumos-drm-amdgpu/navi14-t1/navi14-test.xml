@@ -3,7 +3,7 @@
 <!--
     Navi 14 KMS test (navi14-test.sh), in the test BE made by
     navi14-t1-setup.sh only: log the kernel messages to
-    /export/navi14-logs, attach amdgpu with Display Core
+    $HOME/navi14-logs, attach amdgpu with Display Core
     after the system is up and the dump device is configured, then run
     the KMS/render tests.
 

@@ -304,3 +304,112 @@ the internal keyboard.
 - applebce_debug defaults to 0 now; applebce-be-update.sh [base [debug]]
   writes /etc/system.d/applebce-debug for a test boot, and installs a
   patched usbvc from applebce-test/ too.
+- 2026-12-02 night, T2 audio: new driver ports/appleaudio (audio(4I)).
+  - The T2's audio is PCI function 3, pciex106b,1803 (prtconf names it
+    pci106b,1887 = subsystem; ACPI ADIO): BAR 0 4 MB (buffer struct and
+    the output rings), BAR 2 512 KB, BAR 4 64 KB (registers at 0xC000:
+    version, signature 0x19870423, buffer struct offset in BAR 0).
+  - Protocol (from t2linux aaudio, studied only): BCE queues
+    "com.apple.BridgeAudio.IntelToARM"/"ARMToIntel" (21 entries, 20
+    4-KB messages, one CQ of 0x80); message = tag "Snnn", type, device
+    id, message number, status, payload. ALIVE both ways, GET_DEVICE_LIST,
+    per device GET_PROPERTY uid/latency/'pft ' format, stream lists; the
+    buffer struct gives the output rings in BAR 0; the host gives the mic
+    a DMA ring (bytes/packet x 16640) + SET_INPUT_STREAM_ADDRESS_RANGES;
+    SET_REMOTE_ACCESS on. START_IO/STOP_IO per device; the T2 sends
+    UPDATE_TIMESTAMP commands (answered with their tag) while running.
+  - illumos: applebce exports applebce_hold()/rele() and its queue API;
+    appleaudio links -N drv/audio -N drv/applebce. One play engine
+    (stereo, S24 in the framework) to "Speaker", or "Codec Output" while
+    the jack is plugged (property listener on 'jack', chosen at engine
+    open); one record engine from "Digital Mic". ae_sync converts each
+    fragment into the T2's format (float32 by bit arithmetic, or integer;
+    L/R alternating over the speaker channels) in BAR 0, and back from
+    the mic ring. Position: host clock from START_IO, then whole
+    timestamp periods (measured over three, snapped to a fraction of the
+    ring). Soft volume (audio_dev_add_soft_volume).
+  - applebce.conf ddi-forceattach=1 (applebce before appleaudio; the
+    keyboard as console). Kit ~/t2-test3 on the Mac (everything:
+    applebce, appletp, usbvc 0012, appleaudio). Not run yet.
+  - Open questions for the first run (logged at boot with "?" lines):
+    the streams' formats and channel counts, ring sizes, the timestamp
+    period; whether the speakers need an amp/volume property set.
+- 2026-12-03 00:20, BE openindiana-mbp16-amdgpu-bce-074db717: speakers
+  play (audioplay); no hang. PulseAudio had only auto_null: OI's
+  PulseAudio 17 has no module-solaris (module-oss and module-detect
+  only). module-oss on /dev/sound/appleaudio:0dsp (rate 48000) works:
+  sink macbook_speakers s16le 2ch 48 kHz, its volume goes to the
+  framework's soft volume (audioctl: volume 59 after pactl 60%). The
+  user's ~/.config/pulse/default.pa now uses it (old copy
+  default.pa.before-oss); packaged as /etc/pulse/default.pa.d/
+  appleaudio.pa in driver/audio/appleaudio (then drop the user's line).
+- Touch Bar blank since autosuspend: an idle T2 port is powered down, the
+  Touch Bar backlight device 8102 has no open pipe. Autosuspend is now
+  only for applebce_autosuspend_ids (camera 8514, ALS 8262), and the
+  removed-device port suspend too.
+- 2026-12-03, Touch Bar (T2): the bar stays blank with hid bound to
+  8302/8102 although nothing suspends them: the host must set the mode
+  (8302) and the backlight (8102), as Linux hid-appletb-kbd/-bl do. The
+  8302 has one interface in configuration 1 (the keys AND the mode
+  output report), so ports/appletb now binds usbif5ac,8302.config1.0
+  instead of hid and is that keyboard itself (appletb_kbd.c: kbtrans,
+  DDI_NT_KEYBOARD, linked under conskbd by the dacf ddi_keyboard rule, as
+  atopcase), and usbif5ac,8102.config1.0 for the backlight. Report
+  layouts come from the descriptors (appletb_report_layout(), unit test
+  13/13). T2 display states: on 1, dim 3, off 4 (T1: dim 2). Mode 1 Esc
+  and F1-F12; mode 2 (media icons) the T2 still sends F-keys: F10/F11/F12
+  become the keyboard page's Mute/Vol-/Vol+ (0x7f/0x81/0x80), F1-F9
+  nothing (no keyboard-page usage).
+  /dev/appletb/ctl (appletb_io.h, transparent or I_STR ioctls), the same
+  on T1 and T2: mode and backlight; appletbctl(8) (set/apply, saves
+  mode and dim/off timeouts in /etc/appletb/settings as root via the
+  "Mac Input Settings" profile); svc appletb-settings applies the mode at
+  boot; appletb-idle (XDG autostart, python + libXss) dims after
+  dim-timeout (60 s) and turns off off-timeout (15 s) later, any input on.
+  Mac Input 1.0-2026.0.0.3: "Touch Bar" section (mode, dim, off).
+- appleaudio 23395.1 published to oi-local with
+  /etc/pulse/default.pa.d/appleaudio.pa (no trailing .fail, so a user
+  default.pa loading the same module still starts).
+- Kit ~/t2-test6: applebce d79d9dfc, appleaudio 90f9da0e (= package),
+  appletp, usbvc, appletb aec36f0a + tools, mac-input.
+- 2026-12-03 BE ...-amdgpu-tb-aec36f0a: Touch Bar shows Esc/F1-F12
+  (appletb0: mode on if0 report 2; appletb1: display on if0 report 1).
+  GNOME login failed: pulseaudio stuck in the kernel (pstack hung), power
+  cycle. appleaudio 90f9da0e (package) and d5f4bf59 have identical code
+  (objdump -d diff empty: only build paths differ), so the binary is not
+  the cause; appleaudio has no wait without a time limit (2 s per
+  message, fail-fast when the T2 is silent; the framework's own waits are
+  interruptible), and a hung pstack points at a disk that stopped (the T2
+  = the SSD), as the first hang. Intermittent so far, both times when
+  PulseAudio starts the speaker + mic at login. Next run with
+  files/t2-watch.sh on the Linux workstation: it now records every 15 s the kernel
+  stacks in appleaudio/applebce/appletb and of pulseaudio.
+  appletb: settings from /dev/appletb/ctl are now applied by a task, not
+  in the STREAMS service procedure (no USB waits there).
+  applebce-be-update.sh: BE name = base without -bce-/-tb- suffixes,
+  then -tb-<appletb> (or -bce-<applebce>), never an existing name.
+  Kit ~/t2-test7: only appletb 64195e46 (+ tools, agent, mac-input) on
+  the d79d9dfc BE; appleaudio stays d5f4bf59.
+- 2026-12-03 08:20, BE ...-tb-64195e46: the T2's USB host (VHCI) stopped
+  answering during fullscreen VLC (no input): first sign the idle agent's
+  dim SET_REPORT to 8102 ep0 ("timeout in state 2" = setup posted, never
+  completed), then every command (0x42, 0x44) without reply; keyboard,
+  trackpad and Touch Bar dead, system and disk fine. The 01:40 login
+  hang began with "VHCI command 0x13 (PORT_SUSPEND): no reply" right after
+  appleaudio opened Speaker + Mic. Our request is what Linux
+  hid-appletb-bl sends (feature report 0xff12:0x21 with aux 0x20 = 1, on
+  1 / dim 3 / off 4, class SET_REPORT to the interface, length from the
+  descriptor) and the same request (on) worked at attach: the VHCI was
+  most likely wedged already. Both times the host was busy (login, video);
+  the T2 counts on the timestamp written every 125 ms, which ran from a
+  DDI_IPL_0 periodic (a kernel thread). Changes (applebce 591e2c34):
+  - the timestamp tick at DDI_IPL_1 (soft interrupt), lock-free;
+    bce_ts_late counts ticks more than 500 ms apart (shown in the wedge
+    message, to confirm or drop this theory);
+  - 3 commands in a row without reply: the VHCI counts as wedged and
+    commands fail at once until the T2 sends anything (no more seconds
+    of waiting in hubd, clients, the task queue);
+  - autosuspend off by default (no LED gain, and a port command was the
+    first failure at 01:40).
+  Recovery of a wedged VHCI without a reboot: none known; the reference
+  drivers have no reset path but the T2 itself (which takes the SSD).

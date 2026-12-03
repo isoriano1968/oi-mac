@@ -17,7 +17,10 @@
  * applebce: the Apple T2's Buffer Copy Engine (PCI 106b:1801) and the
  * virtual USB host controller behind it, which carries the internal
  * keyboard, trackpad, Touch Bar and camera of the T2 Macs (2018-2020).
- * See notes/macbookpro16-1-t2-bce.md.
+ * See notes/macbookpro16-1-t2-bce.md.  The register map and the VHCI
+ * protocol follow what Linux's apple-bce driver (the t2linux project,
+ * GPL-2.0) documents, used as a hardware description only; no code of it
+ * is copied.
  *
  * This file: the driver's entry points.  applebce_bce.c is the engine
  * (mailbox, timestamp, DMA queues), applebce_vhci.c the virtual host
@@ -36,6 +39,36 @@
 #include "applebce.h"
 
 static void *applebce_state;
+
+/*
+ * The engine other drivers of the T2 use (appleaudio: the T2's audio
+ * function talks over BCE queues too): the first attached instance, with
+ * a user count that keeps it attached.
+ */
+static kmutex_t applebce_users_lock;
+static applebce_t *applebce_first;
+static uint_t applebce_nusers;
+
+applebce_t *
+applebce_hold(void)
+{
+	applebce_t *ab;
+
+	mutex_enter(&applebce_users_lock);
+	if ((ab = applebce_first) != NULL)
+		applebce_nusers++;
+	mutex_exit(&applebce_users_lock);
+	return (ab);
+}
+
+void
+applebce_rele(applebce_t *ab)
+{
+	mutex_enter(&applebce_users_lock);
+	ASSERT(applebce_nusers > 0);
+	applebce_nusers--;
+	mutex_exit(&applebce_users_lock);
+}
 
 /* The driver-private slot of the node belongs to USBA (usba_hcdi_register) */
 applebce_t *
@@ -69,6 +102,10 @@ applebce_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 		    ret);
 		goto fail;
 	}
+	mutex_enter(&applebce_users_lock);
+	if (applebce_first == NULL)
+		applebce_first = ab;
+	mutex_exit(&applebce_users_lock);
 	ddi_report_dev(dip);
 	return (DDI_SUCCESS);
 
@@ -85,8 +122,18 @@ applebce_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
 
 	if (cmd != DDI_DETACH || ab == NULL)
 		return (DDI_FAILURE);
+	mutex_enter(&applebce_users_lock);
+	if (applebce_first == ab && applebce_nusers > 0) {
+		mutex_exit(&applebce_users_lock);
+		return (DDI_FAILURE);	/* appleaudio uses it */
+	}
+	mutex_exit(&applebce_users_lock);
 	if (bce_vhci_detach(ab) != 0)
 		return (DDI_FAILURE);
+	mutex_enter(&applebce_users_lock);
+	if (applebce_first == ab)
+		applebce_first = NULL;
+	mutex_exit(&applebce_users_lock);
 	bce_fini(ab);
 	ddi_soft_state_free(applebce_state, ab->ab_inst);
 	return (DDI_SUCCESS);
@@ -225,8 +272,11 @@ _init(void)
 	if ((ret = ddi_soft_state_init(&applebce_state, sizeof (applebce_t),
 	    1)) != 0)
 		return (ret);
-	if ((ret = mod_install(&applebce_modlinkage)) != 0)
+	mutex_init(&applebce_users_lock, NULL, MUTEX_DRIVER, NULL);
+	if ((ret = mod_install(&applebce_modlinkage)) != 0) {
+		mutex_destroy(&applebce_users_lock);
 		ddi_soft_state_fini(&applebce_state);
+	}
 	return (ret);
 }
 
@@ -241,7 +291,9 @@ _fini(void)
 {
 	int ret;
 
-	if ((ret = mod_remove(&applebce_modlinkage)) == 0)
+	if ((ret = mod_remove(&applebce_modlinkage)) == 0) {
+		mutex_destroy(&applebce_users_lock);
 		ddi_soft_state_fini(&applebce_state);
+	}
 	return (ret);
 }

@@ -25,7 +25,10 @@ include ../../../make-rules/shared-macros.mk
 
 COMPONENT_NAME =	oi-mac-desktop-install
 COMPONENT_VERSION =	1.0
-COMPONENT_REVISION =	1
+# 2: the GNOME libraries by the names hipster and the oi-userland PRs
+# use (library/gnome/libspelling, gnome-autoar, evolution-data-server,
+# tinysparql; gstreamer/plugin/rs)
+COMPONENT_REVISION =	2
 COMPONENT_SUMMARY =	OI Mac: the live desktop package set
 COMPONENT_CLASSIFICATION = Meta Packages/Group Packages
 COMPONENT_FMRI =	group/oi-mac/desktop_install

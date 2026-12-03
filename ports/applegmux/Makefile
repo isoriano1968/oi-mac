@@ -22,10 +22,12 @@
 # Source: src/ (driver, ioctl header), files/ (gmuxctl, devfsadm link
 # module, the protocol unit test).
 #
-# illumos does not install acpica.h or the ACPICA headers, so they are
-# taken from the pristine illumos-gate snapshot of the kernel the module is
-# built for: c893fd03ad = osnet 23344 = OpenIndiana 2026.10 (as
-# ports/atopcase).
+# The kernel headers (uts/common, intel, i86pc) come from the pristine
+# illumos-gate snapshot of the osnet build the module is made for
+# (GATE_COMMIT), and only from there (-nostdinc, as the gate's own uts
+# builds with CCYFLAG; as ports/atopcase): illumos does not install
+# acpica.h or the ACPICA headers, and the build host's system/header may
+# be another osnet build than the target's.
 #
 # Run on OpenIndiana with GNU make:
 #   gmake            extract headers, build ./build/applegmux and gmuxctl
@@ -34,13 +36,15 @@
 #   gmake clean      remove ./build
 
 COMPONENT_NAME=		applegmux
-GATE_COMMIT=		c893fd03ad8b8be59f62b9f3a1573835ff5b1b67
-GATE_SHORT=		c893fd03ad
-OSNET_VERSION=		0.5.11-2026.0.0.23344
+# the illumos-gate commit of hipster's osnet build OSNET_VERSION
+# (osnet-incorporation's illumos-gate.info.git-rev)
+GATE_COMMIT=		478432bc6ffb6e53c6cf827fefe887e539197106
+GATE_SHORT=		478432bc6f
+OSNET_VERSION=		0.5.11-2026.0.0.23512
 COMPONENT_SRC=		illumos-gate-$(GATE_COMMIT)
 COMPONENT_ARCHIVE=	$(COMPONENT_SRC).tar.gz
 COMPONENT_ARCHIVE_HASH=	\
-	sha256:50ba97fa9529388bdafc9a1409835c5ba01b0b8002e42db6f05346adaa5e49f6
+	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
 COMPONENT_ARCHIVE_URL=	\
 	https://github.com/illumos/illumos-gate/archive/$(GATE_COMMIT).tar.gz
 COMPONENT_LICENSE=	CDDL-1.0
@@ -51,11 +55,19 @@ BUILD_DIR=		$(CURDIR)/build
 HDR_DIR=		$(BUILD_DIR)/$(COMPONENT_SRC)/usr/src/uts
 SRC=			$(CURDIR)/src
 
-PKG_VERSION=		0.5.11-2026.0.0.1
-REPO?=			$(HOME)/oi-repo
+# 23395.1-.2 on 586678ac; 23464.1: the same driver on e01c3f9b46, built
+# with the gate's own kernel headers only; 23512.1: the same driver on
+# 478432bc6f (hipster osnet of 2026-12-01)
+PKG_VERSION=		$(OSNET_VERSION).1
+REPO?=			$(HOME)/oi-local-repo
+# the publish gate (tools/oi-manifest-gate.sh): new version, no
+# build-host paths or names
+GATE?=		$(HOME)/src/oi-userland/tools/oi-manifest-gate
 PROTO=			$(BUILD_DIR)/proto
 
 CC=			/usr/gcc/10/bin/gcc
+# the userland tools and link modules get the same maps as the module
+CC+=		-ffile-prefix-map=$(HOME)=/build -ffile-prefix-map=$(CURDIR)=/usr/src/ports/applegmux
 LD=			/usr/bin/ld
 CTFCONVERT=		/opt/onbld/bin/i386/ctfconvert
 GTAR=			/usr/bin/gtar
@@ -64,6 +76,12 @@ LINKMOD=	applegmux_link.so
 
 # As ports/atopcase: the flags cw hands gcc for an amd64 kernel module.
 CFLAGS=		-m64 -Ui386 -U__i386 -O2 -std=gnu99
+# no build host paths in the objects (__FILE__, debug info): the port
+# maps to /usr/src/ports/applegmux, the rest of $(HOME) to /build
+CFLAGS+=	-ffile-prefix-map=$(HOME)=/build
+CFLAGS+=	-ffile-prefix-map=$(CURDIR)=/usr/src/ports/applegmux
+CFLAGS+=	-Wa,--debug-prefix-map,$(HOME)=/build
+CFLAGS+=	-Wa,--debug-prefix-map,$(CURDIR)=/usr/src/ports/applegmux
 CFLAGS+=	-mcmodel=kernel -mno-red-zone -ffreestanding -mno-mmx -mno-sse
 CFLAGS+=	-msave-args -fno-shrink-wrap
 CFLAGS+=	-mindirect-branch=thunk-extern -mindirect-branch-register
@@ -76,7 +94,8 @@ CFLAGS+=	--param=max-inline-insns-single=450
 CFLAGS+=	-fno-builtin -fident -gdwarf-2
 CPPFLAGS=	-D_ASM_INLINES -D_KERNEL -D_SYSCALL32 -D_SYSCALL32_IMPL \
 		-D_ELF64 -D_DDI_STRICT -Dsun -D__sun -D__SVR4 \
-		-I$(SRC) -I$(HDR_DIR)/intel -I$(HDR_DIR)/common
+		-I$(SRC) -nostdinc -I$(HDR_DIR)/i86pc -I$(HDR_DIR)/intel \
+		-I$(HDR_DIR)/common
 CWARN=		-Wall -Werror -Wno-missing-braces -Wno-sign-compare \
 		-Wno-unused-parameter -Wno-missing-field-initializers \
 		-Wno-empty-body -Wno-parentheses
@@ -88,23 +107,25 @@ $(ARCHIVE_DIR)/$(COMPONENT_ARCHIVE):
 	/usr/bin/curl -fL -o $@.part $(COMPONENT_ARCHIVE_URL)
 	mv $@.part $@
 
-# Only the headers the system does not install
+# The kernel header trees of GATE_COMMIT
 $(BUILD_DIR)/.headers: $(ARCHIVE_DIR)/$(COMPONENT_ARCHIVE)
 	test "sha256:`/usr/bin/digest -a sha256 $<`" = \
 	    "$(COMPONENT_ARCHIVE_HASH)" || \
 	    { echo "$<: wrong sha256" >&2; exit 1; }
 	mkdir -p $(BUILD_DIR)
-	$(GTAR) -xzf $< -C $(BUILD_DIR) \
-	    $(COMPONENT_SRC)/usr/src/uts/intel/sys/acpica.h \
-	    $(COMPONENT_SRC)/usr/src/uts/intel/sys/acpi
+	$(GTAR) -xzf $< -C $(BUILD_DIR) --wildcards \
+	    '$(COMPONENT_SRC)/usr/src/uts/common/*.h' \
+	    '$(COMPONENT_SRC)/usr/src/uts/intel/*.h' \
+	    '$(COMPONENT_SRC)/usr/src/uts/i86pc/*.h'
 	touch $@
 
 $(BUILD_DIR)/applegmux.o: $(SRC)/applegmux.c $(SRC)/applegmux.h \
     $(BUILD_DIR)/.headers
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(CWARN) -c -o $@ $<
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(CWARN) -c -o $(@:$(CURDIR)/%=%) $<
 
 $(BUILD_DIR)/applegmux: $(BUILD_DIR)/applegmux.o
-	$(LD) -r -dy -N misc/acpica -o $@.tmp $(BUILD_DIR)/applegmux.o
+	# relative -o: ld -r names its output in a FILE symbol (no build path)
+	cd $(@D) && $(LD) -r -dy -N misc/acpica -o $(@F).tmp $(BUILD_DIR)/applegmux.o
 	$(CTFCONVERT) -l $(COMPONENT_NAME) -o $@.tmp $@.tmp
 	mv $@.tmp $@
 	/usr/bin/digest -a sha256 $@
@@ -113,11 +134,11 @@ $(BUILD_DIR)/applegmux: $(BUILD_DIR)/applegmux.o
 $(BUILD_DIR)/$(LINKMOD): files/applegmux_link.c
 	mkdir -p $(BUILD_DIR)
 	$(CC) -m32 -O2 -std=gnu17 -Wall -Wextra -Werror -fPIC -shared \
-	    -Wl,-h$(LINKMOD) -o $@ $< -ldevinfo -lc
+	    -Wl,-h$(LINKMOD) -o $(@:$(CURDIR)/%=%) $< -ldevinfo -lc
 
 $(BUILD_DIR)/gmuxctl: files/gmuxctl.c $(SRC)/applegmux.h
 	mkdir -p $(BUILD_DIR)
-	$(CC) -m64 -O2 -std=gnu99 -Wall -Wextra -Werror -I$(SRC) -o $@ \
+	$(CC) -m64 -O2 -std=gnu99 -Wall -Wextra -Werror -I$(SRC) -o $(@:$(CURDIR)/%=%) \
 	    files/gmuxctl.c
 
 # The protocol code, cut out of src/applegmux.c, and its userland test
@@ -131,12 +152,16 @@ $(BUILD_DIR)/applegmux_proto.h: $(SRC)/applegmux.c
 $(BUILD_DIR)/applegmux_test: files/applegmux_test.c \
     $(BUILD_DIR)/applegmux_proto.h $(SRC)/applegmux.h
 	$(CC) -m64 -O2 -std=gnu99 -Wall -Wextra -Werror -Wno-sign-compare \
-	    -I$(SRC) -I$(BUILD_DIR) -o $@ files/applegmux_test.c
+	    -I$(SRC) -I$(BUILD_DIR) -o $(@:$(CURDIR)/%=%) files/applegmux_test.c
 
 # Every symbol the module leaves undefined must be defined by the running
 # kernel (unix, genunix) or by misc/acpica.
-KERNEL_OBJS=	/platform/i86pc/kernel/amd64/unix /kernel/amd64/genunix \
-		/kernel/misc/amd64/acpica
+# KERNEL_ROOT: the kernel to check against (default: the running one; for
+# another osnet build its proto root, e.g. osnet-apple's)
+KERNEL_ROOT?=
+KERNEL_OBJS=	$(KERNEL_ROOT)/platform/i86pc/kernel/amd64/unix \
+		$(KERNEL_ROOT)/kernel/amd64/genunix \
+		$(KERNEL_ROOT)/kernel/misc/amd64/acpica
 
 check: $(BUILD_DIR)/applegmux $(BUILD_DIR)/applegmux_test
 	$(BUILD_DIR)/applegmux_test
@@ -163,6 +188,7 @@ publish: all check
 	    -D COMPONENT_LICENSE="$(COMPONENT_LICENSE)" \
 	    $(COMPONENT_NAME).p5m > $(BUILD_DIR)/manifest
 	/usr/bin/pkglint $(BUILD_DIR)/manifest
+	$(GATE) $(REPO) $(BUILD_DIR)/manifest $(PROTO)
 	/usr/bin/pkgsend -s $(REPO) publish -d $(PROTO) \
 	    --fmri-in-manifest $(BUILD_DIR)/manifest
 

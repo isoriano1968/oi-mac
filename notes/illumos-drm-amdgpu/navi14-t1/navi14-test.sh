@@ -21,7 +21,7 @@
 #   3 if the attach returns: amdgpu's state, kmstest list, amdtest, egltri,
 #     a 5 s test pattern on the panel (kmstest), the kernel messages.
 #
-# Logs: /export/navi14-logs/<date>/ (a dataset outside the
+# Logs: $HOME/navi14-logs/<date>/ (a dataset outside the
 # BEs, so the default BE reads them without mounting anything).
 #
 # Copyright 2026 isoriano1968. CDDL-1.0.
@@ -29,7 +29,7 @@
 PATH=/usr/sbin:/usr/bin:/sbin
 here=/opt/navi14-test
 conf=$here/navi14-test.conf
-base=/export/navi14-logs
+base=$HOME/navi14-logs
 pidf=/var/run/navi14-logger.pid
 alias=pciex1002,7340.106b.20f
 

@@ -17,7 +17,7 @@
 #     Navi 14 firmware, from the p5p archives in this directory;
 #   - navi14-t1.system: vgatext excluded, deadman on, panic -> dump;
 #   - gdm disabled; the service site/navi14-test (navi14-test.sh).
-# Logs: /export/navi14-logs/<date>/.
+# Logs: $HOME/navi14-logs/<date>/.
 #
 # Copyright 2026 isoriano1968. CDDL-1.0.
 
@@ -82,8 +82,8 @@ cp "$kit/navi14-test.xml" "$mnt/lib/svc/manifest/site/navi14-test.xml"
 chmod 0444 "$mnt/lib/svc/manifest/site/navi14-test.xml"
 cp "$kit/navi14-t1.system" "$mnt/etc/system.d/zz-navi14-t1"
 chmod 0644 "$mnt/etc/system.d/zz-navi14-t1"
-mkdir -p /export/navi14-logs
-chown "${SUDO_USER:-root}":staff /export/navi14-logs
+mkdir -p $HOME/navi14-logs
+chown "${SUDO_USER:-root}":staff $HOME/navi14-logs
 
 echo "== gdm off in $be"
 SVCCFG_REPOSITORY="$mnt/etc/svc/repository.db" svccfg -s \

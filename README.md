@@ -22,13 +22,16 @@ in `oi-upstream`.
 | `desktop/system-monitor/mac-sensors` | `ports/mac-sensors` | GTK 4 application: temperatures and fans on a drawing of the machine, fan presets |
 | `driver/audio/audiohd` | `ports/audiohd-apple` | illumos audiohd with Apple CS420x GPIO (speakers), HDMI/DisplayPort output on AMD and Intel display codecs, monitor names |
 | `driver/input/atopcase` | `ports/atopcase` | MacBook 2015-2017 SPI keyboard and trackpad (port of FreeBSD atopcase/intelspi) |
-| `driver/input/appletb` | `ports/appletb` | MacBook Pro 2016-2017 Touch Bar (T1) in F-key mode |
+| `driver/input/appletb` | `ports/appletb` | Touch Bar of the MacBook Pro 2016-2017 (T1) and of the T2 Macs: keys, mode, backlight, `/dev/appletb/ctl`, `appletbctl`, an idle agent |
 | `driver/graphics/applegmux` | `ports/applegmux` | Apple gmux backlight and mux state, `gmuxctl` |
 | `driver/usb/applebce` | `ports/applebce` | Apple T2 Buffer Copy Engine and the virtual USB host behind it (2018-2020 T2 Macs): internal keyboard, trackpad, Touch Bar and camera as USB devices; idle devices suspended |
+| `driver/audio/appleaudio` | `ports/appleaudio` | T2 Mac audio (speakers, headphones, microphones) as an audio(4I) device, PulseAudio snippet |
+| `desktop/preference/mac-input` | `ports/mac-input` | Keyboard & Trackpad (Mac Input): keyboard layout, trackpad and Touch Bar settings |
 | `driver/input/appletp` | `ports/appletp` | T2 Mac multitouch trackpad: tap to click, two-finger click and scrolling, palm rejection; Xorg snippet linked by an SMF service |
 | `driver/graphics/usbvc` | `ports/usbvc-v4l2` | illumos usbvc with V4L2 for webcams (GStreamer, Chromium); patch 0012 keeps the T2 FaceTime camera (and its LED) off until a program streams |
 | `x11/server/xorg/config/amdgpu-kms` | `packages/x11/amdgpu-kms-config` | Xorg modesetting + glamor on illumos-drm's amdgpu (Xorg on illumos does not choose it by itself) |
 | `system/firmware/amdgpu-navi14` | `packages/system/amdgpu-navi14-firmware` | AMD Navi 14 (Radeon Pro 5500M) firmware from linux-firmware |
+| `driver/storage/nvme`, `SUNWcs` and other osnet packages | `packages/system/osnet-apple` | illumos-gate of a hipster osnet build (line 23512 by default) with the Mac patches: USB root disk, console GPU, fonts up to 32x64, ESP fixes (0016: installboot writes only the ESP nearest the pool), BCM57766, pciehpc, Apple ANS2 NVMe |
 | (patches for `bge`) | `ports/bge-57766` | Broadcom BCM57766 fixes for the iMac's Ethernet |
 | (patch for `nvme`) | `notes/illumos-nvme-apple-ans2` | the Apple ANS2 SSD of T2 Macs (PCI 106b:2005): driver alias and the four quirks Linux applies |
 | `system/font/console/spleen` | `packages/fonts/spleen-console` | Spleen console fonts up to 32x64 for Retina panels |
@@ -50,24 +53,35 @@ the install from Ubuntu, the status). What works:
 
 - the internal SSD (the T2's ANS2) with the nvme patch in
   `notes/illumos-nvme-apple-ans2`;
-- the internal keyboard and the multitouch trackpad, through the T2:
-  `ports/applebce` (the T2's Buffer Copy Engine and its virtual USB host
-  controller, a USBA host driver) and `ports/appletp` (the trackpad in
-  multitouch mode); idle T2 devices are suspended;
-- the Radeon Pro 5500M (Navi 14) accelerated in test: illumos-drm's amdgpu
-  with Display Core for DCN 2.0 (branch `series/navi14-dc-20261202` of my
-  illumos-drm fork), the Navi 14 firmware, Xorg modesetting + glamor on
-  Mesa radeonsi (OpenGL 4.6) with `packages/x11/amdgpu-kms-config`;
+- an accelerated GNOME desktop on the Radeon Pro 5500M (Navi 14):
+  illumos-drm's amdgpu with Display Core for DCN 2.0 (branch
+  `series/navi14-dc-20261202` of my illumos-drm fork), the Navi 14
+  firmware, Xorg modesetting + glamor on Mesa radeonsi (OpenGL 4.6) with
+  `packages/x11/amdgpu-kms-config`;
+- the internal keyboard, the multitouch trackpad and the Touch Bar,
+  through the T2: `ports/applebce` (the T2's Buffer Copy Engine and its
+  virtual USB host controller, a USBA host driver), `ports/appletp` (the
+  trackpad in multitouch mode) and `ports/appletb` (Touch Bar keys, mode
+  and backlight, `appletbctl`, the Touch Bar section of Mac Input in
+  `ports/mac-input`);
+- the speakers and the microphones through the T2's audio function:
+  `ports/appleaudio`, an audio(4I) driver, with a PulseAudio snippet;
 - applesmc reads the sensors through the T2 memory window; the fan preset
   write fails with an I/O error over the T2 SMC, so the fan services stay
   off and the SMC runs the fans;
 - Wi-Fi through a urtwn USB stick.
 
-Still to do: the camera LED fix (usbvc 0012) on the machine, sound (the
-T2's audio function), the Touch Bar, and the internal Wi-Fi (Broadcom
-BCM4364 on PCIe, not behind the T2: it needs a FullMAC PCIe driver and
-Apple's firmware). `notes/oi-mac-known-fixes.md` lists the fixes every
-new Mac needs before an image is built.
+OI on the osnet 23512 line (hipster's osnet of 2026-12-01) is available:
+`packages/system/osnet-apple` builds it (`OSNET_LINE=23512`, the default;
+patch 0016 makes installboot write only the ESP nearest the pool), and the
+Apple drivers, usbvc and audiohd are built for it.
+
+Still open: the camera LED, the internal Wi-Fi (Broadcom BCM4364 on PCIe,
+not behind the T2: it needs a FullMAC PCIe driver and Apple's firmware),
+the brightness keys, and a rare T2 wedge under load (being investigated;
+the Touch Bar's idle dimming is off until then).
+`notes/oi-mac-known-fixes.md` lists the fixes every new Mac needs before
+an image is built.
 
 ## Build
 

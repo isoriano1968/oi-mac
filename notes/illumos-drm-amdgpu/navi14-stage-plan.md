@@ -411,8 +411,8 @@ USB keyboard may need a USB-A hub on a working port.
 
 ## Stage 3 on the installed OI (2026-12-02): test BE with crash dump
 
-OI now runs from the 16,1's internal SSD (BE openindiana-mbp16, ssh,
-rpool/dump configured, savecore on). It carries the drm stack
+OI now runs from the 16,1's internal SSD (BE openindiana-mbp16, ssh
+oi-mbpro16, rpool/dump configured, savecore on). It carries the drm stack
 0.0.2.10 (Polaris alias only) and no Navi 14 firmware; vgatext drives the
 EFI framebuffer (3584x2240) as the console and gdm runs on it.
 
@@ -436,7 +436,7 @@ directory) makes a one-boot test BE navi14-t1 (beadm activate -t) with the
 stack 0.0.2.13 (amdgpu/navi14-dc12 + e578c40, built on oi-x7) and the
 Navi 14 firmware, vgatext excluded, deadman on (snooping = 1), panic ->
 crash dump -> reboot into the default BE. The SMF service site/navi14-test
-logs msgbuf to /export/navi14-logs/<date>/ (outside the BEs)
+logs msgbuf to $HOME/navi14-logs/<date>/ (outside the BEs)
 every 0.25 s with sync, then after 60 s (dump device checked) loads amdgpu
 with ip_block_mask 0xffffffff and binds pciex1002,7340.106b.20f (deferred
 attach), then kmstest list, amdtest, egltri, a 5 s pattern. gdm is off in

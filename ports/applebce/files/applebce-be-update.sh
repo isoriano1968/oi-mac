@@ -30,7 +30,8 @@
 # appletp (the multitouch trackpad, with appletp.sha256, appletp_link.so,
 # 60-appletp-trackpad.conf, appletp-xorg, appletp-xorg.xml), it goes into
 # the BE too, with what its package would install, bound to the trackpad
-# interface instead of hid.  If the new driver hangs the Mac,
+# interface instead of hid.  The same for appleaudio (+ .conf, .sha256),
+# a patched usbvc and applebce.conf.  If the new driver hangs the Mac,
 # a power cycle boots the old BE again (beadm activate -t).
 
 PATH=/usr/sbin:/usr/bin:/sbin
@@ -54,7 +55,20 @@ have=$(digest -a sha256 "$mod")
 cur=${1:-$(beadm list -H | awk -F';' '$3 ~ /N/ {print $1}')}
 beadm list -H | awk -F';' '{print $1}' | grep -qx "$cur" || {
 	echo "no BE $cur"; exit 1; }
-be=$(echo "$cur" | sed 's/-bce-[0-9a-f]*$//')-bce-$(echo "$have" | cut -c1-8)
+# the new BE's name: the base without our earlier suffixes, then -tb-<appletb>
+# when the kit has appletb, else -bce-<applebce>; never an existing name
+stem=$(echo "$cur" | sed -E 's/(-(bce|tb)-[0-9a-f]{8})+(-[0-9]+)?$//')
+if [ -f "$dir/applebce-test/appletb.sha256" ]; then
+	be=$stem-tb-$(cut -c1-8 "$dir/applebce-test/appletb.sha256")
+else
+	be=$stem-bce-$(echo "$have" | cut -c1-8)
+fi
+n=1
+base_be=$be
+while beadm list -H | awk -F';' '{print $1}' | grep -qx "$be"; do
+	n=$((n + 1))
+	be=$base_be-$n
+done
 mnt=/tmp/applebce-be.$$
 echo "BE $cur -> $be (module $have)"
 beadm create -e "$cur" "$be" || exit 1
@@ -98,6 +112,63 @@ if [ -f "$tp/usbvc" ]; then
 	echo "usbvc $(cat "$tp/usbvc.sha256")"
 	cp "$tp/usbvc" "$mnt/kernel/drv/amd64/usbvc"
 	chmod 755 "$mnt/kernel/drv/amd64/usbvc"
+fi
+rm -f "$mnt/etc/system.d/appleaudio-debug"
+# applebce.conf: attach at boot (before appleaudio)
+[ -f "$tp/applebce.conf" ] && cp "$tp/applebce.conf" "$mnt/kernel/drv/"
+# the T2's audio (ports/appleaudio), if there is one
+if [ -f "$tp/appleaudio" ]; then
+	if [ "$(cat "$tp/appleaudio.sha256")" != \
+	    "$(digest -a sha256 "$tp/appleaudio")" ]; then
+		echo "appleaudio: wrong sha256"
+		beadm umount "$be"; beadm destroy -F "$be"; exit 1
+	fi
+	echo "appleaudio $(cat "$tp/appleaudio.sha256")"
+	cp "$tp/appleaudio" "$mnt/kernel/drv/amd64/appleaudio"
+	chmod 755 "$mnt/kernel/drv/amd64/appleaudio"
+	cp "$tp/appleaudio.conf" "$mnt/kernel/drv/"
+	if [ -f "$tp/appleaudio.pa" ]; then
+		mkdir -p "$mnt/etc/pulse/default.pa.d"
+		cp "$tp/appleaudio.pa" "$mnt/etc/pulse/default.pa.d/"
+	fi
+	grep -q '^appleaudio ' "$mnt/etc/name_to_major" ||
+	    add_drv -b "$mnt" -n -i '"pciex106b,1803"' appleaudio
+	[ "$2" = debug ] && echo "set appleaudio:appleaudio_debug = 1" > \
+	    "$mnt/etc/system.d/appleaudio-debug"
+fi
+# the Touch Bar (ports/appletb) and its settings app, if there
+if [ -f "$tp/appletb" ]; then
+	if [ "$(cat "$tp/appletb.sha256")" != \
+	    "$(digest -a sha256 "$tp/appletb")" ]; then
+		echo "appletb: wrong sha256"
+		beadm umount "$be"; beadm destroy -F "$be"; exit 1
+	fi
+	echo "appletb $(cat "$tp/appletb.sha256")"
+	cp "$tp/appletb" "$mnt/kernel/drv/amd64/appletb"
+	chmod 755 "$mnt/kernel/drv/amd64/appletb"
+	cp "$tp/appletb_link.so" "$mnt/usr/lib/devfsadm/linkmod/"
+	cp "$tp/appletbctl" "$mnt/usr/sbin/appletbctl"
+	chmod 555 "$mnt/usr/sbin/appletbctl"
+	mkdir -p "$mnt/etc/appletb" "$mnt/usr/lib/appletb" \
+	    "$mnt/lib/svc/manifest/system/input" "$mnt/etc/xdg/autostart"
+	cp "$tp/appletb-settings" "$mnt/lib/svc/method/"
+	chmod 555 "$mnt/lib/svc/method/appletb-settings"
+	cp "$tp/appletb-settings.xml" "$mnt/lib/svc/manifest/system/input/"
+	cp "$tp/appletb-idle" "$mnt/usr/lib/appletb/appletb-idle"
+	chmod 555 "$mnt/usr/lib/appletb/appletb-idle"
+	cp "$tp/appletb-idle.desktop" "$mnt/etc/xdg/autostart/"
+	cp "$tp/appletb.exec_attr" "$mnt/etc/security/exec_attr.d/appletb"
+	if grep -q '^appletb ' "$mnt/etc/name_to_major"; then
+		update_drv -b "$mnt" -a -i '"usbif5ac,8302.config1.0"' appletb
+		update_drv -b "$mnt" -a -i '"usbif5ac,8102.config1.0"' appletb
+		update_drv -b "$mnt" -a -m 'ctl 0666 root sys' appletb
+	else
+		add_drv -b "$mnt" -n -m 'ctl 0666 root sys' -i \
+		    '"usbif5ac,8302.config1.0" "usbif5ac,8102.config1.0"' \
+		    appletb
+	fi
+	[ -f "$tp/mac-input" ] && cp "$tp/mac-input" "$mnt/usr/bin/mac-input" &&
+	    chmod 555 "$mnt/usr/bin/mac-input"
 fi
 # bring-up logging for the test boot (remove the file to quiet it)
 rm -f "$mnt/etc/system.d/applebce-debug"

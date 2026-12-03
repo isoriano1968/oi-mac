@@ -201,8 +201,18 @@ atopcase_unpack(atopcase_kbd_t *kb, const uint8_t *rep, atopcase_key_cb_t cb)
 		/* modifier usages also come as bits: ignore them here */
 		if (keys[i] >= 224 && keys[i] <= 231)
 			continue;
-		emit[i] = (fn && atopcase_fn_layer) ?
-		    atopcase_fn_map(keys[i]) : keys[i];
+		emit[i] = keys[i];
+		/*
+		 * Apple ISO keyboards report the key left of 1 as 0x64 and
+		 * the key right of left Shift as 0x35 (Linux hid-apple
+		 * iso_layout swaps them as well).
+		 */
+		if (atopcase_iso_swap && emit[i] == 0x35)
+			emit[i] = 0x64;
+		else if (atopcase_iso_swap && emit[i] == 0x64)
+			emit[i] = 0x35;
+		if (fn && atopcase_fn_layer)
+			emit[i] = atopcase_fn_map(emit[i]);
 		cb(kb, emit[i], KEY_PRESSED);
 	}
 
@@ -235,6 +245,29 @@ atopcase_kbd_report(atopcase_t *sc, const uint8_t *rep, uint16_t len)
 	if (kb->ak_open && kb->ak_kbtrans != NULL)
 		atopcase_unpack(kb, rep, atopcase_key_streams);
 	mutex_exit(&kb->ak_lock);
+}
+
+/*
+ * Whether a key or modifier is down (from the last report).  While one is,
+ * the worker polls instead of waiting for the GPE, so that a release whose
+ * GPE was lost does not leave kbtrans repeating the key.
+ */
+boolean_t
+atopcase_kbd_held(atopcase_t *sc)
+{
+	atopcase_kbd_t *kb = &sc->as_kbd;
+	boolean_t held = B_FALSE;
+	int i;
+
+	mutex_enter(&kb->ak_lock);
+	if (kb->ak_last_mods != 0)
+		held = B_TRUE;
+	for (i = 0; i < ATOPCASE_KBD_NKEYS && !held; i++) {
+		if (kb->ak_last_raw[i] != 0)
+			held = B_TRUE;
+	}
+	mutex_exit(&kb->ak_lock);
+	return (held);
 }
 
 /* kbtrans LED_* bits to the HID output report bits */
@@ -323,6 +356,8 @@ atopcase_open(queue_t *qp, dev_t *devp, int flag, int sflag, cred_t *credp)
 		return (ENXIO);
 	if (getminor(*devp) == ATOPCASE_MINOR_MOUSE)
 		return (atopcase_tpad_open(sc, qp, sflag, credp));
+	if (getminor(*devp) == ATOPCASE_MINOR_CTL)
+		return (atopcase_ctl_open(sc, qp, sflag));
 	if (getminor(*devp) != ATOPCASE_MINOR_KBD)
 		return (ENXIO);
 	kb = &sc->as_kbd;
@@ -391,6 +426,8 @@ atopcase_close(queue_t *qp, int flag, cred_t *credp)
 	struct kbtrans *kbt;
 
 	/* The mouse stream's q_ptr is the trackpad state, not the softc */
+	if (qp->q_ptr == &atopcase_ctl_marker)
+		return (atopcase_ctl_close(qp));
 	if (atopcase_state != NULL && qp->q_ptr == &atopcase_state->as_tpad)
 		return (atopcase_tpad_close(qp));
 	sc = qp->q_ptr;
@@ -498,6 +535,8 @@ atopcase_wsrv(queue_t *qp)
 	atopcase_t *sc = qp->q_ptr;
 	mblk_t *mp;
 
+	if (qp->q_ptr == &atopcase_ctl_marker)
+		return (atopcase_ctl_wsrv(qp));
 	if (atopcase_state != NULL && qp->q_ptr == &atopcase_state->as_tpad)
 		return (atopcase_tpad_wsrv(qp));
 
