@@ -37,3 +37,4 @@ notes/macpro-2013/acpi-tables/
 notes/macpro-2013/linux-*.txt
 notes/macpro-2013/dpm6/dpm6-boot-messages.txt
 notes/macpro-2013/sram*/sram-lines.txt
+ports/bwfm/files/bwfm_srom12_*.h

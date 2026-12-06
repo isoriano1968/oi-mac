@@ -244,8 +244,7 @@ $(BUILD_DIR)/bwfm: $(OBJS:%=$(BUILD_DIR)/%)
 TEST_CFLAGS=	-m64 -O1 -g -std=gnu99 -Wall -Werror -Wno-unused-function \
 		-Wno-sign-compare
 $(BUILD_DIR)/bwfm_util_test: files/bwfm_util_test.c $(SRC)/bwfm_util.c \
-    $(SRC)/bwfm_srom.c $(SRC)/bwfm_util.h $(SRC)/bwfm_srom12_tbl.h \
-    files/bwfm_srom12_mbp143.h
+    $(SRC)/bwfm_srom.c $(SRC)/bwfm_util.h $(SRC)/bwfm_srom12_tbl.h
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(TEST_CFLAGS) -I$(SRC) -o $(@:$(CURDIR)/%=%) \
 	    files/bwfm_util_test.c $(SRC)/bwfm_util.c $(SRC)/bwfm_srom.c

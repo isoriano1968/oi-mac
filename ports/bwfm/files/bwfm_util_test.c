@@ -671,8 +671,17 @@ test_cis(void)
 	    "multicast MAC dropped");
 }
 
-/* revision 12: the MacBook Pro 14,3 image (MAC address replaced) */
+/*
+ * revision 12: the device checks need a real SROM image as a C table
+ * (files/bwfm_srom12_mbp143.h, uint16_t srom12_mbp143[512], MAC address
+ * replaced by 00:00:5e:00:53:01).  The image is board data of one machine
+ * and is not in this repository: dump your own with the driver's shadow
+ * dump to run them.  Without it only the format checks run.
+ */
+#if __has_include("bwfm_srom12_mbp143.h")
 #include "bwfm_srom12_mbp143.h"
+#define	HAVE_SROM12_IMAGE	1
+#endif
 
 static void
 test_srom12(void)
@@ -681,6 +690,7 @@ test_srom12(void)
 	uint8_t s[BWFM_SROM12_BYTES], mac[6];
 	int i, n;
 
+#ifdef HAVE_SROM12_IMAGE
 	for (i = 0; i < 512; i++)
 		srom_put16(s, 2 * i, srom12_mbp143[i]);
 	CHECK(bwfm_srom_check(s, BWFM_SROM11_BYTES) != 11, "not revision 11");
@@ -825,6 +835,18 @@ test_srom12(void)
 		    strcmp(t2, "aa2g=3\naa5g=3") == 0, "unterminated line");
 	}
 
+	srom_seal(s, sizeof (s));
+	CHECK(bwfm_srom12_nvram(s, sizeof (s), 0x14e4, txt, 2000, mac) == -1,
+	    "small buffer");
+#else
+	(void) memset(s, 0, sizeof (s));
+	srom_put16(s, 2 * 64, 0x9999);			/* signature */
+	srom_put16(s, sizeof (s) - 2, 0x000c);		/* revision 12 */
+	(void) printf("bwfm_util_test: no revision 12 SROM image, "
+	    "device checks skipped\n");
+	(void) i; (void) n; (void) txt;
+#endif
+
 	s[2 * 64] = 0x77;
 	CHECK(bwfm_srom12_check(s, sizeof (s)) == -1, "wrong signature");
 	srom_put16(s, 2 * 64, 0x9999);
@@ -832,8 +854,6 @@ test_srom12(void)
 	CHECK(bwfm_srom12_check(s, sizeof (s)) == -1, "bad CRC");
 	srom_seal(s, sizeof (s));
 	CHECK(bwfm_srom12_check(s, sizeof (s)) == 1, "good CRC");
-	CHECK(bwfm_srom12_nvram(s, sizeof (s), 0x14e4, txt, 2000, mac) == -1,
-	    "small buffer");
 	srom_put16(s, 2 * 72, 0x0100);			/* multicast */
 	srom_seal(s, sizeof (s));
 	CHECK(bwfm_srom12_nvram(s, sizeof (s), 0x14e4, txt, sizeof (txt),
