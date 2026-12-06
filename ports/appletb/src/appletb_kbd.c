@@ -20,11 +20,12 @@
 /*
  * appletb's STREAMS side.
  *
- * The keys of the T2 Macs' Touch Bar (USB 05ac:8302, interface 0): the
+ * The keys of the Touch Bar (T2: USB 05ac:8302, interface 0; T1: the
+ * iBridge 05ac:8600's Touch Bar interface, 2 on the MacBookPro14,3): the
  * same interface takes the Touch Bar's mode report, so appletb binds it
  * instead of hid(4D) and is the keyboard itself, as Linux's
- * hid-appletb-kbd is (GPL-2.0, from the t2linux work; studied as a
- * hardware description only, no code of it is copied).  The minor node is
+ * hid-appletb-kbd (T2) and apple-ib-tb (T1) are (GPL-2.0; studied as a
+ * hardware description only, no code of them is copied).  The minor node is
  * DDI_NT_KEYBOARD: /etc/dacf.conf's ddi_keyboard rule links it under
  * conskbd, as atopcase's.  The Touch Bar sends keyboard reports with
  * Esc and F1-F12 in every mode; in the special-keys mode (media icons)
@@ -97,9 +98,14 @@ appletb_key(appletb_kbd_t *kb, int key, enum keystate state)
 	kbtrans_streams_key(kb->ak_kbtrans, key, state);
 }
 
-/* a report: modifiers by bit, keys against the previous report */
+/*
+ * a report of the Touch Bar's keys: modifiers by bit, keys against the
+ * previous report; in the special-keys mode F10-F12 become the volume
+ * keys (Linux appletb-kbd's keymap; F1-F9's brightness and media keys
+ * have no keyboard-page usage)
+ */
 static void
-appletb_unpack(appletb_kbd_t *kb, const uint8_t *rep)
+appletb_unpack(appletb_kbd_t *kb, const uint8_t *rep, size_t len)
 {
 	uint8_t mods = rep[0];
 	const uint8_t *keys = rep + 2;
@@ -142,7 +148,7 @@ appletb_unpack(appletb_kbd_t *kb, const uint8_t *rep)
 		}
 		if (keys[i] >= 224 && keys[i] <= 231)
 			continue;
-		emit[i] = appletb_mode == APPLETB_MODE_SPCL ?
+		emit[i] = appletb_effective_mode() == APPLETB_MODE_SPCL ?
 		    appletb_spcl_map(keys[i]) : keys[i];
 		if (emit[i] != 0)
 			appletb_key(kb, emit[i], KEY_PRESSED);
@@ -178,7 +184,7 @@ appletb_intr_cb(usb_pipe_handle_t ph, usb_intr_req_t *req)
 	if (len >= 2 + APPLETB_KBD_NKEYS) {
 		mutex_enter(&kb->ak_lock);
 		if (kb->ak_open && kb->ak_kbtrans != NULL)
-			appletb_unpack(kb, r);
+			appletb_unpack(kb, r, len);
 		mutex_exit(&kb->ak_lock);
 	}
 	usb_free_intr_req(req);
@@ -240,10 +246,82 @@ appletb_kbd_stop(appletb_t *atb)
 	kb->ak_ph = NULL;
 }
 
-/* --- kbtrans callbacks: no LEDs, no polled input on the Touch Bar --- */
+/*
+ * The T2's Touch Bar backlight device (8102): Linux's hid-appletb-bl
+ * opens its HID device, so usbhid keeps its interrupt IN endpoint polled
+ * for as long as the driver runs.  Do the same and drop what comes (the
+ * first reports are logged): a T2 whose reports nobody reads may fill
+ * its queues.
+ */
+static void
+appletb_drain_cb(usb_pipe_handle_t ph, usb_intr_req_t *req)
+{
+	appletb_t *atb = (appletb_t *)req->intr_client_private;
+	mblk_t *mp = req->intr_data;
+
+	if (atb->atb_kbd.ak_nlog < 3 && mp != NULL && MBLKL(mp) > 0) {
+		atb->atb_kbd.ak_nlog++;
+		dev_err(atb->atb_dip, CE_CONT, "?backlight device report, "
+		    "%lu bytes: %02x %02x %02x\n", (ulong_t)MBLKL(mp),
+		    mp->b_rptr[0], MBLKL(mp) > 1 ? mp->b_rptr[1] : 0,
+		    MBLKL(mp) > 2 ? mp->b_rptr[2] : 0);
+	}
+	usb_free_intr_req(req);
+}
+
+int
+appletb_drain_start(appletb_t *atb)
+{
+	appletb_kbd_t *kb = &atb->atb_kbd;
+	usb_ep_data_t *epd;
+	usb_intr_req_t *req;
+	usb_pipe_policy_t pol;
+
+	epd = usb_lookup_ep_data(atb->atb_dip, atb->atb_dev_data,
+	    atb->atb_own_if, 0, 0, USB_EP_ATTR_INTR, USB_EP_DIR_IN);
+	if (epd == NULL)
+		return (ENODEV);
+	kb->ak_ep = epd->ep_descr;
+	bzero(&pol, sizeof (pol));
+	pol.pp_max_async_reqs = 1;
+	if (usb_pipe_open(atb->atb_dip, &kb->ak_ep, &pol, USB_FLAGS_SLEEP,
+	    &kb->ak_ph) != USB_SUCCESS)
+		return (EIO);
+	if ((req = usb_alloc_intr_req(atb->atb_dip, 0, USB_FLAGS_SLEEP)) ==
+	    NULL)
+		goto fail;
+	req->intr_client_private = (usb_opaque_t)atb;
+	req->intr_attributes = USB_ATTRS_SHORT_XFER_OK | USB_ATTRS_AUTOCLEARING;
+	req->intr_len = kb->ak_ep.wMaxPacketSize;
+	req->intr_cb = appletb_drain_cb;
+	req->intr_exc_cb = appletb_intr_exc_cb;
+	if (usb_pipe_intr_xfer(kb->ak_ph, req, USB_FLAGS_SLEEP) !=
+	    USB_SUCCESS) {
+		usb_free_intr_req(req);
+		goto fail;
+	}
+	return (0);
+fail:
+	usb_pipe_close(atb->atb_dip, kb->ak_ph, USB_FLAGS_SLEEP, NULL, NULL);
+	kb->ak_ph = NULL;
+	return (EIO);
+}
+
+void
+appletb_drain_stop(appletb_t *atb)
+{
+	appletb_kbd_stop(atb);
+}
+
+/* --- kbtrans callbacks: the Touch Bar has no LEDs, no polled input --- */
 
 static void
 appletb_setled(struct kbtrans_hardware *hw, int leds)
+{
+}
+
+static void
+appletb_polled_setled(struct kbtrans_hardware *hw, int leds)
 {
 }
 
@@ -256,7 +334,7 @@ appletb_keycheck(struct kbtrans_hardware *hw, kbtrans_key_t *key,
 
 static struct kbtrans_callbacks appletb_callbacks = {
 	appletb_setled,
-	appletb_setled,
+	appletb_polled_setled,
 	appletb_keycheck,
 };
 
@@ -604,7 +682,7 @@ struct streamtab appletb_str_info = {
 };
 
 /*
- * At attach, on the T2's Touch Bar keyboard interface: its interrupt IN
+ * At attach, on the Touch Bar's keyboard interface: its interrupt IN
  * endpoint, its input report id, and the keyboard node.
  */
 int

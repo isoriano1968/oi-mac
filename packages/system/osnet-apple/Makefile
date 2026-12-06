@@ -21,6 +21,26 @@
 # (notes/oi-apple-installer-eval.md, option a):
 #
 #   driver/usb                         0001 0002  hubd: root pool on USB
+#                                      0017       usbkbm: LED output report
+#                                                 with its report id (T2
+#                                                 Macs' Caps Lock LED)
+#                                      0018       hid: HIDIOCGRDESC, the
+#                                                 report descriptor for
+#                                                 userland (USB joysticks:
+#                                                 libusbhid, SDL, VICE)
+#                                      0020       hid: polls with the
+#                                                 endpoint packet size and
+#                                                 again after transfer errors
+#                                      0021       xhci: address a device
+#                                                 again after its port was
+#                                                 reset (reconnects, cfgadm
+#                                                 configure, usb_reset)
+#   system/header/header-usb           0018       <sys/usb/clients/hid/hid.h>
+#                                                 with HIDIOCGRDESC
+#   driver/audio                       0019       audio: OSS SETFRAGMENT and
+#                                                 POLICY size the stream's
+#                                                 buffer (PulseAudio's
+#                                                 module-oss latency)
 #   system/kernel/platform             0003       console on the GPU that owns
 #                                                 the UEFI framebuffer (unix,
 #                                                 consconfig_dacf, gfx_private)
@@ -96,8 +116,16 @@ OSNET_VERSION=		0.5.11-2026.0.0.23512
 OSNET_BRANCH=		2026.0.0.23512
 # .1: first build on 23512 (patches 0001-0015); userland.info.git-rev set
 # (until 23464.4 and 23395.4 it was the unexpanded "$(OI_USERLAND_REV)");
-# .2: patch 0016 (installboot: ESP nearest the pool, dry run)
-APPLE_REV=		2
+# .2: patch 0016 (installboot: ESP nearest the pool, dry run);
+# .3: patch 0017 (usbkbm: LED report with its report id; was
+# ports/usbkbm-ledid as a hand-copied module);
+# .4: patch 0018 (hid: HIDIOCGRDESC report descriptor ioctl) and
+# system/header/header-usb, which delivers its header;
+# .5: patch 0019 (audio: OSS fragment hints take effect) and driver/audio;
+# .6: patch 0020 (hid: input stopped after one interrupt transfer error);
+# .7: patch 0021 (xhci: a device whose port was reset kept a stale slot
+# address, every transfer a USB Transaction Error)
+APPLE_REV=		7
 COMPONENT_ARCHIVE_HASH=	\
 	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
 OI_USERLAND_REV=	f0453fcac9c78997b37c7213123490ac423f58d4
@@ -158,7 +186,7 @@ OI_COMPONENT=		components/openindiana/illumos-gate
 
 PACKAGES=	driver/usb system/kernel/platform system/boot/loader SUNWcs \
 		system/extended-system-utilities driver/network/bge \
-		driver/storage/nvme
+		driver/storage/nvme system/header/header-usb driver/audio
 
 ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
 SRC_DIR=		$(BUILD_DIR)/$(COMPONENT_SRC)

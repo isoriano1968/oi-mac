@@ -481,6 +481,62 @@ code, not into a permanent tunable.
 
 ### 4. Touch Bar (research only)
 
+**2026-11-16, on the machine: the T1 is in recovery mode.** `cfgadm -lv`
+shows usb1/3 as "Apple Mobile Device (Recovery Mode)", CPID 8002 (the T1),
+and no 05ac:8600 iBridge; prtconf has no iBridge node. So there is no
+Touch Bar, camera or light-sensor interface for appletb to bind to.
+- Cause: the T1 has no firmware in ROM. At every power-on, the Mac's boot
+  firmware loads its OS from the internal disk's EFI partition,
+  `EFI/APPLE/EMBEDDEDOS/` (`combined.memboot`, about 30 MB; personalised
+  to the chip). The OI whole-disk install (`zpool create -B`) made a new,
+  empty ESP, so that folder is gone; we then put FAT16 and the loader
+  there (notes/illumos-esp-4kn). The Linux T1 projects report the same
+  after whole-disk installs.
+- Not fixable from a driver, a USB reset or a cold power-off.
+- Ways back (each the user's decision; none tested here):
+  1. macOS (Internet Recovery, Cmd-Option-R) installing macOS writes
+     `EFI/APPLE` back. It needs room on the internal disk, i.e. a
+     repartition, so not without a plan for the OI pool.
+  2. `t1-revive` (Linux, github.com/niconistal/t1-revive): has the T1
+     fetch its Apple-signed data from Apple's servers and rebuilds the
+     folder, from Linux alone. Needs a live Linux with network, mains
+     power, about 5 min. Reported working on a 14,3 and others; one 14,3
+     report says the firmware did not load from the ESP afterwards.
+  3. A copy of `EFI/APPLE` from this machine, if one exists (it is
+     personalised, so not from another Mac).
+  Whether Apple's firmware reads `EMBEDDEDOS` from a FAT16 ESP with
+  4096-byte sectors is open (it boots our loader from it).
+- **2026-11-17, recheck of the final4-final6 runs: still recovery, and no
+  USB configuration switch can change it.** The 05ac:1281 node
+  (`prtconf -v`, final6b facts) has `usb-num-configs` 1 and bcdDevice
+  0000. Its one configuration is Apple's iBoot recovery layout:
+  interface 0 class FE/01/02 (DFU) with bulk OUT 0x04 (image upload),
+  interface 1 class FF/FF/51, alt 1 with bulk 0x81/0x02 (the iBoot
+  command channel). Serial `CPID:8002 ... IBFL:3D`. There is no HID
+  interface, no camera and no second configuration: 05ac:8600 is a
+  different device that only exists once the T1's OS (bridgeOS/eOS from
+  `EFI/APPLE/EMBEDDEDOS`) runs. So the driver side (mode + display
+  requests on 05ac:8600, as Linux apple-ib-tb; mainline hid-appletb-kbd
+  covers the T2's 05ac:8302 only) cannot be tested until the files are
+  back. Linux has no in-kernel path from 1281 to 8600 either; it is the
+  Mac firmware that uploads `combined.memboot` at every power-on.
+- t1-revive (README read 2026-11-17): rebuilds `combined.memboot`,
+  `FDRData`, `version.plist` via Apple's TSS (gs.apple.com) and FDR
+  service, and **writes new factory data into the T1** (no undo beyond a
+  saved `EFI/APPLE`). Arch Linux, root, mains power, network. Its issue
+  #7: on a 14,3 the firmware did not load the staged `EMBEDDEDOS` at cold
+  boot (open). Not something appletb may do (T1 = Secure Enclave/Touch ID).
+- Esc until then: atopcase's Fn layer, Fn + the key left of 1 (` on ANSI,
+  ^ on ISO after the iso swap) = Esc, Fn+1..= = F1-F12, in the console
+  and in X (mapped in the kernel before kbtrans).
+- appletb 0.5.11-2026.0.0.2 also binds `usb5ac,1281`: it does not
+  attach, and for CPID:8002 it says "T1 in recovery mode: Touch Bar
+  firmware not running" (other Apple devices in recovery: silent).
+- Installer lesson (OI-Apple installer): on T1 (and T2) Macs the ESP's
+  `EFI/APPLE` must survive the install: back it up before the pool is
+  created, restore it into the new ESP after installboot.
+
+
 - The T1 (iBridge, USB 05ac:8600) only shows Esc/F-keys once a driver
   sets its mode (Linux apple-ib-tb, GPL, reference only: a HID feature
   report for the mode and one for the display).
@@ -762,3 +818,27 @@ Switching GPUs at run time (vga_switcheroo-like) is not planned.
    upstreamable)?
 4. Wi-Fi: start the bwfm port (a project of its own), or wired adapters
    only for now?
+
+## 8. Status 2026-12-06
+
+- **T1 back from recovery.** The T1 had to be restored once from macOS:
+  macOS Ventura, booted from an external SSD, brought it out of recovery;
+  since then the iBridge (05ac:8600) comes up under OpenIndiana too. The
+  ESP lesson above stands: an install must keep `EFI/APPLE`.
+- **Touch Bar on the T1** (appletb 23512.6 + atopcase 23512.2): the T1
+  sends F1-F12 in every mode, and in the special-keys mode hid/usbkbm
+  passed those on as plain F-keys, so the icons did nothing. appletb now
+  binds the iBridge's Touch Bar interface too and is its keyboard, as on
+  the T2 (F10-F12 become Mute, Volume Down, Volume Up); each T1 instance
+  drives only its own interface (the mode on the Touch Bar interface, the
+  display on the light sensor one). atopcase gives the Fn state to appletb
+  (`atopcase_fn_register()`), so Fn held shows F1-F12. Volume and media
+  keys confirmed working on 2026-12-06; Esc and Fn + F1-F12 not yet
+  confirmed.
+- **Keyboard and trackpad** (atopcase) work.
+- **Internal Wi-Fi** (BCM43602) works with bwfm and a user-supplied NVRAM
+  file (`bwfm_nvram_mode = 6`), about 5 MB/s: see
+  notes/mbp16-bcm4364-wifi.md, section 8.
+- **Touch ID** is not supported: the sensor belongs to the Secure Enclave
+  in the T1, and Apple offers no interface to it for other operating
+  systems.

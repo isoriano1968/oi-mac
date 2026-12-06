@@ -53,6 +53,7 @@
  */
 
 #include <sys/types.h>
+#include <sys/errno.h>
 #include <sys/ddi.h>
 #include <sys/sunddi.h>
 #include <sys/cmn_err.h>
@@ -68,7 +69,25 @@
 
 #define	VHU_EP_QLEN		16	/* entries of an endpoint's queues */
 #define	VHU_CTRL_TIMEOUT	5	/* seconds, when the request has none */
-#define	VHU_BULK_MAX		(64 * 1024)
+/*
+ * The largest bulk transfer: the endpoint's DMA buffer grows to it on
+ * demand.  The reference drivers have no limit (a URB's own buffer); the
+ * largest client is appletbfb, which sends a whole Touch Bar frame in one
+ * transfer as Linux appletbdrm does (60 x 2170 x 3 bytes and the request
+ * header and footer, about 382 KB).  Interrupt IN polls stay at the
+ * length their client asks for.
+ */
+#define	VHU_BULK_MAX		(512 * 1024)
+
+/*
+ * Bulk IN requests on the T2 at once: as many as ENDPOINT_CREATE declares
+ * (BCE_VBULK_ACTIVE_POW2), as the reference keeps that many URBs active
+ * (BCE_VHCI_BULK_MAX_ACTIVE_URBS).  With one, the FaceTime camera's
+ * stream (bulk, about 40 MB/s at 720p) waits for the host between
+ * requests; the T2 then pauses the endpoint over and over and the stream
+ * stops.
+ */
+#define	VHU_BIN_MAX		(1 << BCE_VBULK_ACTIVE_POW2)
 #define	VHU_SETUP_LEN		8	/* a control setup packet */
 #define	VHU_EP_IDX(a)		(((a) & USB_EP_NUM_MASK) + \
 				(((a) & USB_EP_DIR_IN) && \
@@ -109,6 +128,26 @@ uint32_t applebce_autosuspend_ids[8] = {
 	0x05ac8262,		/* ambient light sensor */
 };
 
+/*
+ * The time of the last key press on a keyboard behind the T2 (modifier
+ * keys alone do not count), for appletp's "disable while typing": the
+ * internal keyboard and the trackpad are interfaces of one device, and
+ * whichever driver owns the keyboard (hid + usbkbm, or appletb), its
+ * reports pass here.  gethrtime(), 0 = none yet.  Any report with a key
+ * down sets it (the old interface, kept for older appletp modules).
+ */
+volatile hrtime_t applebce_last_keypress;
+
+/*
+ * The last key presses (applebce_keypress_get()): each key that goes down
+ * in a report, with the modifiers then down and when the oldest other key
+ * still down went down, so that appletp can tell typing from held keys
+ * and shortcuts as libinput does.  A ring under applebce_kp_lock.
+ */
+kmutex_t applebce_kp_lock;		/* mutex_init in _init */
+static applebce_keypress_t applebce_kp[APPLEBCE_KP_RING];
+static uint64_t applebce_kp_seq;	/* presses so far */
+
 typedef struct vhu_ep vhu_ep_t;
 typedef struct vhu_dev vhu_dev_t;
 
@@ -145,6 +184,14 @@ typedef struct vhu_req {
 	usb_opaque_t	vr_req;
 } vhu_req_t;
 
+/* A bulk IN request on the T2 (vhu_bin_*()) */
+typedef struct vhu_bin {
+	usb_bulk_req_t	*bi_req;
+	size_t		bi_len;
+	bce_dma_t	bi_buf;		/* its own buffer: several in flight */
+	boolean_t	bi_posted;	/* on the T2's queue (not taken back) */
+} vhu_bin_t;
+
 struct vhu_ep {
 	vhu_dev_t		*ve_dev;
 	uint8_t			ve_addr;	/* bEndpointAddress */
@@ -176,11 +223,27 @@ struct vhu_ep {
 	boolean_t		ve_reset;	/* reset before the next one */
 	boolean_t		ve_halting;	/* abort or reset under way */
 	uint_t			ve_nin;		/* IN completions (debug) */
+	boolean_t		ve_kbd;		/* a boot keyboard's IN ep */
+	uint8_t			ve_kbd_keys[6];	/* keys down in its last report */
+	hrtime_t		ve_kbd_down[6];	/* when each went down */
+	boolean_t		ve_fnkbd;	/* the internal keyboard's */
+	boolean_t		ve_fn;		/* its Fn key is down */
 	usb_cr_t		ve_abort_cr;
 	timeout_id_t		ve_tid;
 	vhu_req_t		*ve_qhead, *ve_qtail;
 	usb_intr_req_t		*ve_poll;	/* IN polling: the original */
 	boolean_t		ve_stop_poll;
+
+	/*
+	 * Bulk IN: up to VHU_BIN_MAX requests on the T2, oldest first (the
+	 * T2 completes them in order); ve_cur is not used.
+	 */
+	boolean_t		ve_bin;
+	vhu_bin_t		ve_bins[VHU_BIN_MAX];
+	uint_t			ve_bin_head, ve_bin_n;
+	usb_opaque_t		ve_bin_abort;	/* to take back; NULL: all */
+	usb_opaque_t		ve_tid_req;	/* the request ve_tid is for */
+	boolean_t		ve_stalled;	/* the T2 said so: reset it */
 };
 
 typedef enum {
@@ -607,6 +670,187 @@ vhu_ep_sqcb(bce_sq_t *sq, void *arg)
 static void vhu_ep_free(vhu_t *, vhu_ep_t *);
 static void vhu_idle_scan(vhu_t *);
 
+/*
+ * Is endpoint `ea' in a HID boot keyboard interface (class 3, protocol
+ * 1) of the device's active configuration?  From the raw descriptors.
+ */
+static boolean_t
+vhu_is_kbd_ep(usba_device_t *ud, uint8_t ea)
+{
+	const uchar_t *d;
+	uint_t len, off = 0, ndx;
+	boolean_t kbd = B_FALSE;
+
+	if (ud == NULL || ud->usb_cfg_array == NULL)
+		return (B_FALSE);
+	ndx = ud->usb_active_cfg_ndx;
+	if (ndx >= ud->usb_cfg_array_length || ud->usb_cfg_array_len == NULL ||
+	    ndx >= ud->usb_cfg_array_len_length)
+		return (B_FALSE);
+	d = ud->usb_cfg_array[ndx];
+	len = ud->usb_cfg_array_len[ndx];
+	while (d != NULL && off + 2 <= len && d[off] >= 2) {
+		if (d[off + 1] == USB_DESCR_TYPE_IF && off + 8 <= len)
+			kbd = d[off + 5] == 3 && d[off + 7] == 1;
+		else if (d[off + 1] == USB_DESCR_TYPE_EP && off + 3 <= len &&
+		    d[off + 2] == ea)
+			return (kbd);
+		off += d[off];
+	}
+	return (B_FALSE);
+}
+
+/* a key usage of the boot report's key array: not "none" or an error */
+#define	VHU_KEY(u)	((u) > 3 && ((u) < 0xe0 || (u) > 0xe7))
+
+/*
+ * appletb's Fn function (applebce_fn_register()) and the other listeners
+ * (applebce_fn_add()), under applebce_kp_lock
+ */
+static applebce_fn_cb_t applebce_fn_cb;
+static applebce_fn_cb_t applebce_fn_more[APPLEBCE_FN_LISTENERS];
+
+void
+applebce_fn_register(applebce_fn_cb_t cb)
+{
+	mutex_enter(&applebce_kp_lock);
+	applebce_fn_cb = cb;
+	mutex_exit(&applebce_kp_lock);
+}
+
+int
+applebce_fn_add(applebce_fn_cb_t cb)
+{
+	uint_t i;
+	int rv = ENOSPC;
+
+	mutex_enter(&applebce_kp_lock);
+	for (i = 0; i < APPLEBCE_FN_LISTENERS; i++) {
+		if (applebce_fn_more[i] == NULL) {
+			applebce_fn_more[i] = cb;
+			rv = 0;
+			break;
+		}
+	}
+	mutex_exit(&applebce_kp_lock);
+	return (rv);
+}
+
+void
+applebce_fn_remove(applebce_fn_cb_t cb)
+{
+	uint_t i;
+
+	mutex_enter(&applebce_kp_lock);
+	for (i = 0; i < APPLEBCE_FN_LISTENERS; i++) {
+		if (applebce_fn_more[i] == cb)
+			applebce_fn_more[i] = NULL;
+	}
+	mutex_exit(&applebce_kp_lock);
+}
+
+/* a device of the Mac's internal keyboard (Linux appletb-kbd's test) */
+static boolean_t
+vhu_is_internal_kbd(usba_device_t *ud)
+{
+	return (ud != NULL && ud->usb_product_str != NULL &&
+	    strstr(ud->usb_product_str, "Internal Keyboard") != NULL);
+}
+
+uint_t
+applebce_keypress_get(uint64_t after, applebce_keypress_t *kp, uint_t max)
+{
+	uint64_t s, first;
+	uint_t n = 0;
+
+	mutex_enter(&applebce_kp_lock);
+	first = applebce_kp_seq > APPLEBCE_KP_RING ?
+	    applebce_kp_seq - APPLEBCE_KP_RING + 1 : 1;
+	if (applebce_kp_seq > max && applebce_kp_seq - max + 1 > first)
+		first = applebce_kp_seq - max + 1;
+	for (s = MAX(after + 1, first); s <= applebce_kp_seq && n < max; s++)
+		kp[n++] = applebce_kp[s % APPLEBCE_KP_RING];
+	mutex_exit(&applebce_kp_lock);
+	return (n);
+}
+
+/*
+ * A keyboard report (ep->ve_lock held): the keys that went down since the
+ * endpoint's last report are presses; keys that stay down (held, or the
+ * keyboard sending the same report again) are not.
+ */
+static void
+vhu_kbd_report(vhu_ep_t *ep, const uint8_t *r, size_t len)
+{
+	uint8_t keys[6], mods;
+	hrtime_t down[6], now = gethrtime(), held;
+	applebce_keypress_t *kp;
+	uint_t first, i, j;
+	boolean_t any = B_FALSE;
+
+	/* boot report: mods, reserved, 6 keys; with a report id one more */
+	if (len == 8)
+		first = 2;
+	else if (len >= 9)
+		first = 3;
+	else
+		return;
+	mods = r[first - 2];
+	/* the internal keyboard's Fn: the byte after the six keys */
+	if (ep->ve_fnkbd && len >= first + 7 &&
+	    (r[first + 6] != 0) != ep->ve_fn) {
+		uint_t l;
+
+		ep->ve_fn = r[first + 6] != 0;
+		mutex_enter(&applebce_kp_lock);
+		if (applebce_fn_cb != NULL)
+			applebce_fn_cb(ep->ve_fn);
+		for (l = 0; l < APPLEBCE_FN_LISTENERS; l++) {
+			if (applebce_fn_more[l] != NULL)
+				applebce_fn_more[l](ep->ve_fn);
+		}
+		mutex_exit(&applebce_kp_lock);
+	}
+	for (i = 0; i < 6; i++) {
+		keys[i] = first + i < len ? r[first + i] : 0;
+		down[i] = 0;
+		if (keys[i] > 1 && (keys[i] < 0xe0 || keys[i] > 0xe7))
+			any = B_TRUE;
+		if (!VHU_KEY(keys[i]))
+			continue;
+		for (j = 0; j < 6; j++) {
+			if (ep->ve_kbd_keys[j] == keys[i])
+				down[i] = ep->ve_kbd_down[j];
+		}
+	}
+	if (any)
+		applebce_last_keypress = now;
+	for (i = 0; i < 6; i++) {
+		if (!VHU_KEY(keys[i]) || down[i] != 0)
+			continue;
+		/* a press: the oldest other key down (not pressed now) */
+		held = 0;
+		for (j = 0; j < 6; j++) {
+			if (j != i && down[j] != 0 &&
+			    (held == 0 || down[j] < held))
+				held = down[j];
+		}
+		mutex_enter(&applebce_kp_lock);
+		kp = &applebce_kp[++applebce_kp_seq % APPLEBCE_KP_RING];
+		kp->akp_seq = applebce_kp_seq;
+		kp->akp_time = now;
+		kp->akp_usage = keys[i];
+		kp->akp_mods = mods;
+		kp->akp_held = held;
+		mutex_exit(&applebce_kp_lock);
+	}
+	for (i = 0; i < 6; i++) {
+		ep->ve_kbd_keys[i] = VHU_KEY(keys[i]) ? keys[i] : 0;
+		ep->ve_kbd_down[i] = VHU_KEY(keys[i]) ?
+		    (down[i] != 0 ? down[i] : now) : 0;
+	}
+}
+
 static vhu_ep_t *
 vhu_ep_create(vhu_dev_t *vd, const usb_ep_descr_t *ed)
 {
@@ -627,6 +871,12 @@ vhu_ep_create(vhu_dev_t *vd, const usb_ep_descr_t *ed)
 	    ed->bEndpointAddress;
 	ep->ve_type = type;
 	ep->ve_maxp = mps & 0x7ff;
+	ep->ve_kbd = type == USB_EP_ATTR_INTR &&
+	    (ed->bEndpointAddress & USB_EP_DIR_IN) &&
+	    vhu_is_kbd_ep(vd->vd_ud, ed->bEndpointAddress);
+	ep->ve_fnkbd = ep->ve_kbd && vhu_is_internal_kbd(vd->vd_ud);
+	ep->ve_bin = type == USB_EP_ATTR_BULK &&
+	    (ed->bEndpointAddress & USB_EP_DIR_IN);
 	mutex_init(&ep->ve_lock, NULL, MUTEX_DRIVER, NULL);
 	ep->ve_h_in.h_ep = ep->ve_h_out.h_ep = ep->ve_h_tmo.h_ep = ep;
 	ep->ve_h_abt.h_ep = ep->ve_h_rst.h_ep = ep;
@@ -702,11 +952,23 @@ fail:
 	return (NULL);
 }
 
+/*
+ * Wait for everything queued: recovery tasks first (they post events),
+ * then the event task queue.
+ */
+static void
+vhu_tq_drain(bce_vhci_t *vh)
+{
+	ddi_taskq_wait(vh->vh_rtq);
+	ddi_taskq_wait(vh->vh_tq);
+}
+
 /* The queues and memory of an endpoint the T2 no longer uses */
 static void
 vhu_ep_free(vhu_t *vu, vhu_ep_t *ep)
 {
 	applebce_t *ab = vu->vu_vh->vh_ab;
+	uint_t i;
 
 	if (ep->ve_sq_in != NULL)
 		bce_sq_destroy(ab, ep->ve_sq_in);
@@ -717,9 +979,11 @@ vhu_ep_free(vhu_t *vu, vhu_ep_t *ep)
 	ep->ve_sq_in = ep->ve_sq_out = NULL;
 	ep->ve_cq = NULL;
 	/* events still queued for this endpoint run before it goes */
-	ddi_taskq_wait(vu->vu_vh->vh_tq);
+	vhu_tq_drain(vu->vu_vh);
 	bce_dma_free(&ep->ve_setup);
 	bce_dma_free(&ep->ve_buf);
+	for (i = 0; i < VHU_BIN_MAX; i++)
+		bce_dma_free(&ep->ve_bins[i].bi_buf);
 	mutex_destroy(&ep->ve_lock);
 	kmem_free(ep, sizeof (*ep));
 }
@@ -727,7 +991,13 @@ vhu_ep_free(vhu_t *vu, vhu_ep_t *ep)
 /*
  * Transfers
  */
+static void vhu_reset_post(vhu_ep_t *);
 static void vhu_xfer_start(vhu_ep_t *);
+static void vhu_bin_start(vhu_ep_t *);
+static void vhu_bin_aborted(vhu_ep_t *);
+static void vhu_drain(vhu_ep_t *, bce_sq_t *);
+static void vhu_ep_halt(vhu_ep_t *);
+static void vhu_halt_task(void *);
 
 static mblk_t *
 vhu_req_data(vhu_ep_t *ep, usb_opaque_t req)
@@ -776,7 +1046,7 @@ vhu_post(bce_sq_t *sq, uint64_t pa, size_t len)
  * asynchronous queue, as in the reference drivers.
  */
 static int
-vhu_post_in(vhu_ep_t *ep)
+vhu_post_in_buf(vhu_ep_t *ep, bce_dma_t *buf, size_t len)
 {
 	bce_vhci_t *vh = ep->ve_dev->vd_vhu->vu_vh;
 	bce_sqe_t *e;
@@ -785,20 +1055,26 @@ vhu_post_in(vhu_ep_t *ep)
 
 	if (bce_sq_reserve(ep->ve_sq_in, 0) != 0)
 		return (EAGAIN);
-	(void) ddi_dma_sync(ep->ve_buf.bd_dmah, 0, 0, DDI_DMA_SYNC_FORDEV);
+	(void) ddi_dma_sync(buf->bd_dmah, 0, 0, DDI_DMA_SYNC_FORDEV);
 	bzero(&m, sizeof (m));
 	m.bv_cmd = BCE_VCMD_TRANSFER_REQUEST;
 	m.bv_param1 = vhu_ep_p1(ep);
-	m.bv_param2 = ep->ve_len;
+	m.bv_param2 = len;
 	if ((ret = vh_mq_write(vh, VQ_ASYNC, &m)) != 0) {
 		bce_sq_unreserve(ep->ve_sq_in);
 		return (ret);
 	}
 	e = bce_sq_fill(ep->ve_sq_in);
-	e->bs_addr = ep->ve_buf.bd_pa;
-	e->bs_len = ep->ve_len;
+	e->bs_addr = buf->bd_pa;
+	e->bs_len = len;
 	bce_sq_ring(ep->ve_sq_in);
 	return (0);
+}
+
+static int
+vhu_post_in(vhu_ep_t *ep)
+{
+	return (vhu_post_in_buf(ep, &ep->ve_buf, ep->ve_len));
 }
 
 /* OUT data the T2 asked for: at most what it asked, from ve_off on */
@@ -874,14 +1150,14 @@ vhu_finish(vhu_ep_t *ep, usb_cr_t cr, size_t got)
 	/*
 	 * A protocol stall of endpoint 0 ends with the next setup packet
 	 * (the 16,1's T2 refuses ENDPOINT_RESET for it: status 2, seen on
-	 * the internal keyboard's LED SET_REPORT); only a transfer that
-	 * got no answer resets the endpoint.
+	 * the internal keyboard's LED SET_REPORT).  A timeout is a cancel,
+	 * as the reference's (pause, flush, active: vhu_abort_cur()), with
+	 * no ENDPOINT_RESET after it; only a failed completion resets.
 	 */
-	if (ep->ve_type == USB_EP_ATTR_CONTROL && (cr == USB_CR_TIMEOUT ||
-	    cr == USB_CR_DEV_NOT_RESP) && !ep->ve_reset) {
+	if (ep->ve_type == USB_EP_ATTR_CONTROL && cr == USB_CR_DEV_NOT_RESP &&
+	    !ep->ve_reset) {
 		ep->ve_reset = B_TRUE;
-		vh_ev_post(ep->ve_dev->vd_vhu->vu_vh, VQ_XFER, NULL,
-		    &ep->ve_h_rst);
+		vhu_reset_post(ep);
 	}
 
 	if (req != NULL && ep->ve_poll != NULL &&
@@ -904,6 +1180,8 @@ vhu_finish(vhu_ep_t *ep, usb_cr_t cr, size_t got)
 				(void) ddi_dma_sync(ep->ve_buf.bd_dmah, 0, got,
 				    DDI_DMA_SYNC_FORKERNEL);
 				bcopy(ep->ve_buf.bd_va, mp->b_wptr, got);
+				if (ep->ve_kbd)
+					vhu_kbd_report(ep, mp->b_wptr, got);
 				mp->b_wptr += got;
 				mutex_enter(&ph->p_mutex);
 				ph->p_req_count++;
@@ -954,6 +1232,10 @@ vhu_xfer_start(vhu_ep_t *ep)
 	int ret = 0;
 
 	ASSERT(MUTEX_HELD(&ep->ve_lock));
+	if (ep->ve_bin) {
+		vhu_bin_start(ep);
+		return;
+	}
 	if (ep->ve_cur != NULL || ep->ve_ph == NULL || ep->ve_halting ||
 	    ep->ve_reset || ep->ve_paused)
 		return;
@@ -1089,6 +1371,287 @@ vhu_xfer_start(vhu_ep_t *ep)
 		ep->ve_tid = timeout(vhu_tmo, ep, drv_usectohz(tmo * 1000000));
 }
 
+/*
+ * Bulk IN with several requests on the T2 (ve_bin), as the reference's
+ * transfer queues: up to VHU_BIN_MAX requests posted at once, each with
+ * its own buffer; the T2 completes them in order, so a completion belongs
+ * to the oldest posted one.  When the T2 pauses the endpoint, the flush
+ * takes the posted ones back (aborted completions: no longer posted);
+ * when it makes it active again, they are posted again, oldest first,
+ * after the completions so far are taken in (bce_vhci_urb_resume()).
+ * Called with ve_lock.
+ */
+
+/* Post every request taken back (pause, abort), oldest first */
+static void
+vhu_bin_repost(vhu_ep_t *ep)
+{
+	vhu_bin_t *b;
+	uint_t i;
+
+	ASSERT(MUTEX_HELD(&ep->ve_lock));
+	for (i = 0; i < ep->ve_bin_n; i++) {
+		b = &ep->ve_bins[(ep->ve_bin_head + i) % VHU_BIN_MAX];
+		if (b->bi_posted)
+			continue;
+		if (b->bi_buf.bd_len < b->bi_len) {
+			bce_dma_free(&b->bi_buf);
+			if (bce_dma_alloc(ep->ve_dev->vd_vhu->vu_vh->vh_ab,
+			    &b->bi_buf, MAX(b->bi_len, 512)) != 0)
+				return;
+		}
+		if (vhu_post_in_buf(ep, &b->bi_buf, b->bi_len) != 0) {
+			/* the queue is full: the next start tries again */
+			dev_err(VHU_DIP(ep->ve_dev->vd_vhu), CE_CONT, "?device "
+			    "%u endpoint 0x%x: request not posted again\n",
+			    ep->ve_dev->vd_id, ep->ve_addr);
+			return;
+		}
+		b->bi_posted = B_TRUE;
+	}
+}
+
+/* The timeout of the oldest request, if it has one and none is set */
+static void
+vhu_bin_timer(vhu_ep_t *ep)
+{
+	usb_bulk_req_t *r;
+
+	ASSERT(MUTEX_HELD(&ep->ve_lock));
+	if (ep->ve_tid != 0 || ep->ve_bin_n == 0)
+		return;
+	r = ep->ve_bins[ep->ve_bin_head].bi_req;
+	if (r->bulk_timeout == 0)
+		return;
+	ep->ve_tid_req = (usb_opaque_t)r;
+	ep->ve_tid = timeout(vhu_tmo, ep,
+	    drv_usectohz((clock_t)r->bulk_timeout * 1000000));
+}
+
+/*
+ * End the oldest request with cr (got bytes in its buffer); ve_lock is
+ * dropped around the callback.  start: post more afterwards.
+ */
+static void
+vhu_bin_finish(vhu_ep_t *ep, usb_cr_t cr, size_t got, boolean_t start)
+{
+	usba_pipe_handle_data_t *ph = ep->ve_ph;
+	vhu_bin_t *b = &ep->ve_bins[ep->ve_bin_head];
+	usb_bulk_req_t *r = b->bi_req;
+	timeout_id_t tid = 0;
+	mblk_t *mp;
+
+	ASSERT(MUTEX_HELD(&ep->ve_lock));
+	ASSERT(ep->ve_bin_n > 0);
+	if (cr == USB_CR_OK && (mp = r->bulk_data) != NULL) {
+		got = MIN(got, MIN(b->bi_len,
+		    (size_t)(mp->b_datap->db_lim - mp->b_wptr)));
+		(void) ddi_dma_sync(b->bi_buf.bd_dmah, 0, got,
+		    DDI_DMA_SYNC_FORKERNEL);
+		bcopy(b->bi_buf.bd_va, mp->b_wptr, got);
+		mp->b_wptr += got;
+	}
+	b->bi_req = NULL;
+	b->bi_posted = B_FALSE;
+	ep->ve_bin_head = (ep->ve_bin_head + 1) % VHU_BIN_MAX;
+	ep->ve_bin_n--;
+	if (ep->ve_tid_req == (usb_opaque_t)r) {
+		tid = ep->ve_tid;
+		ep->ve_tid = 0;
+		ep->ve_tid_req = NULL;
+	}
+	vhu_dev_account(ep->ve_dev, -1);
+	mutex_exit(&ep->ve_lock);
+	if (tid != 0)
+		(void) untimeout(tid);
+	if (ph != NULL)
+		usba_hcdi_cb(ph, (usb_opaque_t)r, cr);
+	mutex_enter(&ep->ve_lock);
+	if (start)
+		vhu_bin_start(ep);
+}
+
+/*
+ * Post queued requests while fewer than VHU_BIN_MAX are on the T2: not
+ * while it paused the endpoint, nor while an abort or reset works on it.
+ */
+static void
+vhu_bin_start(vhu_ep_t *ep)
+{
+	applebce_t *ab = ep->ve_dev->vd_vhu->vu_vh->vh_ab;
+	vhu_req_t *q;
+	vhu_bin_t *b;
+	usb_bulk_req_t *r;
+	int ret;
+
+	ASSERT(MUTEX_HELD(&ep->ve_lock));
+	if (ep->ve_ph == NULL || ep->ve_halting || ep->ve_reset ||
+	    ep->ve_paused || ep->ve_aborting)
+		return;
+	vhu_bin_repost(ep);
+	while (ep->ve_bin_n < VHU_BIN_MAX && (q = ep->ve_qhead) != NULL) {
+		/* a suspended port is resumed first (task queue) */
+		if (!vhu_dev_gate(ep->ve_dev))
+			break;
+		ep->ve_qhead = q->vr_next;
+		if (ep->ve_qhead == NULL)
+			ep->ve_qtail = NULL;
+		r = (usb_bulk_req_t *)q->vr_req;
+		kmem_free(q, sizeof (*q));
+		if (r->bulk_len == 0) {
+			/* nothing to ask the T2 for */
+			vhu_dev_account(ep->ve_dev, -1);
+			mutex_exit(&ep->ve_lock);
+			usba_hcdi_cb(ep->ve_ph, (usb_opaque_t)r, USB_CR_OK);
+			mutex_enter(&ep->ve_lock);
+			if (ep->ve_ph == NULL || ep->ve_halting ||
+			    ep->ve_reset || ep->ve_paused || ep->ve_aborting)
+				return;
+			continue;
+		}
+
+		b = &ep->ve_bins[(ep->ve_bin_head + ep->ve_bin_n) %
+		    VHU_BIN_MAX];
+		b->bi_req = r;
+		b->bi_len = r->bulk_len;
+		b->bi_posted = B_FALSE;
+		ep->ve_bin_n++;
+		ret = 0;
+		if (b->bi_buf.bd_len < MAX(b->bi_len, 512)) {
+			bce_dma_free(&b->bi_buf);
+			ret = bce_dma_alloc(ab, &b->bi_buf,
+			    MAX(b->bi_len, 512));
+		}
+		if (ret == 0)
+			ret = vhu_post_in_buf(ep, &b->bi_buf, b->bi_len);
+		if (ret == 0) {
+			b->bi_posted = B_TRUE;
+			continue;
+		}
+		/*
+		 * Not posted (no memory, a full queue): if it is the only
+		 * one, it ends now; else it waits for its turn (repost)
+		 * behind the ones on the T2.
+		 */
+		if (ep->ve_bin_n == 1) {
+			vhu_bin_finish(ep, USB_CR_NO_RESOURCES, 0, B_FALSE);
+			if (ep->ve_ph == NULL || ep->ve_halting ||
+			    ep->ve_reset || ep->ve_paused || ep->ve_aborting)
+				return;
+			continue;
+		}
+		break;
+	}
+	vhu_bin_timer(ep);
+}
+
+/* One completion of the IN queue: it is the oldest posted request's */
+static void
+vhu_bin_compl(vhu_ep_t *ep, const bce_done_t *dn)
+{
+	vhu_bin_t *b = NULL;
+	uint_t i;
+
+	ASSERT(MUTEX_HELD(&ep->ve_lock));
+	for (i = 0; i < ep->ve_bin_n; i++) {
+		b = &ep->ve_bins[(ep->ve_bin_head + i) % VHU_BIN_MAX];
+		if (b->bi_posted)
+			break;
+	}
+	if (i == ep->ve_bin_n) {
+		dev_err(VHU_DIP(ep->ve_dev->vd_vhu), CE_CONT, "?device %u "
+		    "endpoint 0x%x: completion status %u with nothing "
+		    "posted\n", ep->ve_dev->vd_id, ep->ve_addr,
+		    dn->bdn_status);
+		return;
+	}
+	if (dn->bdn_status == BCE_CQE_ABORTED) {
+		/* a flush took it back: posted again on resume */
+		b->bi_posted = B_FALSE;
+		return;
+	}
+	if (i != 0) {
+		/* an older one was taken back and this one completed */
+		dev_err(VHU_DIP(ep->ve_dev->vd_vhu), CE_CONT, "?device %u "
+		    "endpoint 0x%x: completion out of order\n",
+		    ep->ve_dev->vd_id, ep->ve_addr);
+		b->bi_posted = B_FALSE;
+		return;
+	}
+	if (dn->bdn_status != BCE_CQE_SUCCESS) {
+		dev_err(VHU_DIP(ep->ve_dev->vd_vhu), CE_CONT, "?device %u "
+		    "endpoint 0x%x: completion status %u\n",
+		    ep->ve_dev->vd_id, ep->ve_addr, dn->bdn_status);
+		vhu_bin_finish(ep, dn->bdn_status == BCE_CQE_OVERRUN ?
+		    USB_CR_DATA_OVERRUN : USB_CR_DEV_NOT_RESP, 0, B_TRUE);
+		return;
+	}
+	vhu_bin_finish(ep, USB_CR_OK, (size_t)dn->bdn_size, B_TRUE);
+}
+
+/*
+ * Take back request `req' (NULL: every one) with cr, as the reference's
+ * cancel: pause the endpoint, flush, active again (vhu_ep_halt()), then
+ * vhu_bin_aborted() ends it and posts the others again.  wait: here and
+ * now (never from the task queue); else the halt runs on vh_rtq.
+ */
+static void
+vhu_bin_abort(vhu_ep_t *ep, usb_opaque_t req, usb_cr_t cr, boolean_t wait)
+{
+	bce_vhci_t *vh = ep->ve_dev->vd_vhu->vu_vh;
+
+	ASSERT(MUTEX_HELD(&ep->ve_lock));
+	if (ep->ve_aborting || ep->ve_bin_n == 0)
+		return;
+	ep->ve_aborting = B_TRUE;
+	ep->ve_abort_cr = cr;
+	ep->ve_bin_abort = req;
+	ep->ve_halting = B_TRUE;
+	if (!wait && ddi_taskq_dispatch(vh->vh_rtq, vhu_halt_task, ep,
+	    DDI_NOSLEEP) == DDI_SUCCESS)
+		return;
+	mutex_exit(&ep->ve_lock);
+	vhu_ep_halt(ep);
+	if (wait)
+		vhu_tq_drain(vh);
+	mutex_enter(&ep->ve_lock);
+	ep->ve_halting = B_FALSE;
+	if (wait)
+		vhu_bin_aborted(ep);
+	else
+		vh_ev_post(vh, VQ_XFER, NULL, &ep->ve_h_abt);
+}
+
+/* The halt of vhu_bin_abort() is done: end what it took back */
+static void
+vhu_bin_aborted(vhu_ep_t *ep)
+{
+	usb_opaque_t req = ep->ve_bin_abort;
+	usb_cr_t cr = ep->ve_abort_cr;
+	uint_t n;
+
+	ASSERT(MUTEX_HELD(&ep->ve_lock));
+	vhu_drain(ep, ep->ve_sq_in);
+	if (!ep->ve_aborting) {
+		vhu_bin_start(ep);
+		return;
+	}
+	/* nothing new goes out while they end */
+	ep->ve_halting = B_TRUE;
+	if (req == NULL) {
+		for (n = ep->ve_bin_n; n > 0 && ep->ve_bin_n > 0; n--)
+			vhu_bin_finish(ep, cr, 0, B_FALSE);
+	} else if (ep->ve_bin_n > 0 &&
+	    ep->ve_bins[ep->ve_bin_head].bi_req == (usb_bulk_req_t *)req &&
+	    !ep->ve_bins[ep->ve_bin_head].bi_posted) {
+		vhu_bin_finish(ep, cr, 0, B_FALSE);
+	}
+	ep->ve_halting = B_FALSE;
+	ep->ve_aborting = B_FALSE;
+	ep->ve_bin_abort = NULL;
+	vhu_bin_start(ep);
+}
+
 static int
 vhu_xfer_queue(vhu_ep_t *ep, usb_opaque_t req, usb_flags_t fl)
 {
@@ -1140,6 +1703,39 @@ vhu_ep_halt(vhu_ep_t *ep)
 	}
 }
 
+/* vh_rtq: an abort's halt; its end goes back to the event task queue */
+static void
+vhu_halt_task(void *arg)
+{
+	vhu_ep_t *ep = arg;
+	bce_vhci_t *vh = ep->ve_dev->vd_vhu->vu_vh;
+
+	vhu_ep_halt(ep);
+	mutex_enter(&ep->ve_lock);
+	ep->ve_halting = B_FALSE;
+	vh_ev_post(vh, VQ_XFER, NULL, &ep->ve_h_abt);
+	mutex_exit(&ep->ve_lock);
+}
+
+static void vhu_ep_reset_task(vhu_ep_t *);
+
+static void
+vhu_reset_task(void *arg)
+{
+	vhu_ep_reset_task(arg);
+}
+
+/* the endpoint reset runs on vh_rtq (event queue if that fails) */
+static void
+vhu_reset_post(vhu_ep_t *ep)
+{
+	bce_vhci_t *vh = ep->ve_dev->vd_vhu->vu_vh;
+
+	if (ddi_taskq_dispatch(vh->vh_rtq, vhu_reset_task, ep,
+	    DDI_NOSLEEP) != DDI_SUCCESS)
+		vh_ev_post(vh, VQ_XFER, NULL, &ep->ve_h_rst);
+}
+
 /*
  * Stop the request in flight with cr.  Nothing posted to the T2: it ends
  * here.  Otherwise the endpoint is halted and the aborted completion ends
@@ -1162,10 +1758,14 @@ vhu_abort_cur(vhu_ep_t *ep, usb_cr_t cr, boolean_t wait)
 	ep->ve_aborting = B_TRUE;
 	ep->ve_abort_cr = cr;
 	ep->ve_halting = B_TRUE;
+	/* from the event task queue: the halt's commands go to vh_rtq */
+	if (!wait && ddi_taskq_dispatch(vh->vh_rtq, vhu_halt_task, ep,
+	    DDI_NOSLEEP) == DDI_SUCCESS)
+		return;
 	mutex_exit(&ep->ve_lock);
 	vhu_ep_halt(ep);
 	if (wait)
-		ddi_taskq_wait(vh->vh_tq);
+		vhu_tq_drain(vh);
 	mutex_enter(&ep->ve_lock);
 	ep->ve_halting = B_FALSE;
 	if (wait && ep->ve_cur != NULL && ep->ve_aborting)
@@ -1196,7 +1796,20 @@ vhu_abort_all(vhu_ep_t *ep, usb_cr_t cr)
 		mutex_enter(&ep->ve_lock);
 	}
 	ep->ve_qtail = NULL;
-	vhu_abort_cur(ep, cr, B_TRUE);
+	if (ep->ve_bin) {
+		/* an abort under way (timeout) ends first, then all of them */
+		while (ep->ve_bin_n > 0) {
+			if (ep->ve_aborting) {
+				mutex_exit(&ep->ve_lock);
+				vhu_tq_drain(ep->ve_dev->vd_vhu->vu_vh);
+				mutex_enter(&ep->ve_lock);
+				continue;
+			}
+			vhu_bin_abort(ep, NULL, cr, B_TRUE);
+		}
+	} else {
+		vhu_abort_cur(ep, cr, B_TRUE);
+	}
 	if (ep->ve_poll != NULL && ep->ve_cur == NULL) {
 		usb_intr_req_t *poll = ep->ve_poll;
 
@@ -1217,7 +1830,7 @@ vhu_ep_reset_task(vhu_ep_t *ep)
 	boolean_t paused;
 
 	mutex_enter(&ep->ve_lock);
-	if (!ep->ve_reset || ep->ve_cur != NULL) {
+	if (!ep->ve_reset || ep->ve_cur != NULL || ep->ve_bin_n != 0) {
 		mutex_exit(&ep->ve_lock);
 		return;
 	}
@@ -1238,6 +1851,7 @@ vhu_ep_reset_task(vhu_ep_t *ep)
 	mutex_enter(&ep->ve_lock);
 	ep->ve_fw_req = 0;
 	ep->ve_reset = B_FALSE;
+	ep->ve_stalled = B_FALSE;
 	ep->ve_halting = B_FALSE;
 	vhu_xfer_start(ep);
 	mutex_exit(&ep->ve_lock);
@@ -1263,6 +1877,10 @@ static void
 vhu_xfer_compl(vhu_ep_t *ep, const bce_done_t *dn)
 {
 	ASSERT(MUTEX_HELD(&ep->ve_lock));
+	if (ep->ve_bin) {
+		vhu_bin_compl(ep, dn);
+		return;
+	}
 	if (dn->bdn_status == BCE_CQE_ABORTED) {
 		/* a flush: ends only a request being aborted */
 		if (ep->ve_cur != NULL && ep->ve_aborting)
@@ -1364,7 +1982,17 @@ vhu_xfer_done(bce_vhci_t *vh, void *arg)
 		return;
 	case VH_H_TIMEOUT:
 		mutex_enter(&ep->ve_lock);
-		if (ep->ve_cur != NULL && ep->ve_tid != 0) {
+		if (ep->ve_bin && ep->ve_tid != 0 && ep->ve_bin_n > 0 &&
+		    (usb_opaque_t)ep->ve_bins[ep->ve_bin_head].bi_req ==
+		    ep->ve_tid_req) {
+			ep->ve_tid = 0;
+			dev_err(VHU_DIP(ep->ve_dev->vd_vhu), CE_CONT, "?device "
+			    "%u endpoint 0x%x: bulk IN timeout\n",
+			    ep->ve_dev->vd_id, ep->ve_addr);
+			vhu_bin_abort(ep, ep->ve_tid_req, USB_CR_TIMEOUT,
+			    B_FALSE);
+		} else if (!ep->ve_bin && ep->ve_cur != NULL &&
+		    ep->ve_tid != 0) {
 			ep->ve_tid = 0;
 			dev_err(VHU_DIP(ep->ve_dev->vd_vhu), CE_CONT, "?device "
 			    "%u endpoint 0x%x: timeout in state %d\n",
@@ -1376,6 +2004,11 @@ vhu_xfer_done(bce_vhci_t *vh, void *arg)
 	case VH_H_ABORTED:
 		/* the flush is done: what it aborted ends now at the latest */
 		mutex_enter(&ep->ve_lock);
+		if (ep->ve_bin) {
+			vhu_bin_aborted(ep);
+			mutex_exit(&ep->ve_lock);
+			return;
+		}
 		vhu_drain(ep, ep->ve_sq_in);
 		vhu_drain(ep, ep->ve_sq_out);
 		if (ep->ve_cur != NULL && ep->ve_aborting)
@@ -1486,9 +2119,13 @@ vhu_ep_request_state(bce_vhci_t *vh, const bce_vmsg_t *m)
 	vhu_t *vu = vh->vh_usba;
 	vhu_ep_t *ep = vhu_ep_lookup(vu, m->bv_param1);
 
-	dev_err(VHU_DIP(vu), CE_CONT, "?endpoint 0x%x: the T2 %s state "
-	    "%llu\n", m->bv_param1, m->bv_cmd == BCE_VCMD_EP_SET_STATE ?
-	    "sets" : "asks for", (u_longlong_t)m->bv_param2);
+	/* routine for a streaming endpoint: debug only, as the reference */
+	if (applebce_debug || m->bv_cmd == BCE_VCMD_EP_SET_STATE) {
+		dev_err(VHU_DIP(vu), CE_CONT, "?endpoint 0x%x: the T2 %s "
+		    "state %llu\n", m->bv_param1,
+		    m->bv_cmd == BCE_VCMD_EP_SET_STATE ? "sets" : "asks for",
+		    (u_longlong_t)m->bv_param2);
+	}
 	if (ep == NULL)
 		return (BCE_VST_BAD_ARGUMENT);
 
@@ -1496,11 +2133,15 @@ vhu_ep_request_state(bce_vhci_t *vh, const bce_vmsg_t *m)
 		if (m->bv_param2 != BCE_VEP_STALLED)
 			return (BCE_VST_BAD_ARGUMENT);
 		mutex_enter(&ep->ve_lock);
+		ep->ve_stalled = B_TRUE;
 		if (!ep->ve_reset) {
 			ep->ve_reset = B_TRUE;
-			vh_ev_post(vh, VQ_XFER, NULL, &ep->ve_h_rst);
+			vhu_reset_post(ep);
 		}
-		vhu_abort_cur(ep, USB_CR_STALL, B_FALSE);
+		if (ep->ve_bin)
+			vhu_bin_abort(ep, NULL, USB_CR_STALL, B_FALSE);
+		else
+			vhu_abort_cur(ep, USB_CR_STALL, B_FALSE);
 		mutex_exit(&ep->ve_lock);
 		return (BCE_VST_SUCCESS);
 	}
@@ -1527,6 +2168,13 @@ vhu_ep_request_state(bce_vhci_t *vh, const bce_vmsg_t *m)
 		    BCE_VEP_ACTIVE, NULL);
 		mutex_enter(&ep->ve_lock);
 		ep->ve_paused = B_FALSE;
+		/*
+		 * Bulk IN: the completions so far first (those the flush
+		 * aborted are no longer posted), then vhu_xfer_start() posts
+		 * them again, oldest first, and more up to VHU_BIN_MAX.
+		 */
+		if (ep->ve_bin)
+			vhu_drain(ep, ep->ve_sq_in);
 		/* an IN transfer the pause took back goes out again */
 		if (ep->ve_cur != NULL && !ep->ve_aborting &&
 		    ep->ve_xs == XS_DATA_IN && vhu_post_in(ep) != 0)
@@ -1838,7 +2486,7 @@ vhu_device_fini(usba_device_t *ud, void *priv)
 		vu->vu_dev_port[vd->vd_port] = NULL;
 	mutex_exit(&vu->vu_lock);
 	/* nothing queued may point at the device any more */
-	ddi_taskq_wait(vu->vu_vh->vh_tq);
+	vhu_tq_drain(vu->vu_vh);
 	(void) vh_cmd(vu->vu_vh, BCE_VCMD_DEVICE_DESTROY, vd->vd_id, 0, NULL);
 	dev_err(VHU_DIP(vu), CE_CONT, "?port %u: device %u removed\n",
 	    vd->vd_port, vd->vd_id);
@@ -1982,6 +2630,7 @@ vhu_pipe_reset(usba_pipe_handle_data_t *ph, usb_flags_t fl)
 {
 	vhu_t *vu = vhu_from_ud(ph->p_usba_device);
 	vhu_ep_t *ep = (vhu_ep_t *)ph->p_hcd_private;
+	boolean_t stalled;
 
 	if (vu == NULL)
 		return (USB_FAILURE);
@@ -1990,13 +2639,25 @@ vhu_pipe_reset(usba_pipe_handle_data_t *ph, usb_flags_t fl)
 	vhu_abort_all(ep, USB_CR_FLUSHED);
 	mutex_enter(&ep->ve_lock);
 	ep->ve_halting = B_TRUE;
+	stalled = ep->ve_stalled || ep->ve_reset;
 	mutex_exit(&ep->ve_lock);
-	(void) vh_cmd(vu->vu_vh, BCE_VCMD_EP_RESET, vhu_ep_p1(ep), 0, NULL);
+	/*
+	 * As the reference (bce_vhci_endpoint_reset(): only a stalled
+	 * queue is reset): ENDPOINT_RESET only after a stall; else the
+	 * abort above (pause, flush, active) is the whole reset.  The T2
+	 * refuses it for an endpoint that did not stall (status 2, at every
+	 * usbvc stream stop).
+	 */
+	if (stalled) {
+		(void) vh_cmd(vu->vu_vh, BCE_VCMD_EP_RESET, vhu_ep_p1(ep), 0,
+		    NULL);
+	}
 	(void) vh_cmd(vu->vu_vh, BCE_VCMD_EP_SET_STATE, vhu_ep_p1(ep),
 	    BCE_VEP_ACTIVE, NULL);
 	mutex_enter(&ep->ve_lock);
 	ep->ve_halting = B_FALSE;
 	ep->ve_reset = B_FALSE;
+	ep->ve_stalled = B_FALSE;
 	ep->ve_paused = B_FALSE;
 	vhu_xfer_start(ep);
 	mutex_exit(&ep->ve_lock);
@@ -2307,7 +2968,7 @@ vhu_detach(bce_vhci_t *vh)
 	mutex_exit(&vu->vu_lock);
 	if (tid != 0)
 		(void) untimeout(tid);
-	ddi_taskq_wait(vh->vh_tq);
+	vhu_tq_drain(vh);
 	usba_hcdi_unregister(dip);
 	usba_free_hcdi_ops(vu->vu_ops);
 	vh->vh_usba = NULL;

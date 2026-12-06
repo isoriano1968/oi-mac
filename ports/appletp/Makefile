@@ -39,7 +39,15 @@ ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
 
 # 23395.1: first package; 23512.1: the same driver on 478432bc6f (hipster
 # osnet of 2026-12-01)
-PKG_VERSION=		$(OSNET_VERSION).1
+# 23512.2: disable while typing, /dev/appletp/ctl + appletpctl(8),
+# palm off until calibrated (appletp 0a039701), appletp.conf (never
+# auto-detached); 23512.3: disable while typing as libinput's dwt (only
+# touches that begin while typing; key presses from applebce 23512.3, not
+# held keys, shortcuts or non-typing keys; 200 ms after a single key,
+# dwt-ms 500 during typing)
+PKG_VERSION=		$(OSNET_VERSION).3
+# the applebce with applebce_keypress_get()
+APPLEBCE_VERSION=	$(OSNET_VERSION).3
 REPO?=			$(HOME)/oi-local-repo
 GATE?=			$(HOME)/src/oi-userland/tools/oi-manifest-gate
 
@@ -70,12 +78,13 @@ CFLAGS+=	--param=max-inline-insns-single=450
 CFLAGS+=	-fno-builtin -fident -gdwarf-2
 CPPFLAGS=	-D_ASM_INLINES -D_KERNEL -D_SYSCALL32 -D_SYSCALL32_IMPL \
 		-D_ELF64 -D_DDI_STRICT -Dsun -D__sun -D__SVR4 -I$(SRC) \
+		-I$(CURDIR)/../applebce/src \
 		-I$(HDR_DIR)/common
 CWARN=		-Wall -Werror -Wno-missing-braces -Wno-sign-compare \
 		-Wno-unused-parameter -Wno-missing-field-initializers \
 		-Wno-empty-body -Wno-parentheses
 
-all: $(BUILD_DIR)/appletp $(BUILD_DIR)/$(LINKMOD)
+all: $(BUILD_DIR)/appletp $(BUILD_DIR)/$(LINKMOD) $(BUILD_DIR)/appletpctl
 
 $(ARCHIVE_DIR)/$(COMPONENT_ARCHIVE):
 	mkdir -p $(ARCHIVE_DIR)
@@ -91,16 +100,23 @@ $(BUILD_DIR)/.headers: $(ARCHIVE_DIR)/$(COMPONENT_ARCHIVE)
 	    $(COMPONENT_SRC)/usr/src/uts/common/sys/usb
 	touch $@
 
-$(BUILD_DIR)/appletp.o: $(SRC)/appletp.c $(BUILD_DIR)/.headers
+$(BUILD_DIR)/appletp.o: $(SRC)/appletp.c $(SRC)/appletp_io.h \
+		$(CURDIR)/../applebce/src/applebce.h $(BUILD_DIR)/.headers
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(CWARN) -c -o $(@:$(CURDIR)/%=%) $<
 
 $(BUILD_DIR)/appletp: $(BUILD_DIR)/appletp.o
 	# relative -o: ld -r names its output in a FILE symbol (no build path)
-	cd $(@D) && $(LD) -r -dy -N misc/usba -o $(@F).tmp appletp.o
+	cd $(@D) && $(LD) -r -dy -N misc/usba -N drv/applebce -o $(@F).tmp \
+	    appletp.o
 	if [ -x $(CTFCONVERT) ]; then \
 	    $(CTFCONVERT) -l $(COMPONENT_NAME) -o $@.tmp $@.tmp; fi
 	mv $@.tmp $@
 	/usr/bin/digest -a sha256 $@
+
+$(BUILD_DIR)/appletpctl: files/appletpctl.c $(SRC)/appletp_io.h
+	mkdir -p $(BUILD_DIR)
+	$(CC) -m64 -O2 -std=gnu99 -Wall -Wextra -Werror -I$(SRC) \
+	    -o $(@:$(CURDIR)/%=%) files/appletpctl.c
 
 $(BUILD_DIR)/$(LINKMOD): files/appletp_link.c
 	mkdir -p $(BUILD_DIR)
@@ -110,6 +126,7 @@ $(BUILD_DIR)/$(LINKMOD): files/appletp_link.c
 KERNEL_ROOT?=
 KERNEL_OBJS=	$(KERNEL_ROOT)/platform/i86pc/kernel/amd64/unix \
 		$(KERNEL_ROOT)/kernel/amd64/genunix \
+		$(KERNEL_ROOT)/kernel/drv/amd64/applebce \
 		$(KERNEL_ROOT)/kernel/misc/amd64/usba
 
 check: $(BUILD_DIR)/appletp
@@ -121,17 +138,19 @@ check: $(BUILD_DIR)/appletp
 	@missing=`LC_ALL=C comm -23 $(BUILD_DIR)/undef.txt $(BUILD_DIR)/kdefs.txt`; \
 	if [ -n "$$missing" ]; then echo "undefined: $$missing"; exit 1; fi; \
 	echo "check: all `wc -l < $(BUILD_DIR)/undef.txt` undefined symbols \
-	    of appletp are in unix, genunix or misc/usba"
+	    of appletp are in unix, genunix, misc/usba or drv/applebce"
 
 publish: all check
 	rm -rf $(PROTO)
 	mkdir -p $(PROTO)
-	cp $(BUILD_DIR)/appletp $(BUILD_DIR)/$(LINKMOD) \
+	cp $(BUILD_DIR)/appletp $(BUILD_DIR)/$(LINKMOD) $(BUILD_DIR)/appletpctl \
+	    $(COMPONENT_NAME).conf files/appletp.exec_attr \
 	    $(COMPONENT_LICENSE_FILE) files/60-appletp-trackpad.conf \
 	    files/appletp-xorg files/appletp-xorg.xml $(PROTO)/
 	/usr/sbin/svccfg validate files/appletp-xorg.xml
 	/usr/bin/pkgmogrify -D PKG_VERSION=$(PKG_VERSION) \
 	    -D OSNET_VERSION=$(OSNET_VERSION) -D GATE_COMMIT=$(GATE_COMMIT) \
+	    -D APPLEBCE_VERSION=$(APPLEBCE_VERSION) \
 	    -D COMPONENT_LICENSE="$(COMPONENT_LICENSE)" \
 	    $(COMPONENT_NAME).p5m > $(BUILD_DIR)/manifest
 	/usr/bin/pkglint $(BUILD_DIR)/manifest

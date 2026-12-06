@@ -34,8 +34,29 @@ COMPONENT_LICENSE=	CDDL-1.0
 COMPONENT_LICENSE_FILE=	$(COMPONENT_NAME).license
 OSNET_VERSION=		0.5.11-2026.0.0.23512
 # 23395.1: first package (VHCI host, selective suspend, quiet by default);
-# 23512.1: the same driver on 478432bc6f (hipster osnet of 2026-12-01)
-PKG_VERSION=		$(OSNET_VERSION).1
+# 23512.1: the same driver on 478432bc6f (hipster osnet of 2026-12-01);
+# 23512.2: applebce 11faf069 (timestamp at soft interrupt level, wedged
+# VHCI fails fast, autosuspend off, last key press for appletp's disable
+# while typing) and applebce.conf (attach at boot, never auto-detached);
+# 23512.3: key presses as edges (keys held or sent again are no presses)
+# with their modifiers and held keys, applebce_keypress_get() for
+# appletp's libinput-style disable while typing;
+# 23512.4: the internal keyboard's Fn key for appletb
+# (applebce_fn_register()), so appletb no longer takes the keyboard;
+# 23512.6 (.5 is taken by the appletbfb work): endpoint recovery (abort
+# halt, reset) on its own task queue, so the event task queue always
+# answers the T2's requests; a control timeout is a cancel only (no
+# ENDPOINT_RESET), as the reference;
+# 23512.7 (.6 and the appletbfb work; .5 not published): more Fn
+# listeners (applebce_fn_add/remove(), for appletbfb's Touch Bar daemon)
+# and bulk transfers up to 512 KB (a whole Touch Bar frame in one
+# transfer, as Linux appletbdrm sends it);
+# 23512.8: bulk IN keeps up to four requests on the T2 (as many as
+# ENDPOINT_CREATE declares, as the reference's transfer queues), posted
+# again after the T2 pauses and resumes the endpoint; ENDPOINT_RESET
+# only after a stall; the endpoint state log is debug only (FaceTime
+# camera stream stopped after a pause/resume storm)
+PKG_VERSION=		$(OSNET_VERSION).8
 REPO?=			$(HOME)/oi-local-repo
 GATE?=			$(HOME)/src/oi-userland/tools/oi-manifest-gate
 PROTO=			$(BUILD_DIR)/proto
@@ -138,7 +159,8 @@ check: $(BUILD_DIR)/applebce
 publish: all check
 	rm -rf $(PROTO)
 	mkdir -p $(PROTO)
-	cp $(BUILD_DIR)/applebce $(COMPONENT_LICENSE_FILE) $(PROTO)/
+	cp $(BUILD_DIR)/applebce $(COMPONENT_NAME).conf \
+	    $(COMPONENT_LICENSE_FILE) $(PROTO)/
 	/usr/bin/pkgmogrify -D PKG_VERSION=$(PKG_VERSION) \
 	    -D OSNET_VERSION=$(OSNET_VERSION) -D GATE_COMMIT=$(GATE_COMMIT) \
 	    -D COMPONENT_LICENSE="$(COMPONENT_LICENSE)" \

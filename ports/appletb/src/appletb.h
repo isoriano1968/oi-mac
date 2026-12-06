@@ -23,6 +23,7 @@
 #include <sys/consdev.h>
 #include <sys/usb/usba.h>
 #include "appletb_io.h"
+#include "appletb_hid.h"
 
 #define	APPLETB_KBD_NKEYS	6
 
@@ -51,11 +52,6 @@ typedef struct appletb_kbd {
 	uint_t			ak_nlog;
 } appletb_kbd_t;
 
-typedef struct appletb_field {
-	boolean_t	af_found;
-	uint8_t		af_rid;
-	uint8_t		af_type;	/* REPORT_* */
-} appletb_field_t;
 
 typedef struct appletb_report {
 	uint8_t		ar_type;
@@ -81,6 +77,10 @@ typedef struct appletb {
 	appletb_field_t		atb_disp;
 	appletb_report_t	atb_disp_rep;
 	appletb_kbd_t		atb_kbd;
+	usb_pipe_handle_t	atb_out_ph;	/* own interrupt OUT, if any */
+	int			atb_sent_mode;	/* last sent, -1 none */
+	int			atb_sent_state;	/* last display state, -1 */
+	boolean_t		atb_fn_reg;	/* receives applebce's Fn */
 } appletb_t;
 
 
@@ -90,6 +90,11 @@ extern int appletb_bright;
 
 /* appletb.c */
 extern void appletb_apply_all(void);
+extern void appletb_apply_async(void);
+extern int appletb_effective_mode(void);
+extern volatile boolean_t appletb_fn_held;
+extern int appletb_send_report(appletb_t *, int, uint8_t, uint8_t,
+    const uint8_t *, uint16_t);
 extern appletb_t *appletb_from_minor(minor_t);
 extern int appletb_ctl_get(appletb_settings_t *);
 extern int appletb_ctl_set(const appletb_settings_t *);
@@ -97,6 +102,8 @@ extern int appletb_ctl_set(const appletb_settings_t *);
 /* appletb_kbd.c */
 extern struct streamtab appletb_str_info;
 extern int appletb_kbd_setup(appletb_t *);
+extern int appletb_drain_start(appletb_t *);
+extern void appletb_drain_stop(appletb_t *);
 extern void appletb_kbd_fini(appletb_t *);
 extern int appletb_kbd_busy(appletb_t *);
 extern void appletb_kbd_modinit(void);

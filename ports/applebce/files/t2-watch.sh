@@ -5,8 +5,8 @@
 # the threads in appleaudio, applebce and appletb and of pulseaudio, so a
 # hang leaves its trace here even when the Mac's disk (the T2's function
 # 0) stops.
-#   sh t2-watch.sh >> t2-watch.log
-ssh -o ServerAliveInterval=5 oi-mbpro16 'sudo -n sh -c "n=0; while :; do
+#   MAC=user@mac sh t2-watch.sh >> t2-watch.log
+ssh -o ServerAliveInterval=5 "${MAC:?set MAC to the Mac's ssh destination}" 'pfexec sh -c "n=0; while :; do
 	date
 	echo ::msgbuf | /usr/bin/mdb -k | /usr/bin/tail -8
 	if [ \$((n % 5)) -eq 0 ]; then

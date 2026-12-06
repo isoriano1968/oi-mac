@@ -171,10 +171,10 @@ the internal keyboard.
 - Test path without sticks: the 16,1 boots the stick's amdgpu entry with
   attach=no. OIDATA/navi14/tests/run.sh (notes/illumos-drm-amdgpu/
   navi14-net-run.sh) joins Wi-Fi with the urtwn dongle (the user writes
-  wifi.conf with mk-wifi-conf.sh) and installs the Linux workstation's key for jack.
+  wifi.conf with mk-wifi-conf.sh) and installs the Linux workstation's ssh key.
   Then files/applebce-try.sh loads and binds the module over ssh.
 - 2026-11-26 evening, first run on the 16,1 (over ssh, Wi-Fi via the
-  stick's net script; the Mac for jack):
+  stick's net script; the Mac reached over ssh):
   - pcplusmp gives a device at most 2 MSI vectors (apic_multi_msi_max),
     and the T2 folds its message numbers onto them. So every vector runs
     both handlers (mailbox and DMA); no tunable is needed.
@@ -214,15 +214,15 @@ the internal keyboard.
   - applebce_debug (default 1 in this test build): every control transfer,
     every new root port status and the first interrupt IN data go to the
     system log.
-  Builds without warnings on oi-x7 (gcc 14, gate 586678ac1b headers);
+  Builds without warnings on the build host (gcc 14, gate 586678ac1b headers);
   every undefined symbol is in the 16,1's own unix/genunix/usba.
 - Test on the 16,1 (OI on the internal SSD): files/applebce-test.sh with
-  the module in ~/applebce-test/ (sha256 checked). Before loading it writes
+  the module in applebce-test/ (sha256 checked). Before loading it writes
   /etc/system.d/applebce-test (exclude: drv/applebce) and updates the boot
   archive, so a hang + reset boots without the driver. The internal SSD
   is the T2's function 0 (nvme on pci106b,1800): a hung T2 takes the root
   disk too, so only the user starts the test. Report in
-  ~/applebce-test.log; `sudo sh ~/applebce-test.sh unload` removes it.
+  applebce-test.log; `pfexec sh applebce-test.sh unload` removes it.
   Known gap: a port reset while a device exists on the port (only
   usb_reset_device does that) is logged, not handled as the reference
   does (destroy and recreate the device and its endpoints).
@@ -329,7 +329,7 @@ the internal keyboard.
     timestamp periods (measured over three, snapped to a fraction of the
     ring). Soft volume (audio_dev_add_soft_volume).
   - applebce.conf ddi-forceattach=1 (applebce before appleaudio; the
-    keyboard as console). Kit ~/t2-test3 on the Mac (everything:
+    keyboard as console). Kit t2-test3 on the Mac (everything:
     applebce, appletp, usbvc 0012, appleaudio). Not run yet.
   - Open questions for the first run (logged at boot with "?" lines):
     the streams' formats and channel counts, ring sizes, the timestamp
@@ -370,7 +370,7 @@ the internal keyboard.
 - appleaudio 23395.1 published to oi-local with
   /etc/pulse/default.pa.d/appleaudio.pa (no trailing .fail, so a user
   default.pa loading the same module still starts).
-- Kit ~/t2-test6: applebce d79d9dfc, appleaudio 90f9da0e (= package),
+- Kit t2-test6: applebce d79d9dfc, appleaudio 90f9da0e (= package),
   appletp, usbvc, appletb aec36f0a + tools, mac-input.
 - 2026-12-03 BE ...-amdgpu-tb-aec36f0a: Touch Bar shows Esc/F1-F12
   (appletb0: mode on if0 report 2; appletb1: display on if0 report 1).
@@ -388,7 +388,7 @@ the internal keyboard.
   in the STREAMS service procedure (no USB waits there).
   applebce-be-update.sh: BE name = base without -bce-/-tb- suffixes,
   then -tb-<appletb> (or -bce-<applebce>), never an existing name.
-  Kit ~/t2-test7: only appletb 64195e46 (+ tools, agent, mac-input) on
+  Kit t2-test7: only appletb 64195e46 (+ tools, agent, mac-input) on
   the d79d9dfc BE; appleaudio stays d5f4bf59.
 - 2026-12-03 08:20, BE ...-tb-64195e46: the T2's USB host (VHCI) stopped
   answering during fullscreen VLC (no input): first sign the idle agent's
@@ -413,3 +413,442 @@ the internal keyboard.
     first failure at 01:40).
   Recovery of a wedged VHCI without a reboot: none known; the reference
   drivers have no reset path but the T2 itself (which takes the SSD).
+- 2026-12-03 afternoon: all four T2 failures (01:40, 08:20, 12:40 Mac
+  reset by the T2 watchdog, 12:50 Touch Bar keys in media mode) with
+  appletb loaded; 6+ h without it. bce_ts_late 0. Review against Linux
+  hid-appletb-kbd/-bl + usbhid:
+  - Linux keeps both HID devices open, so usbhid polls their interrupt
+    IN endpoints all the time; appletb polled 8302 but never 8102 (the
+    backlight device): with the bar active, reports the T2 may queue
+    there were never read. appletb now polls 8102's interrupt IN too
+    (data dropped, first reports logged).
+  - usbhid sends OUTPUT reports on the interface's interrupt OUT
+    endpoint when there is one (feature reports by SET_REPORT); appletb
+    used SET_REPORT for the mode (an output report). Now the same rule
+    (the log says which path each interface uses).
+  - Interrupt IN sizes: appletb asks wMaxPacketSize on 8302 (as hid);
+    the 1024-byte transfers are appletp's on 0340 ep 0x83 only, which ran
+    the 6 h without failure.
+  - Requests: mode and display at attach, then only on a settings change
+    (the idle agent: on change only; appletbctl apply once at boot), now
+    also on Fn press/release.
+  - The 8102 display request equals Linux's (feature 0xff12:0x21 + aux
+    0x20 = 1, on 1/dim 3/off 4).
+  Caps Lock LED: hid/usbkbm sends the boot-protocol LED byte alone
+  (21 09 0201 wIndex 1, 1 byte), the T2 keyboard runs report protocol
+  with report ids and stalls it. appletb now also binds the internal
+  keyboard interface (usbif5ac,340.config1.1) as its keyboard: LED output
+  report {id, bits} from the descriptor (interrupt OUT if any), Fn
+  (byte after the six keys) switches the Touch Bar between F-keys and
+  media keys while held (appletb_fntoggle), Fn+Backspace/Return/arrows =
+  Delete/Insert/Home/End/PgUp/PgDn (appletb_fn_layer). appletb 1e785a9e.
+  Speaker loudness: the framework soft volume made PulseAudio's
+  module-oss attenuate twice (its cubic volume mapped onto the soft
+  mixer's own curve); appleaudio b1452684 has no soft volume by default
+  (appleaudio_softvol), so PulseAudio uses its software volume as on
+  Linux; samples are full scale (S24 to float /2^23, L/R over the 6
+  speaker channels). Linux aaudio sets no T2-side gain property.
+- 2026-12-03, camera LED on Ubuntu (user watching): runtime-suspended:
+  off; forced awake with uvcvideo bound, no stream: off; streaming: on.
+  So the LED follows streaming only. On OI it is on from enumeration
+  on, with 0012 (no commit) and with the port suspended. uvcvideo selects
+  alternate setting 0 on the streaming interface at probe, before any
+  video request; usbvc never did at attach (only at close). usbvc-v4l2
+  patch 0013: SET_INTERFACE alt 0 at attach before the probe (usbvc
+  71c5676a with 0001-0013). The BE script's "nousbvc" option excludes
+  usbvc in the test BE, to see whether the LED is usbvc's doing at all.
+- 2026-12-03, disable while typing (user request): applebce records the
+  time of the last key press (applebce_last_keypress) from the interrupt
+  IN reports of every HID boot-keyboard endpoint it serves (found in the
+  raw configuration descriptor: class 3 protocol 1), whoever owns the
+  keyboard (hid+usbkbm or appletb); a report counts when a key other than
+  the modifiers 0xe0-0xe7 is down. appletp (now -N drv/applebce) gives no
+  motion, scrolling or taps for appletp_tp_dwt_ms (500) after it, and for
+  a touch that began in that time until all fingers are up; the pad's
+  click always counts. /dev/appletp/ctl + appletpctl(8) with
+  atopcasectl's keys (+ dwt), saved in /etc/appletp/settings, applied by
+  svc appletp-xorg at boot; Mac Input's trackpad section serves appletp
+  (atopcase or appletp) with a "Disable while typing" switch.
+  applebce 11faf069, appletp e401e6cb. In both kits (camera kit: no
+  appletb needed).
+- 2026-12-03 BE ...-bce-11faf069: camera LED stays off (usbvc 0013
+  confirmed); 4K video with sound fine, 0 T2 errors, 0 late ticks. Fixes:
+  appletpctl/appletbctl read with O_RDONLY (ctl 0644: the user's Mac
+  Input could not read it); appletp SET needs sys_devices privilege
+  (pfexec through the Mac Input Settings profile). palm: the atopcase
+  thresholds are wrong for the 16,1 (palm=1 = width 1 stopped every
+  touch); appletp palm stays 0 by default, 1 now means "on with
+  appletp_tp_palm_major" (2000, NOT calibrated) and Mac Input offers no
+  palm setting for appletp until it is; appletp_palm_log=N logs the next
+  N touches (contacts, widest touch_major, start position, duration,
+  travel) to calibrate fingers/thumbs/palms. Mac Input 1.0-2026.0.0.4
+  published to oi-local (the depot needs a refresh: svcadm refresh
+  svc:/application/pkg/server:oi-local, as root). Kit t2-tp2:
+  applebce 11faf069, appletp 0a039701 + appletpctl, mac-input.
+- 2026-12-03, Caps Lock LED without appletb: the bug is usbkbm's
+  (illumos): usbkbm_streams_setled() sends SET_REPORT(output, keyid)
+  with the single LED byte also when the keyboard uses report ids; HID
+  1.11 7.2.2 (and Linux usbhid) send { id, leds }. The T2 keyboard
+  stalls the single byte. New port ports/usbkbm-ledid, patch 0001: with a
+  report id, { id, leds } (2 bytes); without, the byte as before (usbkbm
+  36cdf4d7 for 23395; replaces /kernel/strmod/amd64/usbkbm of
+  driver/usb, so a package needs the same overlay method as usbvc).
+  The BE script installs it (name suffix -kbm-<hash>).
+- 2026-12-03 afternoon, T2 crashes = appleaudio loaded (13:21: no appletb,
+  only appleaudio; 4K video without appleaudio: no failure). Review of
+  appleaudio against aaudio (protocol description) and fixes
+  (appleaudio d6ed0cc3):
+  1. Input rings: aaudio gives EVERY device with an input stream a host
+     ring and SET_INPUT_STREAM_ADDRESS_RANGES (Speaker, the codec, the
+     loopback, not only the mic); we gave only the Digital Mic one. A
+     speaker amp's sense input (or the loopback) without a ring while
+     the speakers play is the strongest candidate for a bridgeOS fault
+     when audio runs. Now every device with an input stream (any format)
+     gets bytes/packet x 16640, as the reference.
+  2. Auto-detach: an idle driver (PulseAudio closes the device after 5 s
+     idle) can be detached by the module reaper under memory pressure
+     (video): appleaudio's detach unregistered its BCE queues and left
+     the T2 a pointer to freed host memory (the mic ring); the next open
+     attached again. ddi-no-autodetach=1 in appleaudio.conf and
+     applebce.conf (appletp.conf too); detach now stops running devices
+     and withdraws every input ring (bs entries 0 +
+     SET_INPUT_STREAM_ADDRESS_RANGES) before freeing; attach/detach are
+     logged.
+  3. BAR 0 mapped strictly ordered/uncached (the reference: pci_iomap,
+     PCM ring as noncached iomem) instead of write-combining.
+  4. Trace: every message to/from the T2 with its time in msgbuf
+     ("tx/rx tag type msg dev", each 64th timestamp), for the watcher.
+  5. No soft volume (PulseAudio's own, as Linux).
+  Checked and equal to aaudio: buffer struct layout (offsets verified),
+  output ring writes stay within the ring (frame = bytes/frame, all
+  channels), timestamp answers (type 2, msg 34, the T2's tag, device 0)
+  for every timestamp also when stopped, START/STOP per device,
+  remote access on/off, ALIVE/BOOT, jack listener, queue sizes (20 x 4
+  KB, CQ 0x80), BCE command serialisation with the VHCI.
+  Kit t2-aud: applebce 11faf069 + applebce.conf (no-autodetach),
+  appleaudio d6ed0cc3 + .conf + PulseAudio snippet; the script lifts the
+  base's appleaudio exclusion in the test BE (name -aud-<hash>).
+
+## 2026-12-03 audio crash: mic START_IO alone (appleaudio c1cd5a7e)
+
+Captured with aud-d6ed0cc3 at 14:34: STOP_IO Speaker (39) and STOP_IO
+Digital Mic (21) both answered, then START_IO for the mic alone at about
+14:34:52 got no reply, and the T2 was gone.  Every earlier cycle started the
+speaker first and then the mic, and worked.  The user's trigger was a
+switch between two browser videos (stop, then start within about 1 s).
+
+Fixes in c1cd5a7e:
+- `appleaudio_record=0` (default): no capture engine, so the mic is never
+  started.  With 1, the mic is refused unless the speaker runs.
+- `appleaudio_restart_ms=500`: at least 500 ms from a device's STOP_IO
+  reply to its next START_IO.
+- The input rings are now below 4 GB (32-bit DMA attributes, as the
+  reference uses the default DMA mask).  This machine has 64 GB.
+- The trace stays on (`appleaudio_trace=1`); no soft volume.
+
+Reproducer: files/t2-aud-restart-test.sh (audioplay, then paplay, with gaps
+of 1/0.5/0.2/0 s), run with t2-watch.sh, only after the reboot into the kit.
+
+## 2026-12-03 evening: BE openindiana-mbp16-23512-2 (packages only, not activated)
+
+Clone of openindiana-mbp16-23512 (osnet 23512 + userland-incorporation
+35693.2, oi-local sticky first), then pkg update + install:
+- osnet-apple 23512.3: driver/usb with patch 0017 (usbkbm LED report with its
+  report id, was ports/usbkbm-ledid as a hand-copied module), SUNWcs with
+  0016 (installboot -n in the BE: 2 ESPs, slice 2 = p3, nearest the pool).
+- applebce 23512.2 (= 11faf069 sources, + applebce.conf), appletp 23512.2
+  (= 0a039701 sources, appletpctl, + appletp.conf), appleaudio 23512.2
+  (= c1cd5a7e sources; .text/.data/.rodata identical, file hash differs by
+  include path only; + .conf, default.pa.d/appleaudio.pa), usbvc 23512.2
+  (0001-0013).  Built against 23395 headers, applebce/appletp/usbvc give
+  exactly the tested hashes 11faf069/0a039701/71c5676a.
+- drm/amdgpu 0.0.2.16, amdgpu-kms config, Mac Input .4, showtime .3 with
+  gstreamer plugin/bad (oi-local) + plugin/rs (hipster), ioquake3/iortcw
+  rev 1, adwaita-icon-theme rev 1 from oi-local (facet
+  version-lock.gnome/theme/adwaita-icon-theme=false: the incorporation
+  pins OI's 2026.0.0.0).
+- appletb stays 23512.2 (aliases 8302/8102 only) and excluded via
+  /etc/system.d/appletb-off: today's appletb sources also alias the
+  internal keyboard (340.config1.1), which an excluded appletb would take
+  away from hid.
+- Removed from the clone: hand-added appleaudio (rem_drv -b, module, conf),
+  hand applebce.conf, dnd cursor links, applebce-/appleaudio-debug.
+  Config: appletb-off, /etc/appletb/settings (mode=media), /etc/appletp/
+  settings (speed=8 palm=0 dwt=1), 90-keyboard-layout.conf; resolv.conf,
+  wifi-join, dconf, gdm (enabled) already equal.
+
+## 2026-12-03 night: audio latency/crackle, dwt like libinput (23512.3 / osnet-apple 23512.5)
+
+User report on openindiana-mbp16-23512-2: game sounds late (pactl: module-oss
+Latency 385 ms, configured 340 ms, buffer_size 65280, fragment_size 1920),
+crackles with video + YouTube + game playing together (CPU idle, no
+underruns in the engine kstats); trackpad turning in Quake lagged until
+dwt=0.
+
+Latency, cause: the audio framework, not the driver.  The OSS stream buffer
+is sized only in auimpl_format_setup() (engine or format set up); OSS
+open sets 16-bit/48 kHz/stereo first and its hints after, and module-oss
+asks for exactly that format, so SNDCTL_DSP_SETFRAGMENT is never applied
+and every OSS stream keeps the whole 64 KB = 34 x 10 ms fragments.  PA's
+sink latency is that buffer.  Fix: osnet-apple patch 0019 (audio:
+auclnt_apply_latency() after SETFRAGMENT/POLICY; SETFRAGMENT's shift by the
+whole argument fixed), driver/audio in osnet-apple 23512.5; appleaudio.pa
+asks fragments=3 fragment_size=2048 (3 x 10 ms).  The T2 side cannot give
+smaller periods: it sends one UPDATE_TIMESTAMP per ring (16640 frames,
+347 ms) and aaudio also has only that (period = one packet, pointer =
+host clock since the last timestamp modulo the buffer).
+
+Crackle, likely cause (simulated with the driver's own functions): the old
+position re-measured the period every 3 timestamps and re-anchored to the
+host clock since START_IO, so a host/T2 clock difference accumulated: at
+100 ppm and 20 ms message jitter the count fell 72 ms behind the T2 (past
+the 40 ms play-ahead: the T2 reads unwritten frames), at -300 ppm 196 ms
+ahead.  New (appleaudio 23512.3): aaudio's pointer (ring start of the last
+timestamp + host clock, ring start nearest the clock estimate, no stall on
+a late timestamp), late timestamps move the anchor by 1/8 only; simulated
+error stays within -9 ms (20 ms jitter, +-300 ppm, 10 min).  Play-ahead
+30 ms (appleaudio_playahead_ms), trace off (appleaudio_trace).
+
+dwt (appletp 23512.3 + applebce 23512.3): libinput's tp_keyboard_event /
+tp_palm_detect_dwt.  applebce turns keyboard reports into press edges
+(ring of 16, with modifiers and the oldest key still held;
+applebce_keypress_get()).  appletp: typewriter keys only (no Esc, Tab, Caps,
+F-keys, arrows, keypad), not with Ctrl/Alt/Cmd at the first key, not while
+another key has been held >= 200 ms (W held + Space/D); 200 ms after a
+single key, 500 ms (dwt-ms) during typing; only touches that begin while
+typing are ignored, a finger already on the pad keeps moving.  Userland
+harness of the real functions: 12/12 cases.
+
+## 2026-12-03 late: appletb 23512.3 + applebce 23512.4 (BE openindiana-mbp16-23512-3-tb3, not activated)
+
+Root cause review of the "appletb crashes" (watch logs t2-watch-tb.log,
+t2-watch-591.log, /var/adm/messages):
+- 12:40 (BE -bce-591e2c34, appletb 64195e46): at 12:40:41 the Touch Bar sent
+  F12/F11 (01 00 00 45 / 44: volume keys in media mode); from 12:41:27 on
+  the only stuck thread is appleaudio's aa_send <- aa_eng_start <-
+  auimpl_output_callback (START_IO without reply, 11 samples), applebce and
+  appletb idle, kernel alive (watcher kept running).  The volume key's
+  feedback sound started the speaker (+ mic, PulseAudio module-oss opens
+  duplex) = the mic START_IO wedge found at 14:34 and fixed in appleaudio
+  c1cd5a7e.  appletb was the trigger, not the faulting request.
+- 01:40 began with PORT_SUSPEND without reply right after appleaudio opened
+  Speaker + Mic; 13:21 failed without appletb at all.  08:20: the watcher's
+  msgbuf shows no appletb/applebce error up to 08:19:27 (the dim SET_REPORT
+  timeout was seen only later, on a VHCI that no longer answered).
+- What appletb did differently from Linux (fixed): it took the internal
+  keyboard (0340 if 1) away from hid; every Fn edge sent two control
+  transfers (display to 8102 + mode to 8302) to every instance (Linux:
+  the mode only); every settings change re-sent both; a stalled SET_REPORT
+  was retried 5 times, each stall costing an ENDPOINT_RESET the T2 refuses
+  (0x44 status 2); default mode F-keys (Linux: special keys).
+Changes:
+- appletb 23512.3: aliases 8302 if 0 and 8102 if 0 (+ T1) only; Fn state
+  from applebce through applebce_fn_register() (ddi_modopen drv/applebce
+  on T2 attach, so T1 Macs need no applebce); per instance the last sent
+  mode/display, only differences go out (Fn edge = one mode request);
+  SET_REPORT once, no stall retries; appletb_mode default 2 (media).
+- applebce 23512.4: Fn = the byte after the six keys of the boot keyboard
+  report of a device whose product string holds "Internal Keyboard"
+  (Linux appletb-kbd's match); the registered function runs on change.
+- The internal keyboard's Caps Lock LED stays with usbkbm (osnet-apple
+  0017); the old Fn+arrows layer of appletb 1e785a9e is gone with the
+  keyboard binding.
+BE openindiana-mbp16-23512-3-tb3 = 23512-3 + these two packages, without
+/etc/system.d/appletb-off (23512-3 and -2 keep it).  appletb e4c0480f...,
+applebce 9ebb748e... (sha256 of the package files = the build host's build).
+Test: Linux workstation `sh t2-watch-aud.sh >> t2-watch-tb3.log` after login; Mac
+`pfexec beadm activate -t openindiana-mbp16-23512-3-tb3`, reboot; bar shows
+media keys; hold Fn -> F1-F12, release -> media; volume keys; 60 s dim,
+15 s later off, touch -> on; video with sound; `beadm activate` only if
+clean.
+
+## 2026-12-03 22:16: tb3 regression -> applebce 23512.6 + appletb 23512.4 (BE ...-23512-3-tb4)
+
+tb3 log (msgbuf): appletb1 (8102) was auto-detached and re-attached once
+(with the idle hid instances), then Touch Bar keys (01 00 00 45), then
+"device 8 endpoint 0x0: timeout in state 2" on the dim SET_REPORT 0x301
+(feature report 1, 11 bytes = Linux hid-appletb-bl exactly: aux 0x20 = 1,
+brightness 0x21 = 3), 0x42 x2 and 0x44 without reply, VHCI marked dead.
+The internal keyboard's IN endpoint 0x82 has maxp 10 = id + 8 + Fn byte,
+as appletb/applebce assume (Fn edges not yet seen in a log).
+Linux vs us: usbhid sends the feature report as a control URB with no
+time limit (unlinked only when the next request comes 5 s later); apple-bce
+answers the T2's own requests (ENDPOINT_REQUEST_STATE) on a separate
+ordered work queue and cancels a URB from the caller's context with
+pause/flush/active only, no ENDPOINT_RESET.  We timed the control out
+after 5 s and ran the abort (2 x 0x42) and then ENDPOINT_RESET (0x44) in
+the single event task queue, the same queue that must answer the T2's
+requests: while it blocked in a command, a T2 request waiting for our
+answer could not be served, so neither side answered and the whole host
+was declared dead.
+Fixes: applebce 23512.6 (.5 belongs to the appletbfb work): aborts and
+resets run on a second task queue (vh_rtq), the event queue never blocks
+on a command; a timeout no longer resets endpoint 0.  appletb 23512.4:
+SET_REPORT with a 30 s limit, ddi-no-autodetach (no detach/re-attach
+traffic).  Open: why the T2 took > 5 s on that display request.
+
+## 2026-12-03 night: custom Touch Bar (appletbfb + appletb-dock)
+
+User design: OI logo left, then the GNOME dock's apps (favourites, then
+running apps; tap = switch to / start), media keys right (brightness -/+,
+play/pause, mute, volume -/+); Fn held = Esc, F1-F12.
+
+Linux study (linux 7.2 drivers/gpu/drm/tiny/appletbdrm.c,
+hid-multitouch MT_CLS_APPLE_TOUCHBAR, hid-appletb-kbd; tiny-dfr a79f2f4):
+- The 8302 has 2 configurations (prtconf usb-num-configs 2). Config 1 =
+  one HID interface (keys + mode report); config 2 = that interface, a HID
+  digitizer and a class 0x10 interface with bulk IN/OUT (the display).
+  tiny-dfr's udev rule writes bConfigurationValue 0 then 2; mainline has
+  no quirk for it.
+- appletbdrm: GINF (first answer may be REDY: read again), REDY, CLRD at
+  probe; frames = one bulk OUT (header 48 B, frames {x,y,w,h,size,RGB},
+  footer 80 B with the timestamp, padded to 16) + UDCL answer with the
+  same timestamp; framebuffer 60x2170, the bar's axes swapped (frame x =
+  fb y1, y = 60 - fb x2); XRGB8888 -> 3 bytes R,G,B; CLRD on disable and
+  shutdown (the picture persists across boots). Timeout 1 s.
+- hid-multitouch: probe requires TRANSDUCER_INDEX in a touchpad
+  application; contact id = transducer index, tip = Touch (0x33); sets
+  input mode 3, latency 0, surface/button switch 1 (mt_set_modes).
+- tiny-dfr: DRM dumb buffer + atomic commit, libinput seat-touchbar,
+  uinput keys, sysfs backlight: none of it exists on illumos, and it knows
+  no dock, so an OI equivalent instead of a port.
+
+Route: a USBA character driver, not DRM: the T2 devices are USBA clients
+behind applebce and illumos-drm's linuxkpi has no USB device model; a KMS
+card for a 2170x60 strip would also be one more device for Xorg/mutter to
+probe. appletbfb (in driver/input/appletb 23512.5) binds
+usbif5ac,8302.config2.2 (display: /dev/appletb/display, INFO/FLUSH/CLEAR
+ioctls, one opener, clear on close/detach) and config2.1 (digitizer:
+/dev/appletb/touch, raw input reports + Fn as read(2)/poll(2) records,
+RDESC ioctl; polled from attach as usbhid; mt_set_modes at attach).
+appletb also binds config2.0 (keys/mode, as hid-appletb-kbd). Protocol
+encoding in src/appletbfb_proto.c, unit test 37/37; HID lookups shared in
+src/appletb_hid.c (19/19). applebce 23512.7 = .6 + applebce_fn_add/remove
+(more Fn listeners) + VHU_BULK_MAX 512 KB (a frame is 390752 bytes in one
+bulk transfer; it was 64 KB).
+Configuration: appletb-display custom|keys|status = cfgadm -x usb_config
+-o config=1|0 (saved in /etc/usb/config_map.conf by cfgadm, read by hubd
+when the device is enumerated); with the keys linked under conskbd the
+reset is refused and it takes effect at the next boot.
+Userland: desktop/appletb-dock 1.0-2026.0.0.1 (python 3.9, GTK/GIO,
+cairo, Xlib/XTEST by ctypes), XDG autostart (no per-user SMF on OI):
+favourites from org.gnome.shell favorite-apps, running apps from EWMH
+_NET_CLIENT_LIST matched as shell-window-tracker (GTK app id,
+StartupWMClass, WM_CLASS = desktop id), activation by _NET_ACTIVE_WINDOW,
+start by GAppInfo launch; keys by XTEST (tiny-dfr: uinput), play/pause
+MPRIS and brightness gsd-power when the keymap lacks the keysym; a touch
+while appletb has dimmed/turned off the bar only wakes it (X idle reset
+for appletb-idle). --self-test (HID parsing, rotation round trip, layout)
+and --png (mockup) run on the build host.
+Open: the real digitizer descriptor and the display's answers are
+unverified (first boot logs: "display 2170x60", "digitizer: N byte
+descriptor", first touch reports); whether the T2 still sends key reports
+on if 0 in config 2 (Linux behaves the same); X orientation of the
+digitizer; Mac Input switch for appletb-display; logindevperm instead of
+0666 on display/touch.
+
+## 2026-12-03 night: FaceTime HD camera (usbvc 23512.3, patch 0014)
+
+- Descriptors (prtconf -v of usb5ac,8514, read-only): device class ef/2/1
+  (IAD), config 1 with VC interface 0 (UVC **1.50**, no interrupt
+  endpoint, camera terminal, processing unit, an extension unit) and VS
+  interface 1 with **one alternate setting** and one endpoint: **0x81
+  bulk, wMaxPacketSize 512**. Formats: NV12 (default) and YUY2, each
+  1280x720 and 640x480, frame intervals 333333 (30 fps) down to 1 fps;
+  dwMaxVideoFrameBufferSize 1382400 / 460800 (NV12), 1843200 / 614400
+  (YUY2). No MJPEG.
+- So there is no isochronous endpoint: the camera streams over bulk, as
+  Linux uvcvideo does it (`stream->intf->num_altsetting == 1` ->
+  uvc_init_video_bulk / uvc_video_decode_bulk). t2linux apple-bce has no
+  isochronous code at all either (VHC1*IsochronousEvents queues exist,
+  nothing uses them); bulk endpoints get 4 active requests
+  (BCE_VHCI_BULK_MAX_ACTIVE_URBS) at ENDPOINT_CREATE, as applebce declares
+  (BCE_VBULK_ACTIVE_POW2), and 4 URBs in flight. uvcvideo has quirk
+  UVC_QUIRK_PROBE_DEF for 05ac:8514 (no GET_DEF on the probe control;
+  usbvc never sends GET_DEF for it).
+- What was missing: not applebce (bulk IN works: one request at a time per
+  endpoint, the rest queued), but usbvc: isochronous only ("Bulk transfer
+  is not supported"): usbvc_set_alt() found no alternate setting whose
+  packet size covers dwMaxPayloadTransferSize, and S_FMT's bandwidth check
+  failed the same way. Also: usbvc sent 34-byte probe/commit to a UVC 1.5
+  device (Linux 48), and kept the camera's dwMaxVideoFrameSize for
+  uncompressed formats (Linux takes the frame descriptor's buffer size).
+- Patch 0014 (ports/usbvc-v4l2), usbvc 0.5.11-2026.0.0.23512.3 in
+  oi-local: bulk streaming as uvcvideo (4 requests of min(payload rounded
+  to 512, 32 x 512) bytes, header per payload, payload end = short
+  request or dwMaxPayloadTransferSize, EOF/FID/error handling as for
+  isoc, resync after a lost request), stop = pipe reset +
+  CLEAR_FEATURE(ENDPOINT_HALT) on 0x81 (uvc_video_stop_streaming), commit
+  at every start, probe 48 bytes for UVC 1.5, fixups, S_PARM GET_CUR.
+  Host test: `gmake bulktest` (13/13). sha256 of the module
+  31f9b865... .
+- Userland on the Mac (pkg list): gst-plugins-good 1.28.9 (oi-local,
+  -D_REENTRANT) with libgstvideo4linux2.so (v4l2src: NV12 and YUY2),
+  Cheese 44.1, Chromium 150 (V4L2 capture via usbvc, as on the 14,3). No
+  Firefox, no PipeWire, no Snapshot, no v4l-utils packaged; v4l2test /
+  v4l2ctl from ports/usbvc-v4l2 do the same job.
+- Open risk: throughput. applebce serves one bulk request at a time per
+  endpoint (Linux 4); NV12 720p30 is 41 MB/s = ~2500 requests of 16 KB
+  per second. If the frame rate is low, the next step is several IN
+  requests in flight in applebce (as the reference, 4 for bulk).
+
+## 2026-12-04 night: the T2 death at the greeter = appleaudio blocking at DDI_IPL_8 (appleaudio 23512.4)
+
+One-time boot of openindiana-mbp16-23512-4 (osnet-apple .6, applebce .7,
+appletb .5, appleaudio .3) at 23:49: 13 s after login screen start,
+`device 4 endpoint 0x0: timeout in state 2`, `VHCI command 0x42: no reply`,
+`the T2's USB host does not answer`; the watcher's stacks show
+appleaudio `aa_send <- aa_cmd_simple <- aa_eng_start <-
+auimpl_output_callback <- periodic_execute <- ddi_periodic_softintr <-
+av_dispatch_softvect` (the greeter's first sound), and a pulseaudio
+thread waiting for the engine lock.  The 22:21 boot (appletb NOT loaded)
+shows the identical sequence, so appletb was not the cause.
+
+Cause: the audio framework calls the engine's start from its periodic
+callback, a soft interrupt at `audio_priority` = DDI_IPL_8, with the
+engine lock held (audio_output.c: `if (e->e_need_start) ENG_START(e)`), and
+stop with the engine lock held.  appleaudio waited there for START_IO's
+reply (up to seconds) and in `delay()` for the restart gap.  An interrupt
+thread that blocks keeps the CPU's base SPL at its level, so on that CPU
+neither the BCE MSI that carries the reply nor applebce's timestamp tick
+(soft level 1, "the T2 counts on these writes") runs: no reply, the
+T2's clock stalls, its USB host stops ("late timestamp ticks: 0" is
+printed while the tick itself is held back).  Intermittent: only when the
+periodic fires on the CPU the BCE interrupt / tick use.  Linux registers
+aaudio's PCM `nonatomic`, so its trigger runs in process context.
+
+Fix (appleaudio 23512.4, commit 84dc7fa): start/stop only record
+`ap_want` and dispatch `aa_io_task` to the single-threaded work task
+queue, which sends STOP_IO/START_IO in order (restart gap, mic-only-with-
+speaker rule kept; the position stays frozen until START_IO is answered).
+Teardown waits for the task queue first.  Also in the default BE
+23512-3 (appleaudio .3): the same boot-time hazard.
+## 2026-12-04 evening: camera stream stops after a pause/resume storm (applebce 23512.8, usbvc 23512.4)
+
+- Symptom: Cheese shows a picture for a few seconds, then hangs; the log
+  floods with "endpoint 0x8103: the T2 asks for state 1 / 0".
+- dtrace (fbt applebce/usbvc, gst-launch v4l2src ! fakesink, 12 s): one
+  16 KB bulk IN request at a time, ~0.55 ms each (~30 MB/s, the camera
+  needs ~41 MB/s for NV12 720p30); 1 s into the stream the T2 asks for
+  PAUSED every ~90 ms and ACTIVE ~20 ms later (10 cycles); our handling
+  matched the reference (SET_STATE, flush, re-post), but after the last
+  ACTIVE the re-posted request never completed: 789 requests, 4 frames,
+  then nothing until the pipe closed.
+- Cause: applebce declared 4 active bulk requests at ENDPOINT_CREATE
+  (BCE_VBULK_ACTIVE_POW2, as the reference) but posted only one at a
+  time, so the T2 had no buffer between requests; the reference keeps
+  BCE_VHCI_BULK_MAX_ACTIVE_URBS (4) URBs posted (transfer.c
+  remaining_active_requests), uvcvideo submits UVC_URBS (5).
+- applebce 23512.8: bulk IN endpoints keep up to 4 requests on the T2,
+  each with its own buffer (vhu_bin_*); completions belong to the oldest
+  posted one; a pause's flush (aborted completions) takes them back and
+  ACTIVE drains, then posts them again oldest first
+  (bce_vhci_transfer_queue_do_resume / bce_vhci_urb_resume); timeouts and
+  aborts per request (pause, flush, active); ENDPOINT_RESET only after a
+  stall (bce_vhci_endpoint_reset only resets a stalled queue; the T2
+  refused it with status 2 at every stream stop); the endpoint state
+  message only with applebce_debug.
+- usbvc 23512.4: patch 0015, 5 bulk requests (UVC_URBS).
+- BE openindiana-mbp16-23512-5 (clone of -4 + these two), not activated.
+  Not yet run on hardware (applebce cannot be reloaded under the
+  running keyboard).

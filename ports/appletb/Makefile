@@ -15,10 +15,9 @@
 
 
 # driver/input/appletb: the Touch Bar of the MacBook Pro 2016-2017 (Apple T1
-# "iBridge", USB 05ac:8600).  It binds to the iBridge's light-sensor HID
-# interface, finds the Touch Bar interface by its report descriptor, and
-# turns the bar on in F-key mode (two control requests); hid(4D) and
-# usbkbm(4M) keep the Touch Bar's keys.  See src/appletb.c and
+# "iBridge", USB 05ac:8600) and 2018-2020 (T2).  On the T1 it binds both
+# HID interfaces of the iBridge: the Touch Bar interface (mode, keys: it
+# is their keyboard) and the light sensor interface (display state).  See src/appletb.c and
 # notes/macbookpro-2017-drivers.md 5f.  New code (CDDL); the Linux
 # apple-ib-tb driver was a reference for the protocol only.
 #
@@ -52,16 +51,35 @@ ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
 GTAR=			/usr/bin/gtar
 # 23464.1: the same driver on e01c3f9b46, gate headers only; 23512.1:
 # that driver on 478432bc6f (hipster osnet of 2026-12-01); 23512.2: the
-# Touch Bar driver (keys, mode, backlight, /dev/appletb/ctl, appletbctl)
-PKG_VERSION=		$(OSNET_VERSION).2
+# Touch Bar driver (keys, mode, backlight, /dev/appletb/ctl, appletbctl);
+# 23512.3: only the Touch Bar's interfaces (8302 if 0, 8102 if 0), never
+# the internal keyboard (0340 stays with hid); Fn from applebce switches
+# the mode as Linux appletb-kbd (one mode request per edge); only changed
+# settings are sent, SET_REPORT once without stall retries; special keys
+# (media) by default; 23512.4: SET_REPORT with a 30 s limit (usbhid sets
+# none) instead of the host's 5 s, never auto-detached; 23512.5:
+# appletbfb, the T2 Touch Bar as a display drawn by the host and its
+# digitizer (the second USB configuration of 05ac:8302, as Linux
+# appletbdrm + hid-multitouch), /dev/appletb/display and
+# /dev/appletb/touch, appletb-display(8) to select the configuration;
+# appletb also binds the keyboard interface of that configuration; the
+# HID descriptor lookups shared in src/appletb_hid.c; 23512.6: the T1's
+# Touch Bar interface bound too (no longer hid's) and appletb its
+# keyboard: the bar sends F1-F12 in every mode, which through usbkbm did
+# nothing in the special-keys mode; F10-F12 there become Mute/Volume
+# Down/Volume Up as on the T2; Fn of atopcase switches the mode; each T1
+# instance drives only its own interface
+PKG_VERSION=		$(OSNET_VERSION).6
 REPO?=			$(HOME)/oi-local-repo
 # the publish gate (tools/oi-manifest-gate.sh): new version, no
 # build-host paths or names
 GATE?=		$(HOME)/src/oi-userland/tools/oi-manifest-gate
 
-# The iBridge's light-sensor interface in configuration 1.  Assumed 3
-# (camera 0 and 1, Touch Bar 2); confirm with prtconf -v on the machine
-# before publishing.
+# The iBridge's HID interfaces in configuration 1: the Touch Bar (2, a
+# boot keyboard with the mode report) and the light sensor (3, with the
+# display report); camera 0 and 1.  Seen on the MacBookPro14,3 with
+# prtconf -v (usb-raw-cfg-descriptors) on 2026-12-06.
+TB_IF?=			2
 ALS_IF?=		3
 
 BUILD_DIR=		$(CURDIR)/build
@@ -98,10 +116,12 @@ CWARN=		-Wall -Werror -Wno-missing-braces -Wno-sign-compare \
 		-Wno-unused-parameter -Wno-missing-field-initializers \
 		-Wno-empty-body -Wno-parentheses
 
-OBJS=		appletb.o appletb_kbd.o
-HDRS=		$(SRC)/appletb.h $(SRC)/appletb_io.h
+OBJS=		appletb.o appletb_kbd.o appletb_hid.o
+FB_OBJS=	appletbfb.o appletbfb_proto.o appletb_hid.o
+HDRS=		$(SRC)/appletb.h $(SRC)/appletb_io.h $(SRC)/appletb_hid.h \
+		$(SRC)/appletbfb_io.h $(SRC)/appletbfb_proto.h
 
-all: $(BUILD_DIR)/appletb $(BUILD_DIR)/appletb_link.so \
+all: $(BUILD_DIR)/appletb $(BUILD_DIR)/appletbfb $(BUILD_DIR)/appletb_link.so \
     $(BUILD_DIR)/appletbctl
 
 $(ARCHIVE_DIR)/$(COMPONENT_ARCHIVE):
@@ -132,6 +152,12 @@ $(BUILD_DIR)/appletb: $(OBJS:%=$(BUILD_DIR)/%)
 	mv $@.tmp $@
 	/usr/bin/digest -a sha256 $@
 
+$(BUILD_DIR)/appletbfb: $(FB_OBJS:%=$(BUILD_DIR)/%)
+	cd $(@D) && $(LD) -r -dy -N misc/usba -o $(@F).tmp $(FB_OBJS)
+	$(CTFCONVERT) -l appletbfb -o $@.tmp $@.tmp
+	mv $@.tmp $@
+	/usr/bin/digest -a sha256 $@
+
 # relative -o: ld names its output in a FILE symbol (no build path)
 $(BUILD_DIR)/appletb_link.so: files/appletb_link.c
 	mkdir -p $(BUILD_DIR)
@@ -147,16 +173,23 @@ $(BUILD_DIR)/appletbctl: files/appletbctl.c $(SRC)/appletb_io.h
 	    -o $(@F) $(CURDIR)/files/appletbctl.c
 
 # The descriptor lookup, cut out of src/appletb.c, and its unit test.
-$(BUILD_DIR)/appletb_hid_lookup.h: $(SRC)/appletb.c
+$(BUILD_DIR)/appletb_hid_lookup.h: $(SRC)/appletb_hid.c
 	mkdir -p $(BUILD_DIR)
 	/usr/bin/sed -n '/appletb hid lookup: begin/,/appletb hid lookup: end/p' \
-	    $(SRC)/appletb.c > $@
+	    $(SRC)/appletb_hid.c > $@
 	test -s $@
 
 $(BUILD_DIR)/appletb_hid_test: files/appletb_hid_test.c \
     $(BUILD_DIR)/appletb_hid_lookup.h
 	$(CC) -m64 -O2 -std=gnu99 -Wall -Wextra -Werror -Wno-sign-compare \
 	    -I$(BUILD_DIR) -o $@ files/appletb_hid_test.c
+
+# the display protocol encoding, the driver's own source file
+$(BUILD_DIR)/appletbfb_proto_test: files/appletbfb_proto_test.c \
+    $(SRC)/appletbfb_proto.c $(SRC)/appletbfb_proto.h
+	mkdir -p $(BUILD_DIR)
+	$(CC) -m64 -O2 -std=gnu99 -Wall -Wextra -Werror -I$(SRC) -o $@ \
+	    files/appletbfb_proto_test.c $(SRC)/appletbfb_proto.c
 
 # KERNEL_ROOT: the kernel to check against (default: the running one; for
 # another osnet build its proto root, e.g. osnet-apple's)
@@ -165,9 +198,12 @@ KERNEL_OBJS=	$(KERNEL_ROOT)/platform/i86pc/kernel/amd64/unix \
 		$(KERNEL_ROOT)/kernel/amd64/genunix \
 		$(KERNEL_ROOT)/kernel/misc/amd64/usba \
 		$(KERNEL_ROOT)/kernel/misc/amd64/kbtrans
-check: $(BUILD_DIR)/appletb $(BUILD_DIR)/appletb_hid_test
+check: $(BUILD_DIR)/appletb $(BUILD_DIR)/appletbfb \
+    $(BUILD_DIR)/appletb_hid_test $(BUILD_DIR)/appletbfb_proto_test
 	$(BUILD_DIR)/appletb_hid_test
-	/usr/bin/nm -u -h $(BUILD_DIR)/appletb | awk '{print $$NF}' | \
+	$(BUILD_DIR)/appletbfb_proto_test
+	/usr/bin/nm -u -h $(BUILD_DIR)/appletb $(BUILD_DIR)/appletbfb | \
+	    awk 'NF > 0 && $$0 !~ /:$$/ {print $$NF}' | \
 	    LC_ALL=C sort -u > $(BUILD_DIR)/undef.txt
 	for k in $(KERNEL_OBJS); do /usr/bin/nm -h -g $$k; done | \
 	    awk -F'|' '$$7 !~ /UNDEF/ {gsub(/ /,"",$$8); print $$8}' | \
@@ -175,20 +211,23 @@ check: $(BUILD_DIR)/appletb $(BUILD_DIR)/appletb_hid_test
 	@missing=`LC_ALL=C comm -23 $(BUILD_DIR)/undef.txt $(BUILD_DIR)/kdefs.txt`; \
 	if [ -n "$$missing" ]; then echo "undefined: $$missing"; exit 1; fi; \
 	echo "check: all `wc -l < $(BUILD_DIR)/undef.txt` undefined symbols \
-	    of appletb are in unix, genunix, misc/usba or misc/kbtrans"
+	    of appletb and appletbfb are in unix, genunix, misc/usba or \
+	    misc/kbtrans"
 	/usr/bin/elfdump -d $(BUILD_DIR)/appletb | grep NEEDED
+	/usr/bin/elfdump -d $(BUILD_DIR)/appletbfb | grep NEEDED
 
 publish: check
 	rm -rf $(PROTO)
 	mkdir -p $(PROTO)
-	cp $(BUILD_DIR)/appletb $(BUILD_DIR)/appletb_link.so \
+	cp $(BUILD_DIR)/appletb $(BUILD_DIR)/appletbfb \
+	    $(BUILD_DIR)/appletb_link.so files/appletb-display \
 	    $(BUILD_DIR)/appletbctl $(COMPONENT_LICENSE_FILE) \
 	    files/appletb-settings files/appletb-settings.xml \
 	    files/appletb-idle files/appletb-idle.desktop \
 	    files/appletb.exec_attr $(PROTO)/
 	/usr/sbin/svccfg validate files/appletb-settings.xml
 	/usr/bin/pkgmogrify -D PKG_VERSION=$(PKG_VERSION) \
-	    -D OSNET_VERSION=$(OSNET_VERSION) -D ALS_IF=$(ALS_IF) \
+	    -D OSNET_VERSION=$(OSNET_VERSION) -D ALS_IF=$(ALS_IF) -D TB_IF=$(TB_IF) \
 	    -D COMPONENT_LICENSE="$(COMPONENT_LICENSE)" \
 	    $(COMPONENT_NAME).p5m > $(BUILD_DIR)/manifest
 	/usr/bin/pkglint $(BUILD_DIR)/manifest
