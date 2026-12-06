@@ -23,7 +23,8 @@
 # end of a function group (patches/0007), and all converters and pins of
 # Intel's Haswell..Kaby Lake HDMI codecs (patches/0008): HDMI audio on the
 # iMac14,1; and the MacBook Pro 14,3's speakers and headphones behind its
-# Cirrus CS8409 bridge (patches/0009, notes/audiohd-macbookpro-cs8409.md).
+# Cirrus CS8409 bridge (patches/0009, notes/audiohd-macbookpro-cs8409.md)
+# and its internal microphone (patches/0011: the bridge's DMIC1 clock).
 # See notes/imac2019-network.md ("Sound").
 #
 # Pristine source: the illumos-gate snapshot the iMac's kernel was built
@@ -170,8 +171,9 @@ OSNET_VERSION=	0.5.11-2026.0.0.23512
 # .10 speakers at -6 dB by default (0010; -24 dB was too quiet); .11 last
 # on 23395 (586678ac)
 # 23464.1: 0001-0010 on e01c3f9b46, gate headers only; 23512.1: 0001-0010
-# on 478432bc6f (hipster osnet of 2026-12-01)
-PKG_VERSION=	$(OSNET_VERSION).1
+# on 478432bc6f (hipster osnet of 2026-12-01); 23512.2: + 0011 internal
+# microphone of the MacBook Pro 14,3 (DMIC1 mode and clock)
+PKG_VERSION=	$(OSNET_VERSION).2
 GATE_SHORT=	$(shell echo $(GATE_COMMIT) | cut -c1-10)
 REPO?=		$(HOME)/oi-local-repo
 # the publish gate (tools/oi-manifest-gate.sh): new version, no

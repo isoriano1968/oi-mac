@@ -20,7 +20,7 @@ in `oi-upstream`.
 | `driver/sensor/applesmc` | `ports/applesmc` | Apple SMC driver: temperatures and fans as illumos ksensors, `smcstat(8)`, `smcfan(8)` with an SMF service and the rights profile "Apple SMC Fan Control" (illumos issue 18700); the SMC's memory window on T2 Macs |
 | `system/applesmc-fancurve` | `packages/system/applesmc-fancurve` | SMF service that raises the fan floor from the hottest memory, CPU, GPU and chipset sensors |
 | `desktop/system-monitor/mac-sensors` | `ports/mac-sensors` | GTK 4 application: temperatures and fans on a drawing of the machine, fan presets |
-| `driver/audio/audiohd` | `ports/audiohd-apple` | illumos audiohd with Apple CS420x GPIO (speakers), HDMI/DisplayPort output on AMD and Intel display codecs, monitor names |
+| `driver/audio/audiohd` | `ports/audiohd-apple` | illumos audiohd with Apple CS420x GPIO (speakers), HDMI/DisplayPort output on AMD and Intel display codecs, monitor names, MacBook Pro 14,3 CS8409 bridge (speakers, headphones, internal microphone) |
 | `driver/input/atopcase` | `ports/atopcase` | MacBook 2015-2017 SPI keyboard and trackpad (port of FreeBSD atopcase/intelspi); gives the Fn state to the T1 Touch Bar |
 | `driver/input/appletb` | `ports/appletb` | Touch Bar of the MacBook Pro 2016-2017 (T1) and of the T2 Macs: keys (media keys, Fn for F1-F12), mode, backlight, `/dev/appletb/ctl`, `appletbctl`, an idle agent; `appletbfb`, the T2 Touch Bar as a display drawn by the host with its digitizer, selected by `appletb-display` |
 | `desktop/appletb-dock` | `ports/appletb-dock` | Draws the T2 Touch Bar from the GNOME session: OpenIndiana logo, the dock's apps, media keys; Esc and F1-F12 while Fn is held |

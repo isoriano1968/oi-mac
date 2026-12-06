@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:04:29 +0100
+Subject: [PATCH] NNNNN audiohd: MacBook Pro 14,3 internal microphone (Cirrus
+ CS8409)
+
+The internal microphone of the MacBook Pro 14,3 is a digital microphone
+on the CS8409 bridge's DMIC1 input (pin 0x44, ADC 0x22). audiohd finds
+and sets up that input path as on any codec, but the recording is
+digital silence: the bridge clocks the microphone only once its DMIC1
+mode is selected (DMIC configuration, vendor coefficient 0x09) and the
+DMIC1 clock pad is enabled (pad configuration, coefficient 0x82 bit 0).
+Neither was set; the bring-up writes the pad configuration as 0 and the
+output paths keep bit 0 as it is.
+
+As macOS does, set both at each start of the input engine and turn the
+clock off again at its stop, suspend and detach. The bits are per board
+(the iMacs with this bridge use DMIC2), so they are in the board table.
+---
+ .../uts/common/io/audio/drv/audiohd/audiohd.c | 57 ++++++++++++++++++-
+ .../uts/common/io/audio/drv/audiohd/audiohd.h |  6 ++
+ 2 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/usr/src/uts/common/io/audio/drv/audiohd/audiohd.c b/usr/src/uts/common/io/audio/drv/audiohd/audiohd.c
+index 1f10d13..94de0fa 100644
+--- a/usr/src/uts/common/io/audio/drv/audiohd/audiohd.c
++++ b/usr/src/uts/common/io/audio/drv/audiohd/audiohd.c
+@@ -97,6 +97,7 @@ static void audiohd_cs8409_probe(audiohd_state_t *, hda_codec_t *);
+ static boolean_t audiohd_cs8409_owns(audiohd_state_t *, hda_codec_t *);
+ static void audiohd_cs8409_init(audiohd_state_t *);
+ static void audiohd_cs8409_play(audiohd_state_t *, boolean_t);
++static void audiohd_cs8409_record(audiohd_state_t *, boolean_t);
+ static void audiohd_cs8409_off(audiohd_state_t *);
+ static void audiohd_cs8409_quiesce(audiohd_state_t *);
+ static void audiohd_cs8409_unsol(audiohd_state_t *);
+@@ -1073,6 +1074,9 @@ audiohd_engine_start(void *arg)
+ 	/* CS8409: speaker amplifiers on before the stream starts */
+ 	if (statep->cs8409 != NULL && port == statep->port[PORT_DAC])
+ 		audiohd_cs8409_play(statep, B_TRUE);
++	/* CS8409: digital microphone clocked before the stream starts */
++	if (statep->cs8409 != NULL && port == statep->port[PORT_ADC])
++		audiohd_cs8409_record(statep, B_TRUE);
+ 	/* Start DMA */
+ 	AUDIOHD_REG_SET8(port->regoff + AUDIOHD_SDREG_OFFSET_CTL,
+ 	    AUDIOHDR_SD_CTL_SRUN);
+@@ -1091,6 +1095,8 @@ audiohd_engine_stop(void *arg)
+ 	AUDIOHD_REG_SET8(port->regoff + AUDIOHD_SDREG_OFFSET_CTL, 0);
+ 	if (statep->cs8409 != NULL && port == statep->port[PORT_DAC])
+ 		audiohd_cs8409_play(statep, B_FALSE);
++	if (statep->cs8409 != NULL && port == statep->port[PORT_ADC])
++		audiohd_cs8409_record(statep, B_FALSE);
+ 	mutex_exit(&statep->hda_mutex);
+ }
+ 
+@@ -6500,6 +6506,15 @@ audioha_codec_4bit_verb_get(void *arg, uint8_t caddr, uint8_t wid,
+  * group).  Those responses can be lost (the verb loops skip them), so the
+  * jack is also read once a second.
+  *
++ * The internal microphone is a digital one on the bridge's DMIC1 input
++ * (pin 0x44, ADC 0x22): a plain HD audio input path, which audiohd's
++ * record path sets up, but the bridge gives the microphone no clock until
++ * the host selects DMIC1's mode (DMIC configuration, coefficient 0x09) and
++ * enables DMIC1's clock pad (pad configuration, coefficient 0x82 bit 0).
++ * Without that the ADC records digital silence.  As macOS does, both are
++ * set at each start of the input engine and the clock is turned off again
++ * at its stop (and at suspend and detach).
++ *
+  * Only the board below marked supported is driven; on the other Apple
+  * boards with this bridge audiohd stays as it was.  The tunable
+  * audiohd_cs8409_enable (0 in /etc/system) or the property cs8409-disable
+@@ -6512,9 +6527,13 @@ int audiohd_cs8409_enable = 1;
+ int audiohd_cs8409_debug = 0;	/* register dumps to the system log */
+ 
+ static const audiohd_cs8409_board_t audiohd_cs8409_boards[] = {
+-	/* ssid, model, amplifier, supported, amplifiers by slot, CS42L83 */
++	/*
++	 * ssid, model, amplifier, supported, amplifiers by slot, CS42L83,
++	 * GPIOs, tip sense, internal microphone's DMIC mode and clock pad
++	 */
+ 	{ 0x106b3900, "MacBookPro14,3", "MAX98706", B_TRUE,
+-	    { 0x64, 0x74, 0x62, 0x72 }, 0x90, 0x01, 0x02, 0x04, 0x20, 0xc0 },
++	    { 0x64, 0x74, 0x62, 0x72 }, 0x90, 0x01, 0x02, 0x04, 0x20, 0xc0,
++	    CS8409_DMIC1_MO, CS8409_PAD_DMIC1_SCL },
+ 	{ 0x106b3300, "MacBookPro13,x/14,1", "SSM3515", B_FALSE },
+ 	{ 0x106b3600, "MacBookPro14,2", "SSM3515", B_FALSE },
+ 	{ 0x106b0e00, "iMac18,1", "TAS5764L", B_FALSE },
+@@ -7113,6 +7132,28 @@ cs8409_hp_off(audiohd_state_t *statep)
+ 	    AUDIOHDC_VERB_SET_PIN_CTRL, 0);
+ }
+ 
++/*
++ * Internal microphone on (input engine start) or off: DMIC mode selected,
++ * then its clock on; at the stop the clock off, the mode kept, as macOS.
++ */
++static void
++cs8409_mic(audiohd_state_t *statep, boolean_t on)
++{
++	audiohd_cs8409_t		*cs = statep->cs8409;
++	const audiohd_cs8409_board_t	*b = cs->board;
++
++	if (on) {
++		(void) cs8409_coef_update(statep, CS8409_CIR_DMIC_CFG,
++		    b->dmic_mode, b->dmic_mode);
++		(void) cs8409_coef_update(statep, CS8409_CIR_PAD_CFG,
++		    b->dmic_clk, b->dmic_clk);
++	} else {
++		(void) cs8409_coef_update(statep, CS8409_CIR_PAD_CFG,
++		    b->dmic_clk, 0);
++	}
++	cs->mic_on = on;
++}
++
+ /* the output path of the jack state on, or the active path off */
+ static void
+ cs8409_path(audiohd_state_t *statep, boolean_t on)
+@@ -7560,6 +7601,7 @@ audiohd_cs8409_init(audiohd_state_t *statep)
+ 	cs->hp_in = B_FALSE;
+ 	cs->amps_on = B_FALSE;
+ 	cs->path = CS8409_PATH_NONE;
++	cs->mic_on = B_FALSE;
+ 	cs->jack_ur = B_FALSE;
+ 	cs->jack_last = -1;
+ 	cs->i2c_errors = 0;
+@@ -7631,6 +7673,15 @@ audiohd_cs8409_play(audiohd_state_t *statep, boolean_t on)
+ 	cs8409_path(statep, on);
+ }
+ 
++/* input engine start (before DMA runs) and stop; hda_mutex held */
++static void
++audiohd_cs8409_record(audiohd_state_t *statep, boolean_t on)
++{
++	if (!statep->cs8409->ready || statep->suspended)
++		return;
++	cs8409_mic(statep, on);
++}
++
+ /*
+  * Everything off: output path off, amplifiers unpowered, headphone codec
+  * down, pins off.  Detach and suspend; hda_mutex held.
+@@ -7644,6 +7695,8 @@ audiohd_cs8409_off(audiohd_state_t *statep)
+ 	if (!cs->ready)
+ 		return;
+ 	cs8409_path(statep, B_FALSE);
++	if (cs->mic_on)
++		cs8409_mic(statep, B_FALSE);
+ 	if (cs->hp_ok) {
+ 		(void) cs8409_i2c_run(statep, b->hp_addr, cs8409_hp_down,
+ 		    CS8409_NOPS(cs8409_hp_down), 0);
+diff --git a/usr/src/uts/common/io/audio/drv/audiohd/audiohd.h b/usr/src/uts/common/io/audio/drv/audiohd/audiohd.h
+index 19cd473..b710b09 100644
+--- a/usr/src/uts/common/io/audio/drv/audiohd/audiohd.h
++++ b/usr/src/uts/common/io/audio/drv/audiohd/audiohd.h
+@@ -887,6 +887,7 @@ struct hda_codec {
+ #define	CS8409_CIR_ASP2_CLK1	0x06
+ #define	CS8409_CIR_ASP2_CLK2	0x07
+ #define	CS8409_CIR_ASP2_CLK3	0x08
++#define	CS8409_CIR_DMIC_CFG	0x09	/* digital microphone modes */
+ #define	CS8409_CIR_BEEP_CFG	0x0a
+ #define	CS8409_CIR_ASP2_TX_NULL	0x14
+ #define	CS8409_CIR_ASP2_TX_RATE	0x15
+@@ -911,6 +912,8 @@ struct hda_codec {
+ #define	CS8409_CFG1_I2C_CLK	0x0008
+ #define	CS8409_CFG2_ASP1_EN	0x0020
+ #define	CS8409_CFG2_ASP2_EN	0x0040
++#define	CS8409_DMIC1_MO		0x0020	/* DMIC_CFG: DMIC1 mode, as macOS */
++#define	CS8409_PAD_DMIC1_SCL	0x0001	/* PAD_CFG: DMIC1 clock enable */
+ #define	CS8409_SLOT_UNUSED	0x8000
+ #define	CS8409_I2C_STS_DONE	0x0018
+ #define	CS8409_VENDOR_VERB	0x7f0	/* sent as traced on macOS */
+@@ -944,6 +947,8 @@ typedef struct audiohd_cs8409_board {
+ 	uint8_t		gpio_spk_id;	/* speaker ID (in) */
+ 	uint8_t		gpio_amp;	/* amplifiers powered */
+ 	uint8_t		tip_sense;	/* headphone codec tip sense control */
++	uint16_t	dmic_mode;	/* internal microphone: DMIC_CFG bits */
++	uint16_t	dmic_clk;	/* internal microphone: PAD_CFG bits */
+ } audiohd_cs8409_board_t;
+ 
+ typedef struct audiohd_cs8409_op {
+@@ -964,6 +969,7 @@ typedef struct audiohd_cs8409 {
+ 	boolean_t	hp_ok;		/* the headphone codec answers */
+ 	boolean_t	hp_in;		/* headphones plugged */
+ 	boolean_t	playing;	/* output engine running */
++	boolean_t	mic_on;		/* internal microphone clocked */
+ 	boolean_t	amps_on;
+ 	uint8_t		path;		/* output path set up */
+ 	boolean_t	debug;		/* register dumps */
+-- 
+2.47.3
+
