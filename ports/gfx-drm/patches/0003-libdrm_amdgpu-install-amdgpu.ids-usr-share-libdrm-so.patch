@@ -1,0 +1,63 @@
+From 94519854c188056864ce0814dfc951837aea8527 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 14:46:34 +0100
+Subject: [PATCH 3/4] libdrm_amdgpu: install amdgpu.ids (/usr/share/libdrm), so
+ marketing names resolve
+
+libdrm 2.4.134 .99: the ROOTDATA rule installs libdrm-2.4.134/data/amdgpu.ids, and x11/library/libdrm ships it (file, dir lines after libdrm_tegra, pkgfmt order).
+---
+ usr/src/lib/libdrm_amdgpu/Makefile          | 14 +++++++++++++-
+ usr/src/pkg/manifests/x11-library-libdrm.mf |  3 +++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/usr/src/lib/libdrm_amdgpu/Makefile b/usr/src/lib/libdrm_amdgpu/Makefile
+index c1c9b0b..e8742b6 100644
+--- a/usr/src/lib/libdrm_amdgpu/Makefile
++++ b/usr/src/lib/libdrm_amdgpu/Makefile
+@@ -43,9 +43,14 @@ ROOTHDRDIR=	$(ROOT)/usr/include/drm
+ 
+ HDRS= 	amdgpu.h
+ 
++# The marketing-name table libdrm_amdgpu reads (AMDGPU_ASIC_ID_TABLE in
++# Makefile.com); without it every client prints "amdgpu.ids: No such file".
++ROOTDATADIR=	$(ROOT)/usr/share/libdrm
++ROOTDATA=	$(ROOTDATADIR)/amdgpu.ids
++
+ .KEEP_STATE:
+ 
+-install: all .WAIT $(SUBDIRS)
++install: all .WAIT $(SUBDIRS) $(ROOTDATA)
+ 
+ all clean clobber lint: $(SUBDIRS)
+ 
+@@ -62,6 +67,13 @@ _msg: # no msgfiles here
+ 
+ $(POFILE):      pofile_MSGFILES
+ 
++$(ROOTDATA) : $(ROOTDATADIR)
++$(ROOTDATADIR) :
++	$(INS.dir) $@
++
++$(ROOTDATADIR)/%: $(LIBDRM_CMN_DIR)/data/%
++	$(INS.file)
++
+ # install rule for install_h target
+ $(ROOTHDRDIR)/%: $(LIBDRM_CMN_DIR)/amdgpu/%
+ 	$(INS.file)
+diff --git a/usr/src/pkg/manifests/x11-library-libdrm.mf b/usr/src/pkg/manifests/x11-library-libdrm.mf
+index 28728dd..c79a5ec 100644
+--- a/usr/src/pkg/manifests/x11-library-libdrm.mf
++++ b/usr/src/pkg/manifests/x11-library-libdrm.mf
+@@ -111,6 +111,9 @@ link path=usr/lib/xorg/$(ARCH64)/libdrm_radeon.so target=libdrm_radeon.so.1
+ file path=usr/lib/xorg/$(ARCH64)/libdrm_radeon.so.1
+ link path=usr/lib/xorg/$(ARCH64)/libdrm_tegra.so target=libdrm_tegra.so.0
+ file path=usr/lib/xorg/$(ARCH64)/libdrm_tegra.so.0
++dir  path=usr/share
++dir  path=usr/share/libdrm
++file path=usr/share/libdrm/amdgpu.ids
+ #
+ license usr/src/common/libdrm/LICENSE_LIBDRM \
+     license=usr/src/common/libdrm/LICENSE_LIBDRM
+-- 
+2.56.1
+

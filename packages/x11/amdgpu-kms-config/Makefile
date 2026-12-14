@@ -23,7 +23,11 @@ include ../../../make-rules/shared-macros.mk
 
 COMPONENT_NAME=		amdgpu-kms-config
 COMPONENT_VERSION=	1.0
-COMPONENT_REVISION=	0
+# 1: the Device section is linked into /etc/X11/xorg.conf.d at boot by
+#    svc:/application/x11/amdgpu-kms-xorg only while /dev/dri/card0
+#    exists, so the package installs on every OI machine (no GPU card,
+#    no KMS driver: Xorg probes as without it)
+COMPONENT_REVISION=	1
 COMPONENT_SUMMARY=	Xorg modesetting and glamor for illumos-drm amdgpu
 COMPONENT_FMRI=		x11/server/xorg/config/amdgpu-kms
 COMPONENT_CLASSIFICATION=	System/X11
@@ -36,7 +40,6 @@ include $(WS_MAKE_RULES)/ips.mk
 
 PATH=$(PATH.gnu)
 
-XORG_CONF_D=	$(PROTO_DIR)/etc/X11/xorg.conf.d
 
 download::
 $(BUILD_DIR)/.prep: Makefile
@@ -50,10 +53,16 @@ build:: $(BUILD_DIR)/.prep
 
 install: $(BUILD_DIR)/.installed
 $(BUILD_DIR)/.installed: $(BUILD_DIR)/.prep $(wildcard files/*)
-	$(MKDIR) -p $(XORG_CONF_D)
-	$(CP) files/10-amdgpu-modesetting.conf $(XORG_CONF_D)/
+	$(MKDIR) -p $(PROTO_DIR)/usr/share/amdgpu-kms \
+	    $(PROTO_DIR)/lib/svc/method $(PROTO_DIR)/lib/svc/manifest/application/x11
+	$(CP) files/10-amdgpu-modesetting.conf $(PROTO_DIR)/usr/share/amdgpu-kms/
+	$(CP) files/amdgpu-kms-xorg $(PROTO_DIR)/lib/svc/method/
+	$(CP) files/amdgpu-kms-xorg.xml \
+	    $(PROTO_DIR)/lib/svc/manifest/application/x11/
 	$(TOUCH) $@
 
 test: $(NO_TESTS)
 
+REQUIRED_PACKAGES += SUNWcs
+REQUIRED_PACKAGES += shell/ksh93
 REQUIRED_PACKAGES += x11/server/xorg

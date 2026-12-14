@@ -1,0 +1,31 @@
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright 2026 isoriano1968
+#
+
+# illumos-drm: pkgmogrify transform applied to each package of the
+# illumos-drm build (see the Makefile).  Names, files, dependencies and
+# licences stay as the build made them; each package records the source
+# commit and the illumos-gate commit of the osnet build it was built
+# against (tools/osnet-follower compares that with hipster's).
+
+<transform set name=pkg.fmri -> emit set name=illumos-drm.info.git-remote \
+    value=$(DRM_REMOTE)>
+<transform set name=pkg.fmri -> emit set name=illumos-drm.info.git-rev \
+    value=$(DRM_COMMIT)>
+<transform set name=pkg.fmri -> emit set name=illumos-gate.info.git-remote \
+    value=https://github.com/illumos/illumos-gate.git>
+<transform set name=pkg.fmri -> emit set name=illumos-gate.info.git-rev \
+    value=$(GATE_COMMIT)>
+<transform set name=pkg.description -> edit value "$" \
+    " (built against OpenIndiana osnet $(OSNET_VERSION))">

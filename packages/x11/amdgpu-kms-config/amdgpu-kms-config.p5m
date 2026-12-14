@@ -22,7 +22,10 @@ set name=pkg.description \
 set name=info.classification value="$(COMPONENT_CLASSIFICATION)"
 set name=org.opensolaris.consolidation value=$(CONSOLIDATION)
 
-file path=etc/X11/xorg.conf.d/10-amdgpu-modesetting.conf preserve=true
+file path=lib/svc/manifest/application/x11/amdgpu-kms-xorg.xml \
+    restart_fmri=svc:/system/manifest-import:default
+file path=lib/svc/method/amdgpu-kms-xorg mode=0555
+file path=usr/share/amdgpu-kms/10-amdgpu-modesetting.conf
 
 license $(COMPONENT_LICENSE_FILE) license='$(COMPONENT_LICENSE)'
 

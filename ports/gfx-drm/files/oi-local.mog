@@ -1,0 +1,2 @@
+# The gate publishes as gfx-drm; oi-local republishes its packages as its own.
+<transform set name=pkg.fmri -> edit value pkg://gfx-drm/ pkg://oi-local/>

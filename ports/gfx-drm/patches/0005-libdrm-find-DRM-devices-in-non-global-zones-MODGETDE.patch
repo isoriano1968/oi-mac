@@ -1,0 +1,249 @@
+From 160e5baa25195e1f7d1986f5acf75613e1a8c233 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:15:05 +0100
+Subject: [PATCH] libdrm: find DRM devices in non-global zones
+ (MODGETDEVFSPATH, DRM_IOCTL_GET_PCIINFO)
+
+In a non-global zone (e.g. a bhyve zone running virglrenderer and Venus)
+the /dev/dri entries are plain device nodes, there is no /devices and
+di_init() fails, so drmGetDevice2()/drmGetDevices2() found nothing and
+RADV enumerated no GPU.
+
+Without /devices the device layer now takes a node's devfs path from
+modctl(MODGETDEVFSPATH), which needs no privilege and works in a zone, and
+the PCI location and IDs from the driver with OpenBSD's
+DRM_IOCTL_GET_PCIINFO, which the illumos DRM core answers.  A node is a
+DRM node by its /dev/dri name there.  The global zone is unchanged.
+---
+ usr/src/lib/libdrm/common/sun_devinfo.c | 131 ++++++++++++++++++++++--
+ 1 file changed, 125 insertions(+), 6 deletions(-)
+
+diff --git a/usr/src/lib/libdrm/common/sun_devinfo.c b/usr/src/lib/libdrm/common/sun_devinfo.c
+index 5c1fc71..84e43a6 100644
+--- a/usr/src/lib/libdrm/common/sun_devinfo.c
++++ b/usr/src/lib/libdrm/common/sun_devinfo.c
+@@ -53,6 +53,16 @@
+  * property, the IDs from its PCI properties.  A child of the pseudo nexus
+  * (a driver without hardware) is reported as a DRM_BUS_FAUX device named
+  * after its devfs node ("<driver>@0"), as Linux reports vgem and vkms.
++ *
++ * Non-global zones.  A zone (e.g. a bhyve zone running virglrenderer) has
++ * neither: its /dev/dri entries are plain device nodes, there is no
++ * /devices and di_init() fails.  Without /devices the devfs path of a node
++ * comes from modctl(MODGETDEVFSPATH), which needs no privilege and works
++ * in a zone, and the PCI location and IDs from the driver itself, with
++ * OpenBSD's DRM_IOCTL_GET_PCIINFO on the node (the illumos DRM core
++ * answers it); a node is accepted as a DRM node by its /dev/dri name,
++ * which in a zone exists only if the zone's configuration gives it the
++ * node.
+  */
+ 
+ #include <dirent.h>
+@@ -66,6 +76,7 @@
+ #include <libdevinfo.h>
+ #include <sys/ioccom.h>
+ #include <sys/mkdev.h>
++#include <sys/modctl.h>
+ #include <sys/param.h>
+ #include <sys/stat.h>
+ 
+@@ -76,7 +87,9 @@
+ #define	DDI_NT_DISPLAY_DRM	"ddi_display:drm"
+ #endif
+ 
++#ifndef SUN_DRM_DIR
+ #define	SUN_DRM_DIR		"/dev/dri"
++#endif
+ #define	SUN_DEVICES		"/devices"
+ 
+ /* Fields of phys.hi of a PCI "reg" entry (IEEE 1275 PCI binding). */
+@@ -85,6 +98,25 @@
+ #define	SUN_PCI_REG_FUNC(hi)	(((hi) >> 8) & 0x7)
+ #define	SUN_PCI_REG_INTS	5	/* ints per "reg" entry */
+ 
++/*
++ * OpenBSD's DRM_IOCTL_GET_PCIINFO and struct drm_pciinfo (its drm.h),
++ * answered by the illumos DRM core: DRM_IOR(0x15, ...), 16 bytes.
++ */
++struct sun_drm_pciinfo {
++	uint16_t	domain;
++	uint8_t		bus;
++	uint8_t		dev;
++	uint8_t		func;
++	uint16_t	vendor_id;
++	uint16_t	device_id;
++	uint16_t	subvendor_id;
++	uint16_t	subdevice_id;
++	uint8_t		revision_id;
++};
++#define	SUN_DRM_IOCTL_GET_PCIINFO	_IOR('d', 0x15, struct sun_drm_pciinfo)
++typedef char sun_drm_pciinfo_is_16_bytes[
++    sizeof (struct sun_drm_pciinfo) == 16 ? 1 : -1];
++
+ /* One /dev/dri node. */
+ struct sun_node {
+ 	char	sn_name[32];		/* "card0" */
+@@ -135,6 +167,18 @@ sun_name_type(const char *name)
+ 	return (-1);
+ }
+ 
++/*
++ * Without /devices (a non-global zone) the device layer is the zone one:
++ * see the comment at the top.
++ */
++static bool
++sun_no_devices(void)
++{
++	struct stat st;
++
++	return (stat(SUN_DEVICES, &st) != 0);
++}
++
+ /*
+  * Fill in *sn for the /dev/dri entry name: its type, its node dev_t and
+  * the devfs path of its device.  Returns 0 or -errno.
+@@ -163,9 +207,16 @@ sun_node_read(const char *name, struct sun_node *sn)
+ 	/* /devices/<devfs path>:<minor name> */
+ 	if (realpath(path, real) == NULL)
+ 		return (-errno);
+-	if (strncmp(real, SUN_DEVICES "/", plen + 1) != 0)
+-		return (-ENODEV);
+-	if ((colon = strrchr(real, ':')) == NULL || colon < real + plen)
++	if (strncmp(real, SUN_DEVICES "/", plen + 1) != 0) {
++		/* A zone: <devfs path>:<minor name> from the kernel. */
++		if (!sun_no_devices())
++			return (-ENODEV);
++		if (modctl(MODGETDEVFSPATH, st.st_rdev, S_IFCHR,
++		    (uint_t)sizeof (real), real) != 0)
++			return (-errno);
++		plen = 0;
++	}
++	if ((colon = strrchr(real, ':')) == NULL || colon <= real + plen)
+ 		return (-ENODEV);
+ 	*colon = '\0';
+ 	if (strlcpy(sn->sn_devfs, real + plen, sizeof (sn->sn_devfs)) >=
+@@ -296,12 +347,40 @@ sun_devinfo_init(unsigned int maj, unsigned int min, struct sun_node *sn,
+ 	return (0);
+ }
+ 
++/*
++ * The PCI information of the device of node *sn from its driver
++ * (DRM_IOCTL_GET_PCIINFO).  Returns 0 or -errno.
++ */
++static int
++sun_zone_pciinfo(const struct sun_node *sn, struct sun_drm_pciinfo *pi)
++{
++	char path[MAXPATHLEN];
++	int fd, ret = 0;
++
++	(void) snprintf(path, sizeof (path), "%s/%s", SUN_DRM_DIR, sn->sn_name);
++	if ((fd = open(path, O_RDWR | O_CLOEXEC)) < 0)
++		return (-errno);
++	(void) memset(pi, 0, sizeof (*pi));
++	if (ioctl(fd, SUN_DRM_IOCTL_GET_PCIINFO, pi) != 0)
++		ret = -errno;
++	(void) close(fd);
++	return (ret);
++}
++
++static int
++sun_zone_node(unsigned int maj, unsigned int min, struct sun_node *sn)
++{
++	return (sun_node_find(makedev(maj, min), NULL, -1, sn));
++}
++
+ bool
+ drmSunNodeIsDRM(unsigned int maj, unsigned int min)
+ {
+ 	struct sun_node sn;
+ 	struct sun_devinfo sd;
+ 
++	if (sun_no_devices())
++		return (sun_zone_node(maj, min, &sn) == 0);
+ 	if (sun_devinfo_init(maj, min, &sn, &sd) != 0)
+ 		return (false);
+ 	sun_devinfo_fini(&sd);
+@@ -368,8 +447,18 @@ drmSunSubsystemType(unsigned int maj, unsigned int min)
+ {
+ 	struct sun_node sn;
+ 	struct sun_devinfo sd;
++	struct sun_drm_pciinfo pi;
+ 	int ret;
+ 
++	if (sun_no_devices()) {
++		if ((ret = sun_zone_node(maj, min, &sn)) != 0)
++			return (ret);
++		if (sun_zone_pciinfo(&sn, &pi) == 0)
++			return (DRM_BUS_PCI);
++		if (strncmp(sn.sn_devfs, "/pseudo/", 8) == 0)
++			return (DRM_BUS_FAUX);
++		return (-EINVAL);
++	}
+ 	if ((ret = sun_devinfo_init(maj, min, &sn, &sd)) != 0)
+ 		return (ret);
+ 	if (sun_parent_is_pci(sd.sd_parent))
+@@ -398,9 +487,21 @@ drmSunPciBusInfo(unsigned int maj, unsigned int min, drmPciBusInfoPtr info)
+ {
+ 	struct sun_node sn;
+ 	struct sun_devinfo sd;
++	struct sun_drm_pciinfo pi;
+ 	int *regs;
+ 	int n, ret;
+ 
++	if (sun_no_devices()) {
++		if ((ret = sun_zone_node(maj, min, &sn)) != 0 ||
++		    (ret = sun_zone_pciinfo(&sn, &pi)) != 0)
++			return (ret);
++		/* domain 0, as below */
++		info->domain = 0;
++		info->bus = pi.bus;
++		info->dev = pi.dev;
++		info->func = pi.func;
++		return (0);
++	}
+ 	if ((ret = sun_devinfo_init(maj, min, &sn, &sd)) != 0)
+ 		return (ret);
+ 	if (!sun_parent_is_pci(sd.sd_parent)) {
+@@ -435,8 +536,21 @@ drmSunPciDeviceInfo(unsigned int maj, unsigned int min,
+ {
+ 	struct sun_node sn;
+ 	struct sun_devinfo sd;
++	struct sun_drm_pciinfo pi;
+ 	int vendor, dev, val, ret;
+ 
++	if (sun_no_devices()) {
++		if ((ret = sun_zone_node(maj, min, &sn)) != 0 ||
++		    (ret = sun_zone_pciinfo(&sn, &pi)) != 0)
++			return (ret);
++		(void) memset(device, 0, sizeof (*device));
++		device->vendor_id = pi.vendor_id;
++		device->device_id = pi.device_id;
++		device->subvendor_id = pi.subvendor_id;
++		device->subdevice_id = pi.subdevice_id;
++		device->revision_id = pi.revision_id;
++		return (0);
++	}
+ 	if ((ret = sun_devinfo_init(maj, min, &sn, &sd)) != 0)
+ 		return (ret);
+ 	if (!sun_parent_is_pci(sd.sd_parent) ||
+@@ -466,9 +580,14 @@ drmSunFauxBusInfo(unsigned int maj, unsigned int min, char *name, size_t len)
+ 	const char *base;
+ 	int ret;
+ 
+-	if ((ret = sun_devinfo_init(maj, min, &sn, &sd)) != 0)
+-		return (ret);
+-	sun_devinfo_fini(&sd);
++	if (sun_no_devices()) {
++		if ((ret = sun_zone_node(maj, min, &sn)) != 0)
++			return (ret);
++	} else {
++		if ((ret = sun_devinfo_init(maj, min, &sn, &sd)) != 0)
++			return (ret);
++		sun_devinfo_fini(&sd);
++	}
+ 	/* "/pseudo/<driver>@0" -> "<driver>@0" */
+ 	base = strrchr(sn.sn_devfs, '/');
+ 	base = (base == NULL) ? sn.sn_devfs : base + 1;
+-- 
+2.56.1
+
