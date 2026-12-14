@@ -29,13 +29,38 @@
  * DDI_NT_KEYBOARD: /etc/dacf.conf's ddi_keyboard rule links it under
  * conskbd, as atopcase's.  The Touch Bar sends keyboard reports with
  * Esc and F1-F12 in every mode; in the special-keys mode (media icons)
- * the volume keys become the keyboard page's Mute/Volume Down/Volume Up
- * (0x7f, 0x81, 0x80), which X (sun_type6_usb) and GNOME take as the
- * volume keys; the other media icons have no keyboard-page usage and
- * give nothing.
+ * appletb sends what the icons show, with Linux hid-appletb-kbd's keymap:
+ *
+ *   F1/F2   screen brightness down/up	0xa5/0xa6
+ *   F5/F6   keyboard backlight down/up	0xa7/0xa8
+ *   F7/F8/F9 previous/play-pause/next	0xea/0xe8/0xeb
+ *   F10/F11/F12 mute/volume down/up	0x7f/0x81/0x80
+ *   F3/F4   nothing (as on Linux)
+ *
+ * kbtrans carries keyboard-page codes (0-254) only, and the HID keyboard
+ * page has no brightness or media keys (they are consumer-page usages).
+ * Mute and the volume keys have keyboard-page usages.  For the media keys
+ * appletb uses the reserved keyboard-page codes that Linux's hid-input
+ * gives them (0xe8 Play/Pause, 0xea Previous, 0xeb Next); for brightness
+ * and keyboard backlight, which Linux has no keyboard-page code for, the
+ * first codes of the reserved range 0xa5-0xaf.  The X keyboard driver
+ * (xorg-input-keyboard, sun_kbdMap.c usbmap) turns these into the X
+ * keycodes of Linux's evdev numbering where it has them and xkb
+ * (sun_vndr/solaris) gives the XF86MonBrightness*, XF86KbdBrightness* and
+ * XF86Audio* keysyms that GNOME's media keys take.
  *
  * /dev/appletb/ctl: the settings (appletb_io.h), as transparent or
  * I_STR ioctls.
+ *
+ * /dev/appletb/keys (23512.9): in the 8302's second configuration the
+ * host draws the bar (appletbfb, appletb-dock) and the T2 sends no key
+ * presses.  The T2 backlight device's instance (8102, there in both
+ * configurations) is then a virtual keyboard as well (its "keyboard"
+ * node, linked under conskbd like the keys' one), fed by APPLETB_IOC_KEY
+ * on its "keys" node with the codes above: the counterpart of the uinput
+ * device of Linux tiny-dfr.  On the T1 (23512.10) the light sensor
+ * interface's instance has that role in the iBridge's second
+ * configuration, which has no keyboard interface either.
  */
 
 #include <sys/types.h>
@@ -49,6 +74,8 @@
 #include <sys/ddi.h>
 #include <sys/sunddi.h>
 #include <sys/file.h>
+#include <sys/vnode.h>
+#include <sys/pathname.h>
 #include "appletb.h"
 
 extern struct keyboard *kbtrans_usbkb_maptab_init(void);
@@ -59,15 +86,32 @@ static struct keyboard *appletb_keyindex;
 static uint_t appletb_keyindex_refs;
 static kmutex_t appletb_keyindex_lock;
 static int appletb_ctl_marker;
+static int appletb_keys_marker;	/* read side q_ptr of a keys stream */
 
 #define	U_ERRORROLLOVER	0x01
 #define	U_F1		0x3a
 #define	U_F10		0x43
 #define	U_F11		0x44
 #define	U_F12		0x45
+#define	U_F2		0x3b
+#define	U_F3		0x3c
+#define	U_F4		0x3d
+#define	U_F5		0x3e
+#define	U_F6		0x3f
+#define	U_F7		0x40
+#define	U_F8		0x41
+#define	U_F9		0x42
 #define	U_MUTE		0x7f
 #define	U_VOLUP		0x80
 #define	U_VOLDOWN	0x81
+/* reserved keyboard-page codes, see above */
+#define	U_BRIGHTNESSDOWN	0xa5
+#define	U_BRIGHTNESSUP		0xa6
+#define	U_KBDILLUMDOWN		0xa7
+#define	U_KBDILLUMUP		0xa8
+#define	U_PLAYPAUSE		0xe8
+#define	U_PREVIOUSSONG		0xea
+#define	U_NEXTSONG		0xeb
 
 static const struct {
 	uint8_t	bit;
@@ -82,11 +126,20 @@ static uint8_t
 appletb_spcl_map(uint8_t u)
 {
 	switch (u) {
+	case U_F1:	return (U_BRIGHTNESSDOWN);
+	case U_F2:	return (U_BRIGHTNESSUP);
+	case U_F3:
+	case U_F4:	return (0);
+	case U_F5:	return (U_KBDILLUMDOWN);
+	case U_F6:	return (U_KBDILLUMUP);
+	case U_F7:	return (U_PREVIOUSSONG);
+	case U_F8:	return (U_PLAYPAUSE);
+	case U_F9:	return (U_NEXTSONG);
 	case U_F10:	return (U_MUTE);
 	case U_F11:	return (U_VOLDOWN);
 	case U_F12:	return (U_VOLUP);
 	default:
-		return (u >= U_F1 && u < U_F10 ? 0 : u);
+		return (u);
 	}
 }
 
@@ -100,9 +153,8 @@ appletb_key(appletb_kbd_t *kb, int key, enum keystate state)
 
 /*
  * a report of the Touch Bar's keys: modifiers by bit, keys against the
- * previous report; in the special-keys mode F10-F12 become the volume
- * keys (Linux appletb-kbd's keymap; F1-F9's brightness and media keys
- * have no keyboard-page usage)
+ * previous report; in the special-keys mode the F-keys become what the
+ * icons show (appletb_spcl_map(), Linux appletb-kbd's keymap)
  */
 static void
 appletb_unpack(appletb_kbd_t *kb, const uint8_t *rep, size_t len)
@@ -350,6 +402,78 @@ appletb_polled_getchar(cons_polledio_arg_t arg)
 	return (-1);
 }
 
+/* --- /dev/appletb/keys --- */
+
+/*
+ * The console user (the owner of /dev/vt/console_user, which
+ * logindevperm gives /dev/kbd and the HID devices): the only one besides
+ * a console-privileged process who may type through the bar.
+ */
+static boolean_t
+appletb_console_user(cred_t *cr)
+{
+	vnode_t *vp;
+	vattr_t va;
+	boolean_t ok;
+
+	if (lookupname("/dev/vt/console_user", UIO_SYSSPACE, FOLLOW, NULLVPP,
+	    &vp) != 0)
+		return (B_FALSE);
+	va.va_mask = AT_UID;
+	ok = VOP_GETATTR(vp, &va, 0, kcred, NULL) == 0 &&
+	    va.va_uid == crgetuid(cr);
+	VN_RELE(vp);
+	return (ok);
+}
+
+#define	ATB_VDOWN(kb, u)	((kb)->ak_vdown[(u) >> 3] & (1 << ((u) & 7)))
+
+/* press or release one key of the virtual keyboard */
+static int
+appletb_keys_do(appletb_t *atb, const appletb_key_t *k)
+{
+	appletb_kbd_t *kb = &atb->atb_kbd;
+	uint_t u = k->atk_usage;
+	boolean_t down = k->atk_down != 0;
+
+	if (k->atk_vers != APPLETB_KEY_VERS || !appletb_key_allowed(u))
+		return (EINVAL);
+	mutex_enter(&kb->ak_lock);
+	if (!kb->ak_open || kb->ak_kbtrans == NULL) {
+		mutex_exit(&kb->ak_lock);
+		return (ENXIO);		/* not linked under conskbd */
+	}
+	/* kbtrans repeats a held key itself: one press, one release */
+	if ((ATB_VDOWN(kb, u) != 0) != down) {
+		if (down)
+			kb->ak_vdown[u >> 3] |= 1 << (u & 7);
+		else
+			kb->ak_vdown[u >> 3] &= ~(1 << (u & 7));
+		appletb_key(kb, u, down ? KEY_PRESSED : KEY_RELEASED);
+	}
+	mutex_exit(&kb->ak_lock);
+	return (0);
+}
+
+/* the keys stream closes: what it left down goes up */
+static void
+appletb_keys_release(appletb_t *atb)
+{
+	appletb_kbd_t *kb = &atb->atb_kbd;
+	uint_t u;
+
+	mutex_enter(&kb->ak_lock);
+	for (u = 0; u < 256; u++) {
+		if (ATB_VDOWN(kb, u) == 0)
+			continue;
+		kb->ak_vdown[u >> 3] &= ~(1 << (u & 7));
+		if (kb->ak_open && kb->ak_kbtrans != NULL)
+			appletb_key(kb, u, KEY_RELEASED);
+	}
+	kb->ak_keys_open = B_FALSE;
+	mutex_exit(&kb->ak_lock);
+}
+
 /* --- STREAMS --- */
 
 static int
@@ -370,6 +494,25 @@ appletb_sopen(queue_t *qp, dev_t *devp, int flag, int sflag, cred_t *credp)
 		return (0);
 	}
 	kb = &atb->atb_kbd;
+	if (APPLETB_MINOR_IS_KEYS(m)) {
+		if (!kb->ak_virtual)
+			return (ENXIO);
+		if (secpolicy_console(credp) != 0 &&
+		    !appletb_console_user(credp))
+			return (EPERM);
+		mutex_enter(&kb->ak_lock);
+		if (kb->ak_keys_open) {
+			mutex_exit(&kb->ak_lock);
+			return (EBUSY);
+		}
+		kb->ak_keys_open = B_TRUE;
+		bzero(kb->ak_vdown, sizeof (kb->ak_vdown));
+		mutex_exit(&kb->ak_lock);
+		qp->q_ptr = &appletb_keys_marker;
+		WR(qp)->q_ptr = atb;
+		qprocson(qp);
+		return (0);
+	}
 	if (!kb->ak_present)
 		return (ENXIO);
 	if (secpolicy_console(credp) != 0)
@@ -410,7 +553,8 @@ appletb_sopen(queue_t *qp, dev_t *devp, int flag, int sflag, cred_t *credp)
 	mutex_exit(&kb->ak_lock);
 	kbtrans_streams_enable(kb->ak_kbtrans);
 
-	if (appletb_kbd_poll(atb) != 0)
+	/* the virtual keyboard has no endpoint (the instance's is drained) */
+	if (!kb->ak_virtual && appletb_kbd_poll(atb) != 0)
 		dev_err(atb->atb_dip, CE_WARN, "!touch bar keys: cannot poll");
 	return (0);
 }
@@ -427,9 +571,17 @@ appletb_sclose(queue_t *qp, int flag, cred_t *credp)
 		qp->q_ptr = WR(qp)->q_ptr = NULL;
 		return (0);
 	}
+	if (qp->q_ptr == &appletb_keys_marker) {
+		atb = WR(qp)->q_ptr;
+		qprocsoff(qp);
+		appletb_keys_release(atb);
+		qp->q_ptr = WR(qp)->q_ptr = NULL;
+		return (0);
+	}
 	atb = qp->q_ptr;
 	kb = &atb->atb_kbd;
-	appletb_kbd_stop(atb);
+	if (!kb->ak_virtual)
+		appletb_kbd_stop(atb);
 	mutex_enter(&kb->ak_lock);
 	kb->ak_open = B_FALSE;
 	kb->ak_rq = NULL;
@@ -599,14 +751,91 @@ appletb_ctl_iocdata(queue_t *qp, mblk_t *mp)
 		miocack(qp, mp, 0, 0);
 }
 
+/* /dev/appletb/keys: APPLETB_IOC_KEY, I_STR or transparent */
+static void
+appletb_keys_ioctl(appletb_t *atb, queue_t *qp, mblk_t *mp)
+{
+	struct iocblk *iocp = (struct iocblk *)mp->b_rptr;
+	int err;
+
+	if (iocp->ioc_cmd != APPLETB_IOC_KEY) {
+		miocnak(qp, mp, 0, EINVAL);
+		return;
+	}
+	if (iocp->ioc_count == TRANSPARENT) {
+		mcopyin(mp, ATB_COPYIN, sizeof (appletb_key_t), NULL);
+		qreply(qp, mp);
+		return;
+	}
+	if ((err = miocpullup(mp, sizeof (appletb_key_t))) != 0) {
+		miocnak(qp, mp, 0, err);
+		return;
+	}
+	err = appletb_keys_do(atb, (appletb_key_t *)mp->b_cont->b_rptr);
+	if (err != 0)
+		miocnak(qp, mp, 0, err);
+	else
+		miocack(qp, mp, 0, 0);
+}
+
+static void
+appletb_keys_iocdata(appletb_t *atb, queue_t *qp, mblk_t *mp)
+{
+	struct copyresp *csp = (struct copyresp *)mp->b_rptr;
+	appletb_key_t k;
+	int err;
+
+	if (csp->cp_rval != 0) {
+		freemsg(mp);
+		return;
+	}
+	if (csp->cp_private != ATB_COPYIN) {
+		miocnak(qp, mp, 0, EINVAL);
+		return;
+	}
+	if ((err = miocpullup(mp, sizeof (k))) != 0) {
+		miocnak(qp, mp, 0, err);
+		return;
+	}
+	bcopy(mp->b_cont->b_rptr, &k, sizeof (k));
+	csp->cp_private = NULL;
+	err = appletb_keys_do(atb, &k);
+	if (err != 0)
+		miocnak(qp, mp, 0, err);
+	else
+		miocack(qp, mp, 0, 0);
+}
+
 static int
 appletb_wsrv(queue_t *qp)
 {
 	appletb_t *atb = qp->q_ptr;
 	boolean_t ctl = (qp->q_ptr == &appletb_ctl_marker);
+	boolean_t keys = (RD(qp)->q_ptr == &appletb_keys_marker);
 	mblk_t *mp;
 
 	while ((mp = getq(qp)) != NULL) {
+		if (keys) {
+			switch (mp->b_datap->db_type) {
+			case M_IOCTL:
+				appletb_keys_ioctl(atb, qp, mp);
+				break;
+			case M_IOCDATA:
+				appletb_keys_iocdata(atb, qp, mp);
+				break;
+			case M_FLUSH:
+				*mp->b_rptr &= ~FLUSHW;
+				if (*mp->b_rptr & FLUSHR)
+					qreply(qp, mp);
+				else
+					freemsg(mp);
+				break;
+			default:
+				freemsg(mp);
+				break;
+			}
+			continue;
+		}
 		if (!ctl && atb->atb_kbd.ak_kbtrans != NULL &&
 		    kbtrans_streams_message(atb->atb_kbd.ak_kbtrans, mp) ==
 		    KBTRANS_MESSAGE_HANDLED)
@@ -714,6 +943,39 @@ appletb_kbd_setup(appletb_t *atb)
 	return (0);
 }
 
+/*
+ * At attach, on the T2 backlight device's instance: the virtual keyboard
+ * of /dev/appletb/keys (its "keyboard" node goes under conskbd) and the
+ * "keys" node.  Its interrupt IN endpoint stays with the drain.
+ */
+int
+appletb_vkbd_setup(appletb_t *atb)
+{
+	appletb_kbd_t *kb = &atb->atb_kbd;
+
+	mutex_init(&kb->ak_lock, NULL, MUTEX_DRIVER, NULL);
+	kb->ak_vkbd_type = KB_USB;
+	kb->ak_layout = KBTRANS_USBKB_DEFAULT_LAYOUT;
+	mutex_enter(&appletb_keyindex_lock);
+	if (appletb_keyindex_refs++ == 0)
+		appletb_keyindex = kbtrans_usbkb_maptab_init();
+	mutex_exit(&appletb_keyindex_lock);
+	kb->ak_virtual = B_TRUE;
+	kb->ak_present = B_TRUE;
+	if (ddi_create_minor_node(atb->atb_dip, "keyboard", S_IFCHR,
+	    APPLETB_MINOR_KBD(atb->atb_inst), DDI_NT_KEYBOARD, 0) !=
+	    DDI_SUCCESS || ddi_create_minor_node(atb->atb_dip, "keys",
+	    S_IFCHR, APPLETB_MINOR_KEYS(atb->atb_inst), DDI_PSEUDO, 0) !=
+	    DDI_SUCCESS) {
+		ddi_remove_minor_node(atb->atb_dip, "keyboard");
+		ddi_remove_minor_node(atb->atb_dip, "keys");
+		appletb_kbd_fini(atb);
+		kb->ak_virtual = B_FALSE;
+		return (EIO);
+	}
+	return (0);
+}
+
 void
 appletb_kbd_fini(appletb_t *atb)
 {
@@ -744,5 +1006,6 @@ appletb_kbd_modfini(void)
 int
 appletb_kbd_busy(appletb_t *atb)
 {
-	return (atb->atb_kbd.ak_present && atb->atb_kbd.ak_open);
+	return (atb->atb_kbd.ak_present && (atb->atb_kbd.ak_open ||
+	    atb->atb_kbd.ak_keys_open));
 }

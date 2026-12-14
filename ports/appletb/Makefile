@@ -39,12 +39,12 @@ COMPONENT_LICENSE_FILE=	$(COMPONENT_NAME).license
 # against the build host's system/header 23395.
 # GATE_COMMIT: the illumos-gate commit of hipster's osnet build
 # OSNET_VERSION (osnet-incorporation's illumos-gate.info.git-rev)
-GATE_COMMIT=		478432bc6ffb6e53c6cf827fefe887e539197106
-OSNET_VERSION=		0.5.11-2026.0.0.23512
+GATE_COMMIT=		86a9cb68d293e6bd09ccd6d2a4317936f4b7ac91
+OSNET_VERSION=		0.5.11-2026.0.0.23520
 COMPONENT_SRC=		illumos-gate-$(GATE_COMMIT)
 COMPONENT_ARCHIVE=	$(COMPONENT_SRC).tar.gz
 COMPONENT_ARCHIVE_HASH=	\
-	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
+	sha256:df3d329bb27d0af7714cbfd63d113b636bf7716591254b86b81852a6891e0be6
 COMPONENT_ARCHIVE_URL=	\
 	https://github.com/illumos/illumos-gate/archive/$(GATE_COMMIT).tar.gz
 ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
@@ -68,8 +68,48 @@ GTAR=			/usr/bin/gtar
 # keyboard: the bar sends F1-F12 in every mode, which through usbkbm did
 # nothing in the special-keys mode; F10-F12 there become Mute/Volume
 # Down/Volume Up as on the T2; Fn of atopcase switches the mode; each T1
-# instance drives only its own interface
-PKG_VERSION=		$(OSNET_VERSION).6
+# instance drives only its own interface; 23512.7: in the special-keys
+# mode F1/F2, F5/F6 and F7-F9 give screen brightness, keyboard backlight
+# and previous/play/next (Linux hid-appletb-kbd's keymap) as keyboard
+# codes the X keyboard driver and xkb map to XF86MonBrightness*,
+# XF86KbdBrightness* and XF86Audio*; the 8302's second configuration has
+# only two interfaces (0 = digitizer, 1 = display, seen on the
+# MacBookPro16,1): config2.0 goes to appletbfb, not appletb; 23512.8:
+# the T2 keyboard backlight (the 8102's magic backlight interface, as
+# Linux hid-apple) through /dev/appletb/ctl settings version 2 and
+# appletbctl kbd-backlight; 23512.9: /dev/appletb/keys, a virtual
+# keyboard on the 8102's instance for the keys of the bar the host draws
+# (appletb-dock), the counterpart of tiny-dfr's uinput device;
+# 23512.10: the T1's Touch Bar drawn by the host (the iBridge's second
+# configuration): appletbfb binds its digitizer and display with the T1's
+# protocol differences (endpoint halt cleared, answer preambles read over,
+# the previous frame's timestamp) and sends macOS's wake requests
+# (appletbfb_t1_activate); appletb binds the light sensor interface there
+# and is the virtual keyboard of /dev/appletb/keys; Fn from atopcase's
+# listeners (atopcase 23512.3); appletb-display(8) selects the T1's
+# configuration too; 23512.11: appletb-display only records the choice
+# in /etc/usb/config_map.conf for the next boot, never resets the device
+# (the live switch hung the 14,3's session and took its camera away);
+# appletbfb finds the T1's light sensor interface by its display usage
+# (its first application is the sensor page's, so .10 sent no feature
+# report 3), turns the panel on in the wake sequence (touchbar-activate's
+# order) and sends what did not go at attach again at open; 23512.12:
+# no ddi_modclose() in a detach: appletbfb took atopcase's Fn listener
+# with ddi_modopen() and closed it at detach, which unloaded atopcase
+# inside the iBridge's unconfiguration and deadlocked the 14,3 at login;
+# appletbfb now links against drv/appletb and gets Fn from appletb
+# (appletb_fn_add()), appletb opens the keyboard driver's module once and
+# closes it only in _fini; appletbfb is never auto-detached (as appletb)
+# 23520.1: the same source on 86a9cb68d2 (hipster osnet 23520 of 2026-12-07)
+# 23520.2: the optional dependencies on applebce and atopcase name their
+# revisions on this osnet line (23520.1 had .7 and .3 of the 23512 line
+# with the 23520 prefix, versions that do not exist)
+PKG_VERSION=		$(OSNET_VERSION).2
+# the first revisions on this line with what appletb needs from them:
+# applebce: Fn listeners and 512 KB bulk transfers (23512.7 on);
+# atopcase: Fn listeners for the host-drawn T1 bar (23512.3 on)
+APPLEBCE_VERSION=	$(OSNET_VERSION).1
+ATOPCASE_VERSION=	$(OSNET_VERSION).1
 REPO?=			$(HOME)/oi-local-repo
 # the publish gate (tools/oi-manifest-gate.sh): new version, no
 # build-host paths or names
@@ -81,6 +121,15 @@ GATE?=		$(HOME)/src/oi-userland/tools/oi-manifest-gate
 # prtconf -v (usb-raw-cfg-descriptors) on 2026-12-06.
 TB_IF?=			2
 ALS_IF?=		3
+# The iBridge's second configuration (bConfigurationValue 2, cfgadm
+# configuration index 1): digitizer 2, display 3 (class 0x10), light
+# sensor 6; camera 0 and 1, CDC-NCM 4 and 5, Secure Enclave 7.  From the
+# MacBookPro13,2's descriptors (github.com/Seborider/mbp-t1-touchbar
+# docs/protocol.md); to be checked on the MacBookPro14,3 when that
+# configuration is first selected (prtconf -v).
+T1_TOUCH_IF?=		2
+T1_DISP_IF?=		3
+T1_ALS_IF?=		6
 
 BUILD_DIR=		$(CURDIR)/build
 HDR_DIR=		$(BUILD_DIR)/$(COMPONENT_SRC)/usr/src/uts
@@ -119,7 +168,7 @@ CWARN=		-Wall -Werror -Wno-missing-braces -Wno-sign-compare \
 OBJS=		appletb.o appletb_kbd.o appletb_hid.o
 FB_OBJS=	appletbfb.o appletbfb_proto.o appletb_hid.o
 HDRS=		$(SRC)/appletb.h $(SRC)/appletb_io.h $(SRC)/appletb_hid.h \
-		$(SRC)/appletbfb_io.h $(SRC)/appletbfb_proto.h
+		$(SRC)/appletbfb_io.h $(SRC)/appletbfb_proto.h $(SRC)/appletb_fn.h
 
 all: $(BUILD_DIR)/appletb $(BUILD_DIR)/appletbfb $(BUILD_DIR)/appletb_link.so \
     $(BUILD_DIR)/appletbctl
@@ -153,7 +202,10 @@ $(BUILD_DIR)/appletb: $(OBJS:%=$(BUILD_DIR)/%)
 	/usr/bin/digest -a sha256 $@
 
 $(BUILD_DIR)/appletbfb: $(FB_OBJS:%=$(BUILD_DIR)/%)
-	cd $(@D) && $(LD) -r -dy -N misc/usba -o $(@F).tmp $(FB_OBJS)
+	# drv/appletb: the Fn state (appletb_fn_add()); appletbfb opens no
+	# other module itself
+	cd $(@D) && $(LD) -r -dy -N misc/usba -N drv/appletb -o $(@F).tmp \
+	    $(FB_OBJS)
 	$(CTFCONVERT) -l appletbfb -o $@.tmp $@.tmp
 	mv $@.tmp $@
 	/usr/bin/digest -a sha256 $@
@@ -195,6 +247,7 @@ $(BUILD_DIR)/appletbfb_proto_test: files/appletbfb_proto_test.c \
 # another osnet build its proto root, e.g. osnet-apple's)
 KERNEL_ROOT?=
 KERNEL_OBJS=	$(KERNEL_ROOT)/platform/i86pc/kernel/amd64/unix \
+		$(BUILD_DIR)/appletb \
 		$(KERNEL_ROOT)/kernel/amd64/genunix \
 		$(KERNEL_ROOT)/kernel/misc/amd64/usba \
 		$(KERNEL_ROOT)/kernel/misc/amd64/kbtrans
@@ -216,7 +269,7 @@ check: $(BUILD_DIR)/appletb $(BUILD_DIR)/appletbfb \
 	/usr/bin/elfdump -d $(BUILD_DIR)/appletb | grep NEEDED
 	/usr/bin/elfdump -d $(BUILD_DIR)/appletbfb | grep NEEDED
 
-publish: check
+publish: all check
 	rm -rf $(PROTO)
 	mkdir -p $(PROTO)
 	cp $(BUILD_DIR)/appletb $(BUILD_DIR)/appletbfb \
@@ -228,6 +281,10 @@ publish: check
 	/usr/sbin/svccfg validate files/appletb-settings.xml
 	/usr/bin/pkgmogrify -D PKG_VERSION=$(PKG_VERSION) \
 	    -D OSNET_VERSION=$(OSNET_VERSION) -D ALS_IF=$(ALS_IF) -D TB_IF=$(TB_IF) \
+	    -D T1_TOUCH_IF=$(T1_TOUCH_IF) -D T1_DISP_IF=$(T1_DISP_IF) \
+	    -D T1_ALS_IF=$(T1_ALS_IF) \
+	    -D APPLEBCE_VERSION=$(APPLEBCE_VERSION) \
+	    -D ATOPCASE_VERSION=$(ATOPCASE_VERSION) \
 	    -D COMPONENT_LICENSE="$(COMPONENT_LICENSE)" \
 	    $(COMPONENT_NAME).p5m > $(BUILD_DIR)/manifest
 	/usr/bin/pkglint $(BUILD_DIR)/manifest

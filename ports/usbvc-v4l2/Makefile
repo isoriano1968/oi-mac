@@ -34,6 +34,9 @@
 #   0008-0013 see the version notes below
 #   0014 bulk video streaming (the T2 Macs' FaceTime HD camera), UVC 1.5
 #        probe and commit, probe fixups as uvcvideo
+#   0015 five bulk requests (uvcvideo's UVC_URBS)
+#   0016 a whole payload per bulk request (USBA hands the controller one
+#        bulk request at a time)
 #
 # Pristine source: the illumos-gate snapshot of the OS build
 # (pkg contents -m driver/graphics/usbvc: illumos-gate.info.git-rev).  Only
@@ -57,20 +60,29 @@
 
 COMPONENT_NAME=		usbvc-v4l2
 # OSNET_LINE: the osnet build the package is made for, as in
-# packages/system/osnet-apple.  23512 is the default (hipster of
-# 2026-12-01); 23464 is the Mac Pro's build; 23395 is the build of the
-# OI-Mac r1 set (MacBook Pro 14,3 and 16,1):
+# packages/system/osnet-apple.  23520 is the default (hipster of
+# 2026-12-07); 23512 is hipster of 2026-12-01; 23464 is the Mac Pro's
+# build; 23395 is the build of the OI-Mac r1 set (MacBook Pro 14,3 and
+# 16,1):
 #   gmake OSNET_LINE=23395 clean publish
-OSNET_LINE?=		23512
-ifeq ($(OSNET_LINE),23512)
+OSNET_LINE?=		23520
+ifeq ($(OSNET_LINE),23520)
+GATE_COMMIT=		86a9cb68d293e6bd09ccd6d2a4317936f4b7ac91
+COMPONENT_ARCHIVE_HASH=	\
+	sha256:df3d329bb27d0af7714cbfd63d113b636bf7716591254b86b81852a6891e0be6
+OSNET_VERSION=		0.5.11-2026.0.0.23520
+# .1: 0001-0016 on 86a9cb68d2 (the same source as 23512.5)
+USBVC_REV=		1
+else ifeq ($(OSNET_LINE),23512)
 GATE_COMMIT=		478432bc6ffb6e53c6cf827fefe887e539197106
 COMPONENT_ARCHIVE_HASH=	\
 	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
 OSNET_VERSION=		0.5.11-2026.0.0.23512
 # .1: 0001-0012; .2: + 0013 (alternate setting 0 at attach: T2 camera LED);
 # .3: + 0014 (bulk streaming for the T2 FaceTime camera, UVC 1.5 probe);
-# .4: + 0015 (five bulk requests, as uvcvideo; with applebce 23512.8)
-USBVC_REV=		4
+# .4: + 0015 (five bulk requests, as uvcvideo; with applebce 23512.8);
+# .5: + 0016 (a whole payload per bulk request: USBA serializes bulk)
+USBVC_REV=		5
 else ifeq ($(OSNET_LINE),23464)
 GATE_COMMIT=		e01c3f9b46a15b85e34bcc4c9d7fb31fb1f350ca
 COMPONENT_ARCHIVE_HASH=	\
@@ -86,7 +98,7 @@ OSNET_VERSION=		0.5.11-2026.0.0.23395
 # .1-.7 see below; .8: 0001-0012 with the gate headers only
 USBVC_REV=		8
 else
-$(error OSNET_LINE must be 23512, 23464 or 23395)
+$(error OSNET_LINE must be 23520, 23512, 23464 or 23395)
 endif
 COMPONENT_SRC=		illumos-gate-$(GATE_COMMIT)
 COMPONENT_ARCHIVE=	$(COMPONENT_SRC).tar.gz

@@ -36,7 +36,7 @@
  
  #include <dev/ic/bwfmvar.h>
  #include <dev/ic/bwfmreg.h>
-@@ -60,15 +33,6 @@
+@@ -60,17 +33,14 @@
  
  #define DEVNAME(sc)	((sc)->sc_dev.dv_xname)
  
@@ -51,8 +51,16 @@
 -int	 bwfm_media_change(struct ifnet *);
  
  void	 bwfm_init_board_type(struct bwfm_softc *);
++static void	 bwfm_print_fwstr(struct bwfm_softc *, char *);
++static void	 bwfm_apply_tunables(struct bwfm_softc *);
++static void	 bwfm_print_regulatory(struct bwfm_softc *);
++static void	 bwfm_set_country(struct bwfm_softc *);
++static int	 bwfm_count_channels(struct bwfm_softc *, uint32_t *,
++		     uint32_t *);
  void	 bwfm_process_blob(struct bwfm_softc *, char *, u_char **, size_t *);
-@@ -97,14 +61,6 @@
+ 
+ int	 bwfm_chip_attach(struct bwfm_softc *);
+@@ -97,14 +67,6 @@
  void	 bwfm_chip_tcm_ramsize(struct bwfm_softc *, struct bwfm_core *);
  void	 bwfm_chip_tcm_rambase(struct bwfm_softc *);
  
@@ -67,7 +75,7 @@
  
  int	 bwfm_fwvar_cmd_get_data(struct bwfm_softc *, int, void *, size_t);
  int	 bwfm_fwvar_cmd_set_data(struct bwfm_softc *, int, void *, size_t);
-@@ -113,7 +69,6 @@
+@@ -113,7 +75,6 @@
  int	 bwfm_fwvar_var_get_data(struct bwfm_softc *, char *, void *, size_t);
  int	 bwfm_fwvar_var_set_data(struct bwfm_softc *, char *, void *, size_t);
  int	 bwfm_fwvar_var_get_int(struct bwfm_softc *, char *, uint32_t *);
@@ -75,7 +83,7 @@
  
  uint32_t bwfm_chan2spec(struct bwfm_softc *, struct ieee80211_channel *);
  uint32_t bwfm_chan2spec_d11n(struct bwfm_softc *, struct ieee80211_channel *);
-@@ -126,26 +81,14 @@
+@@ -126,26 +87,14 @@
  #ifndef IEEE80211_STA_ONLY
  void	 bwfm_hostap(struct bwfm_softc *);
  #endif
@@ -102,7 +110,7 @@
  #ifndef IEEE80211_STA_ONLY
  void	 bwfm_rx_auth_ind(struct bwfm_softc *, struct bwfm_event *, size_t);
  void	 bwfm_rx_assoc_ind(struct bwfm_softc *, struct bwfm_event *, size_t, int);
-@@ -156,10 +99,14 @@
+@@ -156,10 +105,14 @@
  void	 bwfm_rx_event(struct bwfm_softc *, struct mbuf *);
  void	 bwfm_scan_node(struct bwfm_softc *, struct bwfm_bss_info *, size_t);
  
@@ -121,7 +129,7 @@
  
  uint8_t bwfm_2ghz_channels[] = {
  	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
-@@ -169,22 +116,12 @@
+@@ -169,22 +122,12 @@
  	116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165,
  };
  
@@ -144,7 +152,7 @@
  
  	TAILQ_INIT(&sc->sc_bcdc_rxctlq);
  
-@@ -197,57 +134,23 @@
+@@ -197,57 +140,23 @@
  	ic->ic_phytype = IEEE80211_T_OFDM;	/* not only, but not used */
  	ic->ic_opmode = IEEE80211_M_STA;	/* default to BSS mode */
  	ic->ic_state = IEEE80211_S_INIT;
@@ -158,10 +166,7 @@
 -	    IEEE80211_C_RSN | 		/* WPA/RSN */
 -	    IEEE80211_C_SCANALL |	/* device scans all channels at once */
 -	    IEEE80211_C_SCANALLBAND;	/* device scans all bands at once */
-+	    IEEE80211_C_WPA |		/* WPA/RSN, 4-way handshake by wpad */
-+	    IEEE80211_C_SHPREAMBLE |
-+	    IEEE80211_C_SHSLOT;
- 
+-
 -	/* IBSS channel undefined for now. */
 -	ic->ic_ibss_chan = &ic->ic_channels[0];
 -
@@ -174,7 +179,10 @@
 -
 -	if_attach(ifp);
 -	ieee80211_ifattach(ifp);
--
++	    IEEE80211_C_WPA |		/* WPA/RSN, 4-way handshake by wpad */
++	    IEEE80211_C_SHPREAMBLE |
++	    IEEE80211_C_SHSLOT;
+ 
 -	sc->sc_newstate = ic->ic_newstate;
 -	ic->ic_newstate = bwfm_newstate;
 -	ic->ic_send_mgmt = bwfm_send_mgmt;
@@ -209,7 +217,7 @@
  	uint32_t bandlist[3], tmp;
  
  	if (sc->sc_initialized)
-@@ -258,13 +161,13 @@
+@@ -258,24 +167,30 @@
  		return 1;
  	} else
  		sc->sc_io_type = tmp;
@@ -222,11 +230,17 @@
  	}
  
 -	printf("%s: address %s\n", DEVNAME(sc), ether_sprintf(ic->ic_myaddr));
-+	printf("%s: address %s\n", DEVNAME(sc), ether_sprintf(ic->ic_macaddr));
++	bwfm_log("%s: address %s\n", DEVNAME(sc), ether_sprintf(ic->ic_macaddr));
  
  	bwfm_process_blob(sc, "clmload", &sc->sc_clm, &sc->sc_clmsize);
  	bwfm_process_blob(sc, "txcapload", &sc->sc_txcap, &sc->sc_txcapsize);
-@@ -274,8 +177,10 @@
+ 	bwfm_process_blob(sc, "calload", &sc->sc_cal, &sc->sc_calsize);
++	bwfm_print_fwstr(sc, "ver");
++	bwfm_print_fwstr(sc, "clmver");
++	bwfm_set_country(sc);
++	bwfm_print_regulatory(sc);
+ 
+ 	if (bwfm_fwvar_var_get_int(sc, "nmode", &nmode))
  		nmode = 0;
  	if (bwfm_fwvar_var_get_int(sc, "vhtmode", &vhtmode))
  		vhtmode = 0;
@@ -238,7 +252,7 @@
  	if (bwfm_fwvar_cmd_get_data(sc, BWFM_C_GET_BANDLIST, bandlist,
  	    sizeof(bandlist))) {
  		printf("%s: couldn't get supported band list\n", DEVNAME(sc));
-@@ -288,41 +193,35 @@
+@@ -288,41 +203,35 @@
  			DPRINTF(("%s: 2G HT %d VHT %d\n",
  			    DEVNAME(sc), nmode, vhtmode));
  			ic->ic_sup_rates[IEEE80211_MODE_11B] =
@@ -292,7 +306,7 @@
  			}
  			break;
  		default:
-@@ -332,14 +231,6 @@
+@@ -332,14 +241,6 @@
  		}
  	}
  
@@ -307,7 +321,7 @@
  	return 0;
  }
  
-@@ -353,13 +244,8 @@
+@@ -353,88 +254,31 @@
  int
  bwfm_detach(struct bwfm_softc *sc, int flags)
  {
@@ -321,10 +335,10 @@
  	taskq_destroy(sc->sc_taskq);
  
  	bwfm_cleanup(sc);
-@@ -367,74 +253,8 @@
+ 	return 0;
  }
  
- int
+-int
 -bwfm_activate(struct bwfm_softc *sc, int act)
 -{
 -	struct ieee80211com *ic = &sc->sc_ic;
@@ -348,12 +362,13 @@
 -
 -void
 -bwfm_start(struct ifnet *ifp)
-+bwfm_init(struct bwfm_softc *sc)
- {
+-{
 -	struct bwfm_softc *sc = ifp->if_softc;
 -	struct ieee80211com *ic = &sc->sc_ic;
 -	struct mbuf *m;
--
++/* illumos: Linux's BRCMF_C_SET_FAKEFRAG (frame bursting) */
++#define	BWFM_C_SET_FAKEFRAG	219
+ 
 -	if (!(ifp->if_flags & IFF_RUNNING))
 -		return;
 -	if (ifq_is_oactive(&ifp->if_snd))
@@ -372,7 +387,17 @@
 -		if (ic->ic_state != IEEE80211_S_RUN ||
 -		    (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY))
 -			break;
--
++/* power save mode: BWFM_PM_CAM 0 (off), _PS 1, _FAST_PS 2 (Linux) */
++int bwfm_pm = BWFM_PM_FAST_PS;
++/* log the firmware's TX/RX rate at each link speed query */
++int bwfm_rate_log = 0;
++/* log each BSS of a scan: 1 always, 2 the first two scans, 0 never */
++int bwfm_scan_log = 2;
++/* PM2 stay-awake time after traffic, ms (Linux: min(ps_timeout, 2000)) */
++int bwfm_pm2_sleep_ret = 2000;
++/* Bluetooth coexistence mode: -1 firmware default, else btc_mode */
++int bwfm_btc_mode = -1;
+ 
 -		m = ifq_dequeue(&ifp->if_snd);
 -		if (m == NULL)
 -			break;
@@ -392,12 +417,14 @@
 -
 -void
 -bwfm_init(struct ifnet *ifp)
--{
++int
++bwfm_init(struct bwfm_softc *sc)
+ {
 -	struct bwfm_softc *sc = ifp->if_softc;
  	struct ieee80211com *ic = &sc->sc_ic;
  	uint8_t evmask[BWFM_EVENT_MASK_LEN];
  	struct bwfm_join_pref_params join_pref[2];
-@@ -444,31 +264,26 @@
+@@ -444,31 +288,26 @@
  		if (sc->sc_bus_ops->bs_preinit != NULL &&
  		    sc->sc_bus_ops->bs_preinit(sc)) {
  			printf("%s: could not init bus\n", DEVNAME(sc));
@@ -434,7 +461,7 @@
  	}
  
  	/* Select target by RSSI (boost on 5GHz) */
-@@ -483,71 +298,47 @@
+@@ -483,79 +322,70 @@
  	if (bwfm_fwvar_var_set_data(sc, "join_pref", join_pref,
  	    sizeof(join_pref))) {
  		printf("%s: could not set join pref\n", DEVNAME(sc));
@@ -508,22 +535,34 @@
 -	 * Use CAM (constantly awake) when we are running as AP,
 -	 * otherwise use fast power saving.
 -	 */
-+	/* Fast power saving: we are a station. */
- 	pm = BWFM_PM_FAST_PS;
+-	pm = BWFM_PM_FAST_PS;
 -#ifndef IEEE80211_STA_ONLY
 -	if (ic->ic_opmode == IEEE80211_M_HOSTAP)
 -		pm = BWFM_PM_CAM;
 -#endif
++	/* Power saving: fast (Linux's default) unless bwfm_pm says. */
++	pm = (bwfm_pm >= BWFM_PM_CAM && bwfm_pm <= BWFM_PM_FAST_PS) ?
++	    bwfm_pm : BWFM_PM_FAST_PS;
  	if (bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_PM, pm)) {
  		printf("%s: could not set power\n", DEVNAME(sc));
 -		return;
 +		return EIO;
  	}
++	sc->sc_pm_set = pm;
++	/* as brcmf_cfg80211_set_power_mgmt */
++	if (bwfm_fwvar_var_set_int(sc, "pm2_sleep_ret", bwfm_pm2_sleep_ret))
++		printf("%s: could not set pm2_sleep_ret\n", DEVNAME(sc));
++	sc->sc_pm2_set = bwfm_pm2_sleep_ret;
++	sc->sc_btc_set = -1;
++	bwfm_apply_tunables(sc);
  
  	bwfm_fwvar_var_set_int(sc, "txbf", 1);
-@@ -555,7 +346,11 @@
+ 	bwfm_fwvar_cmd_set_int(sc, BWFM_C_UP, 0);
  	bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_INFRA, 1);
  	bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_AP, 0);
++	/* frame bursting, as brcmf_config_dongle */
++	if (bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_FAKEFRAG, 1))
++		printf("%s: could not enable frame bursting\n", DEVNAME(sc));
  
 -	/* Disable all offloading (ARP, NDP, TCP/UDP cksum). */
 +	/*
@@ -534,7 +573,7 @@
  	bwfm_fwvar_var_set_int(sc, "arp_ol", 0);
  	bwfm_fwvar_var_set_int(sc, "arpoe", 0);
  	bwfm_fwvar_var_set_int(sc, "ndoe", 0);
-@@ -564,34 +359,27 @@
+@@ -564,34 +394,27 @@
  	/*
  	 * The firmware supplicant can handle the WPA handshake for
  	 * us, but we honestly want to do this ourselves, so disable
@@ -575,7 +614,7 @@
  	bwfm_fwvar_cmd_set_int(sc, BWFM_C_DOWN, 1);
  	bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_AP, 0);
  	bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_INFRA, 0);
-@@ -606,277 +394,30 @@
+@@ -606,277 +429,30 @@
  void
  bwfm_iff(struct bwfm_softc *sc)
  {
@@ -867,7 +906,7 @@
  /* Chip initialization (SDIO, PCIe) */
  int
  bwfm_chip_attach(struct bwfm_softc *sc)
-@@ -1078,7 +619,7 @@
+@@ -1078,7 +654,7 @@
  		sc->sc_buscore_ops->bc_write(sc,
  		    core->co_wrapbase + BWFM_AGENT_RESET_CTL,
  		    BWFM_AGENT_RESET_CTL_RESET);
@@ -876,7 +915,7 @@
  
  		for (i = 300; i > 0; i--) {
  			if (sc->sc_buscore_ops->bc_read(sc,
-@@ -1112,7 +653,7 @@
+@@ -1112,7 +688,7 @@
  			break;
  		sc->sc_buscore_ops->bc_write(sc,
  		    core->co_wrapbase + BWFM_AGENT_RESET_CTL, 0);
@@ -885,7 +924,7 @@
  	}
  	if (i == 0)
  		printf("%s: timeout on core reset\n", DEVNAME(sc));
-@@ -1612,176 +1153,6 @@
+@@ -1612,176 +1188,6 @@
  	}
  }
  
@@ -1062,7 +1101,7 @@
  /* FW Variable code */
  int
  bwfm_fwvar_cmd_get_data(struct bwfm_softc *sc, int cmd, void *data, size_t len)
-@@ -1873,7 +1244,7 @@
+@@ -1873,7 +1279,7 @@
  {
  	uint32_t chanspec;
  
@@ -1071,7 +1110,7 @@
  	chanspec |= BWFM_CHANSPEC_D11N_SB_N;
  	chanspec |= BWFM_CHANSPEC_D11N_BW_20;
  	if (IEEE80211_IS_CHAN_2GHZ(c))
-@@ -1889,7 +1260,7 @@
+@@ -1889,7 +1295,7 @@
  {
  	uint32_t chanspec;
  
@@ -1080,7 +1119,7 @@
  	chanspec |= BWFM_CHANSPEC_D11AC_SB_LLL;
  	chanspec |= BWFM_CHANSPEC_D11AC_BW_20;
  	if (IEEE80211_IS_CHAN_2GHZ(c))
-@@ -1986,65 +1357,52 @@
+@@ -1986,65 +1392,52 @@
  bwfm_connect(struct bwfm_softc *sc)
  {
  	struct ieee80211com *ic = &sc->sc_ic;
@@ -1172,7 +1211,7 @@
  		    sizeof(params->assoc.bssid));
  		params->scan.scan_type = -1;
  		params->scan.nprobes = htole32(-1);
-@@ -2054,10 +1412,9 @@
+@@ -2054,10 +1447,9 @@
  		if (bwfm_fwvar_var_set_data(sc, "join", params, sizeof(*params))) {
  			struct bwfm_join_params join;
  			memset(&join, 0, sizeof(join));
@@ -1186,7 +1225,25 @@
  			    sizeof(join.assoc.bssid));
  			bwfm_fwvar_cmd_set_data(sc, BWFM_C_SET_SSID, &join,
  			    sizeof(join));
-@@ -2323,33 +1680,11 @@
+@@ -2146,7 +1538,7 @@
+ 
+ 	if (ic->ic_flags & IEEE80211_F_ASCAN &&
+ 	    ic->ic_des_esslen && ic->ic_des_esslen <= BWFM_MAX_SSID_LEN)
+-		nssid = 1;
++		nssid = 2;	/* the ESSID and the wildcard (length 0) */
+ 
+ 	chan_size = roundup(nchan * sizeof(uint16_t), sizeof(uint32_t));
+ 	ssid_size = sizeof(struct bwfm_ssid) * nssid;
+@@ -2204,7 +1596,7 @@
+ 
+ 	if (ic->ic_flags & IEEE80211_F_ASCAN &&
+ 	    ic->ic_des_esslen && ic->ic_des_esslen <= BWFM_MAX_SSID_LEN)
+-		nssid = 1;
++		nssid = 2;	/* the ESSID and the wildcard (length 0) */
+ 
+ 	chan_size = roundup(nchan * sizeof(uint16_t), sizeof(uint32_t));
+ 	ssid_size = sizeof(struct bwfm_ssid) * nssid;
+@@ -2323,33 +1715,11 @@
  		bwfm_scan_abort_v2(sc);
  }
  
@@ -1220,7 +1277,7 @@
  	uint32_t datalen;
  	struct bwfm_event *e;
  
-@@ -2360,7 +1695,7 @@
+@@ -2360,7 +1730,7 @@
  		m0 = m_dup_pkt(m, ETHER_ALIGN, M_DONTWAIT);
  		m_freem(m);
  		if (m0 == NULL) {
@@ -1229,7 +1286,7 @@
  			return;
  		}
  		m = m0;
-@@ -2375,7 +1710,7 @@
+@@ -2375,7 +1745,7 @@
  		datalen = ntohl(e->msg.datalen);
  		if (datalen > m->m_len - sizeof(*e)) {
  			m_freem(m);
@@ -1238,7 +1295,7 @@
  			return;
  		}
  		bwfm_rx_event(sc, m);
-@@ -2389,7 +1724,7 @@
+@@ -2389,7 +1759,7 @@
  	 */
  	if (rx_type != BWFM_RX_ANY && rx_type != BWFM_RX_FRAME) {
  		m_freem(m);
@@ -1247,7 +1304,7 @@
  		return;
  	}
  
-@@ -2399,28 +1734,8 @@
+@@ -2399,28 +1769,8 @@
  		return;
  	}
  
@@ -1278,7 +1335,7 @@
  }
  
  #ifndef IEEE80211_STA_ONLY
-@@ -2576,44 +1891,19 @@
+@@ -2576,44 +1926,19 @@
  void
  bwfm_rx_event(struct bwfm_softc *sc, struct mbuf *m)
  {
@@ -1328,7 +1385,7 @@
  
  	task_add(sc->sc_taskq, &sc->sc_task);
  }
-@@ -2622,7 +1912,6 @@
+@@ -2622,7 +1947,6 @@
  bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
  {
  	struct ieee80211com *ic = &sc->sc_ic;
@@ -1336,17 +1393,69 @@
  	struct bwfm_event *e = mtod(m, void *);
  	size_t len = m->m_len, remain;
  
-@@ -2658,7 +1947,8 @@
+@@ -2637,6 +1961,26 @@
+ 	}
+ 
+ 	switch (ntohl(e->msg.event_type)) {
++	case BWFM_E_SET_SSID:
++	case BWFM_E_AUTH:
++	case BWFM_E_DEAUTH:
++	case BWFM_E_DEAUTH_IND:
++	case BWFM_E_ASSOC:
++	case BWFM_E_REASSOC:
++	case BWFM_E_DISASSOC:
++	case BWFM_E_DISASSOC_IND:
++	case BWFM_E_LINK:
++	case BWFM_E_PSK_SUP:
++		bwfm_log("%s: event %u status %u reason %u flags 0x%x "
++		    "(state %d)\n", DEVNAME(sc), ntohl(e->msg.event_type),
++		    ntohl(e->msg.status), ntohl(e->msg.reason),
++		    ntohs(e->msg.flags), ic->ic_state);
++		break;
++	default:
++		break;
++	}
++
++	switch (ntohl(e->msg.event_type)) {
+ 	case BWFM_E_ESCAN_RESULT: {
+ 		struct bwfm_escan_results *res;
+ 		struct bwfm_bss_info *bss, *this_bss;
+@@ -2646,7 +1990,7 @@
+ 		if (ic->ic_state == IEEE80211_S_INIT &&
+ 		    ntohl(e->msg.status) == BWFM_E_STATUS_ABORT)
+ 			break;
+-		if (ic->ic_state != IEEE80211_S_SCAN) {
++		if (ic->ic_state != IEEE80211_S_SCAN && !sc->sc_bgscan) {
+ 			DPRINTF(("%s: scan result (%u) while not in SCAN\n",
+ 			    DEVNAME(sc), ntohl(e->msg.status)));
+ 			break;
+@@ -2655,10 +1999,24 @@
+ 		    ntohl(e->msg.status) != BWFM_E_STATUS_PARTIAL) {
+ 			DPRINTF(("%s: unexpected scan result (%u)\n",
+ 			    DEVNAME(sc), ntohl(e->msg.status)));
++			if (sc->sc_bgscan) {
++				sc->sc_bgscan = 0;
++				sc->sc_scanning = 0;
++			}
  			break;
  		}
  		if (ntohl(e->msg.status) == BWFM_E_STATUS_SUCCESS) {
 -			ieee80211_end_scan(ifp);
 +			sc->sc_scanning = 0;
++			bwfm_log("%s: scan: %u BSS at 2.4 GHz, %u at 5 GHz, "
++			    "%u on channels not in the band list\n",
++			    DEVNAME(sc), sc->sc_scan_n2, sc->sc_scan_n5,
++			    sc->sc_scan_nochan);
++			if (sc->sc_bgscan) {
++				/* joined: no selection, no join */
++				sc->sc_bgscan = 0;
++				break;
++			}
 +			ieee80211_end_scan(ic);
  			break;
  		}
  		len -= sizeof(*e);
-@@ -2720,25 +2010,41 @@
+@@ -2720,25 +2078,43 @@
  		free(this_bss, M_TEMP, BWFM_BSS_INFO_LENGTH_MAX);
  		break;
  	}
@@ -1391,12 +1500,14 @@
 +			/* link up: firmware reports it after the assoc */
 +			if (ic->ic_state == IEEE80211_S_ASSOC)
 +				ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
++			/* illumos: what the firmware negotiated */
++			bwfm_link_report(sc);
 +		} else if (ic->ic_state > IEEE80211_S_SCAN)
 +			ieee80211_new_state(ic, IEEE80211_S_INIT, -1);
  		break;
  #ifndef IEEE80211_STA_ONLY
  	case BWFM_E_AUTH_IND:
-@@ -2772,53 +2078,28 @@
+@@ -2772,53 +2148,66 @@
  bwfm_scan_node(struct bwfm_softc *sc, struct bwfm_bss_info *bss, size_t len)
  {
  	struct ieee80211com *ic = &sc->sc_ic;
@@ -1457,8 +1568,46 @@
 -	/* Node is no longer needed. */
 -	ieee80211_release_node(ic, ni);
 +	chan = chanidx & IEEE80211_CHAN_MAX;
++	if (bwfm_scan_log == 1 || (bwfm_scan_log == 2 && sc->sc_scans <= 2)) {
++		char ss[BWFM_MAX_SSID_LEN + 1];
++		size_t i, sl = MIN(bss->ssid_len, BWFM_MAX_SSID_LEN);
++
++		for (i = 0; i < sl; i++)
++			ss[i] = (bss->ssid[i] >= 0x20 && bss->ssid[i] < 0x7f) ?
++			    bss->ssid[i] : '?';
++		ss[sl] = '\0';
++		bwfm_log("%s: bss %s \"%s\" chanspec 0x%04x channel %u "
++		    "(ctl %u), RSSI %d dBm, %u bytes of IEs\n", DEVNAME(sc),
++		    ether_sprintf(bss->bssid), ss, letoh16(bss->chanspec),
++		    chan, bss->ctl_ch, (int16_t)letoh16(bss->rssi),
++		    letoh32(bss->ie_length));
++	}
++	if (chan > 14)
++		sc->sc_scan_n5++;
++	else
++		sc->sc_scan_n2++;
 +	if (ic->ic_sup_channels[chan].ich_flags == 0) {
++		sc->sc_scan_nochan++;
 +		freemsg(mp);
++		return;
++	}
++	if (sc->sc_bgscan) {
++		/*
++		 * Joined: net80211 adds a beacon to the scan table only
++		 * with F_SCAN, and takes it as received on ic_curchan;
++		 * both go back to the joined state after the frame.
++		 */
++		struct ieee80211_channel *cur = ic->ic_curchan;
++
++		mutex_enter(&ic->ic_genlock);
++		ic->ic_flags |= IEEE80211_F_SCAN;
++		ic->ic_curchan = &ic->ic_sup_channels[chan];
++		mutex_exit(&ic->ic_genlock);
++		(void) ieee80211_input(ic, mp, ic->ic_bss, rssi, 0);
++		mutex_enter(&ic->ic_genlock);
++		ic->ic_curchan = cur;
++		ic->ic_flags &= ~IEEE80211_F_SCAN;
++		mutex_exit(&ic->ic_genlock);
 +		return;
 +	}
 +	/* net80211 takes the frame as received on the current channel */
@@ -1467,7 +1616,7 @@
  }
  
  void
-@@ -2828,26 +2109,23 @@
+@@ -2828,26 +2217,23 @@
  	struct bwfm_host_cmd_ring *ring = &sc->sc_cmdq;
  	struct bwfm_host_cmd *cmd;
  	struct mbuf *m;
@@ -1500,7 +1649,7 @@
  }
  
  void
-@@ -2856,208 +2134,154 @@
+@@ -2856,208 +2242,162 @@
  {
  	struct bwfm_host_cmd_ring *ring = &sc->sc_cmdq;
  	struct bwfm_host_cmd *cmd;
@@ -1703,6 +1852,7 @@
  			bwfm_scan_abort(sc);
 +			sc->sc_scanning = 0;
 +		}
++		sc->sc_bgscan = 0;
 +		/* illumos: disconnect-wifi and wpad's deauth end up here */
 +		if (ostate > IEEE80211_S_SCAN)
 +			bwfm_fwvar_cmd_set_data(sc, BWFM_C_DISASSOC, NULL, 0);
@@ -1734,6 +1884,11 @@
  		}
 -		ieee80211_set_link_state(ic, LINK_STATE_DOWN);
 -		ieee80211_free_allnodes(ic, 1);
++		if (sc->sc_bgscan) {
++			bwfm_scan_abort(sc);
++			sc->sc_bgscan = 0;
++			sc->sc_scanning = 0;
++		}
 +		/*
 +		 * The firmware scans all channels at once (escan); net80211
 +		 * gets the results as beacons and ends the scan when the
@@ -1749,6 +1904,8 @@
 +		mutex_exit(&ic->ic_genlock);
 +		if (!sc->sc_scanning) {
 +			sc->sc_scanning = 1;
++			sc->sc_scan_n2 = sc->sc_scan_n5 = sc->sc_scan_nochan = 0;
++			sc->sc_scans++;
 +			bwfm_scan(sc);
 +		}
  		return 0;
@@ -1784,7 +1941,118 @@
  }
  
  int
-@@ -3189,136 +2413,74 @@
+@@ -3066,7 +2406,7 @@
+ 	u_char *src, *dst, *end = *bufp + *sizep, *newbuf;
+ 	size_t count = 0, newsize, pad;
+ 	uint32_t token;
+-	int skip = 0;
++	enum { NV_IDLE, NV_KEY, NV_VALUE, NV_SKIP } st = NV_IDLE;
+ 
+ 	/*
+ 	 * Allocate a new buffer with enough space for the MAC
+@@ -3077,25 +2417,68 @@
+ 	if (newbuf == NULL)
+ 		return 1;
+ 
++	/*
++	 * illumos: Linux's brcmf_nvram_strip parser.  Blanks before a key
++	 * are skipped, '#' there starts a comment; a key ends at '=' (a
++	 * blank or control character in it drops the line, as RAW1); the
++	 * value ends at '#' or the first character outside 0x20-0x7e, the
++	 * rest of the line is a comment.  OpenBSD kept trailing tabs in
++	 * values ("rxchain=0x7<TAB><TAB>" in Apple's 4364 files) and
++	 * blank-led lines.  count: length of the key being copied.
++	 */
+ 	for (src = *bufp, dst = newbuf; src != end; ++src) {
+-		if (*src == '\n') {
+-			if (count > 0)
++		u_char c = *src;
++
++		if (c == '\n' || c == '\r') {
++			if (st == NV_VALUE)
+ 				*dst++ = '\0';
++			else if (st == NV_KEY)
++				dst -= count;
++			st = NV_IDLE;
+ 			count = 0;
+-			skip = 0;
+ 			continue;
+ 		}
+-		if (skip)
++		switch (st) {
++		case NV_IDLE:
++			if (c == ' ' || c == '\t')
++				continue;
++			if (c == '#') {
++				st = NV_SKIP;
++				continue;
++			}
++			st = NV_KEY;
++			count = 0;
++			/* FALLTHROUGH */
++		case NV_KEY:
++			if (c == '=' && count > 0 && !(count == 4 &&
++			    memcmp(dst - 4, "RAW1", 4) == 0)) {
++				*dst++ = c;
++				st = NV_VALUE;
++			} else if (c <= 0x20 || c >= 0x7f || c == '#' ||
++			    c == '=') {
++				dst -= count;
++				count = 0;
++				st = NV_SKIP;
++			} else {
++				*dst++ = c;
++				count++;
++			}
++			continue;
++		case NV_VALUE:
++			if (c < 0x20 || c >= 0x7f || c == '#') {
++				*dst++ = '\0';
++				st = NV_SKIP;
++			} else
++				*dst++ = c;
+ 			continue;
+-		if (*src == '#' && count == 0) {
+-			skip = 1;
++		case NV_SKIP:
+ 			continue;
+ 		}
+-		if (*src == '\r')
+-			continue;
+-		*dst++ = *src;
+-		++count;
+ 	}
++	if (st == NV_VALUE)
++		*dst++ = '\0';
++	else if (st == NV_KEY)
++		dst -= count;
+ 
+ #if defined(__HAVE_FDT)
+ 	/*
+@@ -3180,6 +2563,22 @@
+ 	}
+ 
+ out:
++	/* illumos: the firmware's verdict, as brcmf_c_download_blob */
++	{
++		char stat[32];
++		uint32_t st;
++
++		snprintf(stat, sizeof(stat), "%s_status", var);
++		if (bwfm_fwvar_var_get_int(sc, stat, &st) != 0)
++			bwfm_log("%s: %s: %lu bytes, no %s\n", DEVNAME(sc), var,
++			    (ulong_t)*blobsize, stat);
++		else if (st == 0)
++			bwfm_log("%s: %s: %lu bytes, status 0 (ok)\n",
++			    DEVNAME(sc), var, (ulong_t)*blobsize);
++		else
++			printf("%s: %s: %lu bytes REJECTED, status %u\n",
++			    DEVNAME(sc), var, (ulong_t)*blobsize, st);
++	}
+ 	free(data, M_TEMP, sizeof(*data) + BWFM_DLOAD_MAX_LEN);
+ 	free(*blob, M_DEVBUF, *blobsize);
+ 	*blob = NULL;
+@@ -3189,136 +2588,505 @@
  void
  bwfm_init_board_type(struct bwfm_softc *sc)
  {
@@ -1865,7 +2133,7 @@
 +		if (loadfirmware(name, (bufp), (sizep)) != 0)		\
 +			*(sizep) = 0;					\
 +		else							\
-+			printf("%s: %s\n", DEVNAME(sc), name);		\
++			bwfm_log("%s: %s\n", DEVNAME(sc), name);	\
  	}
  
 -	/* .txt needs to be processed first */
@@ -1922,8 +2190,96 @@
 -		    sc->sc_fwdir, chip, bus);
 -		if (loadfirmware(name, nvram, nvsize) == 0)
 -			*nvlen = *nvsize;
--	}
--
++	BWFM_FW_TRY("clm_blob", &sc->sc_clm, &sc->sc_clmsize);
++	BWFM_FW_TRY("txcap_blob", &sc->sc_txcap, &sc->sc_txcapsize);
++#undef	BWFM_FW_TRY
++
++	free(bt, M_TEMP, BWFM_MAX_BOARD_TYPES * sizeof(*bt));
++	return 0;
++}
++
++/*
++ * illumos: the firmware's view of the link.
++ */
++static uint32_t
++bwfm_le32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
++}
++
++static uint16_t
++bwfm_le16(const uint8_t *p)
++{
++	return ((uint16_t)(p[0] | (p[1] << 8)));
++}
++
++/* a string variable ("ver", "clmver") on one line */
++static void
++bwfm_print_fwstr(struct bwfm_softc *sc, char *var)
++{
++	char *buf;
++	size_t i, n;
++
++	buf = malloc(512, M_TEMP, M_WAITOK | M_ZERO);
++	if (bwfm_fwvar_var_get_data(sc, var, buf, 511) == 0) {
++		buf[511] = '\0';
++		n = strlen(buf);
++		while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' '))
++			buf[--n] = '\0';
++		for (i = 0; i < n; i++)
++			if (buf[i] == '\n' || buf[i] == '\t')
++				buf[i] = ' ';
++		bwfm_log("%s: %s: %s\n", DEVNAME(sc), var, buf);
++	}
++	free(buf, M_TEMP, 512);
++}
++
++static const char *
++bwfm_chanspec_bw(struct bwfm_softc *sc, uint32_t cs)
++{
++	if (sc->sc_io_type == BWFM_IO_TYPE_D11N) {
++		switch (cs & BWFM_CHANSPEC_D11N_BW_MASK) {
++		case BWFM_CHANSPEC_D11N_BW_20:	return "20";
++		case BWFM_CHANSPEC_D11N_BW_40:	return "40";
++		default:			return "?";
++		}
++	}
++	switch (cs & BWFM_CHANSPEC_D11AC_BW_MASK) {
++	case BWFM_CHANSPEC_D11AC_BW_20:		return "20";
++	case BWFM_CHANSPEC_D11AC_BW_40:		return "40";
++	case BWFM_CHANSPEC_D11AC_BW_80:		return "80";
++	case BWFM_CHANSPEC_D11AC_BW_160:	return "160";
++	case BWFM_CHANSPEC_D11AC_BW_8080:	return "80+80";
++	default:				return "?";
++	}
++}
++
++/* HT (45) and VHT (191) capabilities in a list of IEs */
++static void
++bwfm_ies_caps(struct bwfm_softc *sc, const char *what, const uint8_t *ie,
++    size_t len)
++{
++	char ht[24], vht[48];
++	size_t off = 0;
++
++	snprintf(ht, sizeof(ht), "none");
++	snprintf(vht, sizeof(vht), "none");
++	while (off + 2 <= len && off + 2 + ie[off + 1] <= len) {
++		const uint8_t *p = ie + off + 2;
++		uint8_t id = ie[off], l = ie[off + 1];
++
++		if (id == 45 && l >= 2)
++			snprintf(ht, sizeof(ht), "0x%04x", bwfm_le16(p));
++		else if (id == 191 && l >= 8)
++			snprintf(vht, sizeof(vht), "0x%08x rx-mcs 0x%04x",
++			    bwfm_le32(p), bwfm_le16(p + 4));
++		off += 2 + l;
+ 	}
++	bwfm_log("%s: %s: %lu bytes of IEs, HT cap %s, VHT cap %s\n",
++	    DEVNAME(sc), what, (ulong_t)len, ht, vht);
++}
+ 
 -	if (*nvlen == 0 && strcmp(bus, "-sdio") == 0) {
 -		snprintf(name, sizeof(name), "%sbrcmfmac%s%s%s%s.txt",
 -		    sc->sc_fwdir, chip, bus, board_type ? "." : "",
@@ -1932,8 +2288,176 @@
 -		    DEVNAME(sc), name);
 -		free(*ucode, M_DEVBUF, *size);
 -		return 1;
--	}
--
++#define	BWFM_STA_INFO_LEN	512	/* > sizeof (brcmf_sta_info_le) */
++#define	BWFM_ASSOC_INFO_MAX	512
++
++/*
++ * The AP's entry (sta_info version 4 of the 4364's 9.30 firmware,
++ * little-endian, naturally aligned -- not packed as Linux declares
++ * brcmf_sta_info_le; read off a dump): flags 8, tx_pkts 52,
++ * tx_failures 56, rx_ucast_pkts 60, tx_rate 68 and rx_rate 72 (kb/s),
++ * rssi[4] 144, tx_pkts_retries 176, rx_pkts_retried 192,
++ * tx_rate_fallback 196.
++ */
++void
++bwfm_sta_rates(struct bwfm_softc *sc, int log)
++{
++	ieee80211com_t *ic = &sc->sc_ic;
++	uint8_t *b;
++	uint16_t ver;
++	uint32_t flags;
++
++	if (ic->ic_bss == NULL)
++		return;
++	b = malloc(BWFM_STA_INFO_LEN, M_TEMP, M_WAITOK | M_ZERO);
++	memcpy(b, ic->ic_bss->in_bssid, ETHER_ADDR_LEN);
++	if (bwfm_fwvar_var_get_data(sc, "sta_info", b,
++	    BWFM_STA_INFO_LEN) != 0) {
++		if (log)
++			bwfm_log("%s: sta_info: not available\n", DEVNAME(sc));
++		goto out;
++	}
++	ver = bwfm_le16(b);
++	flags = bwfm_le32(b + 8);
++	if (ver >= 3) {
++		sc->sc_txrate_kbps = bwfm_le32(b + 68);
++		sc->sc_rxrate_kbps = bwfm_le32(b + 72);
++	}
++	if (!log)
++		goto out;
++	bwfm_log("%s: sta_info v%u: flags 0x%x%s%s%s%s%s%s, tx %u kb/s, "
++	    "rx %u kb/s\n", DEVNAME(sc), ver, flags,
++	    (flags & BWFM_STA_WME) ? " WME" : "",
++	    (flags & BWFM_STA_N_CAP) ? " HT" : "",
++	    (flags & BWFM_STA_VHT_CAP) ? " VHT" : "",
++	    (flags & BWFM_STA_AMPDU_CAP) ? " AMPDU" : "",
++	    (flags & BWFM_STA_AMSDU_CAP) ? " AMSDU" : "",
++	    (flags & BWFM_STA_PS) ? " PS" : "",
++	    sc->sc_txrate_kbps, sc->sc_rxrate_kbps);
++	if (ver >= 4)
++		bwfm_log("%s: sta_info: tx %u pkts %u failed %u retries, rx %u "
++		    "ucast %u retried, rssi %d/%d/%d, tx fallback %u kb/s\n",
++		    DEVNAME(sc), bwfm_le32(b + 52), bwfm_le32(b + 56),
++		    bwfm_le32(b + 176), bwfm_le32(b + 60), bwfm_le32(b + 192),
++		    (int8_t)b[144], (int8_t)b[145], (int8_t)b[146],
++		    bwfm_le32(b + 196));
++out:
++	free(b, M_TEMP, BWFM_STA_INFO_LEN);
++}
++
++/*
++ * bwfm_pm, bwfm_pm2_sleep_ret and bwfm_btc_mode changed with mdb -kw
++ * take effect at the next link speed query (kstat ifspeed), without a
++ * restart of the interface.
++ */
++static void
++bwfm_apply_tunables(struct bwfm_softc *sc)
++{
++	uint32_t v;
++
++	if (bwfm_pm >= BWFM_PM_CAM && bwfm_pm <= BWFM_PM_FAST_PS &&
++	    bwfm_pm != sc->sc_pm_set) {
++		bwfm_fwvar_cmd_set_int(sc, BWFM_C_SET_PM, bwfm_pm);
++		sc->sc_pm_set = bwfm_pm;
++		v = 0;
++		bwfm_fwvar_cmd_get_int(sc, BWFM_C_GET_PM, &v);
++		bwfm_log("%s: PM %d (firmware %u)\n", DEVNAME(sc), bwfm_pm, v);
++	}
++	if (bwfm_pm2_sleep_ret > 0 &&
++	    bwfm_pm2_sleep_ret != sc->sc_pm2_set) {
++		bwfm_fwvar_var_set_int(sc, "pm2_sleep_ret",
++		    bwfm_pm2_sleep_ret);
++		sc->sc_pm2_set = bwfm_pm2_sleep_ret;
++		bwfm_log("%s: pm2_sleep_ret %d ms\n", DEVNAME(sc),
++		    bwfm_pm2_sleep_ret);
++	}
++	if (bwfm_btc_mode >= 0 && bwfm_btc_mode != sc->sc_btc_set) {
++		bwfm_fwvar_var_set_int(sc, "btc_mode", bwfm_btc_mode);
++		sc->sc_btc_set = bwfm_btc_mode;
++		v = 0;
++		bwfm_fwvar_var_get_int(sc, "btc_mode", &v);
++		bwfm_log("%s: btc_mode %d (firmware %u)\n", DEVNAME(sc),
++		    bwfm_btc_mode, v);
++	}
++}
++
++void
++bwfm_rate_cb(struct bwfm_softc *sc, void *arg)
++{
++	if (sc->sc_running)
++		bwfm_apply_tunables(sc);
++	if (sc->sc_ic.ic_state == IEEE80211_S_RUN)
++		bwfm_sta_rates(sc, bwfm_rate_log);
++	sc->sc_rate_queued = 0;
++}
++
++void
++bwfm_link_report(struct bwfm_softc *sc)
++{
++	struct {
++		char		abbrev[4];
++		uint32_t	rev;
++		char		ccode[4];
++	} cc;
++	struct {
++		uint32_t	val;
++		uint8_t		ea[ETHER_ADDR_LEN];
++	} scb;
++	uint32_t cs = 0, nmode = 0, vhtmode = 0, txc = 0, rxc = 0;
++	uint32_t pm = 0, rate = 0, qtx = 0, ampdu = 0;
++	uint32_t reqlen = 0, resplen = 0;
++	uint8_t *b;
++
++	bwfm_fwvar_var_get_int(sc, "chanspec", &cs);
++	bwfm_fwvar_var_get_int(sc, "nmode", &nmode);
++	bwfm_fwvar_var_get_int(sc, "vhtmode", &vhtmode);
++	bwfm_fwvar_var_get_int(sc, "txchain", &txc);
++	bwfm_fwvar_var_get_int(sc, "rxchain", &rxc);
++	bwfm_fwvar_var_get_int(sc, "ampdu", &ampdu);
++	bwfm_fwvar_cmd_get_int(sc, BWFM_C_GET_PM, &pm);
++	bwfm_fwvar_cmd_get_int(sc, BWFM_C_GET_RATE, &rate);
++	memset(&cc, 0, sizeof(cc));
++	bwfm_fwvar_var_get_data(sc, "country", &cc, sizeof(cc));
++	cc.abbrev[3] = cc.ccode[3] = '\0';
++	bwfm_fwvar_var_get_int(sc, "qtxpower", &qtx);
++	memset(&scb, 0, sizeof(scb));
++	bwfm_fwvar_cmd_get_data(sc, BWFM_C_GET_RSSI, &scb, sizeof(scb));
++	/* one line in the log; the rest with bwfm_rate_log */
++	bwfm_log("%s: link up: channel %u %s MHz, %s, chains 0x%x/0x%x, "
++	    "%u.%u Mb/s, RSSI %d dBm, PM %u, country %s, %u.%02u dBm\n",
++	    DEVNAME(sc), cs & BWFM_CHANSPEC_CHAN_MASK,
++	    bwfm_chanspec_bw(sc, cs),
++	    vhtmode ? "11ac" : (nmode ? "11n" : "legacy"), txc, rxc,
++	    rate / 2, (rate & 1) ? 5 : 0, (int)letoh32(scb.val), pm,
++	    cc.ccode, (qtx & 0xff) / 4, (qtx & 3) * 25);
++	if (!bwfm_rate_log)
++		return;
++	bwfm_log("%s: link: chanspec 0x%04x, nmode %u, vhtmode %u, "
++	    "ampdu %u, country %s/%d%s\n", DEVNAME(sc), cs, nmode, vhtmode,
++	    ampdu, cc.abbrev, (int)letoh32(cc.rev),
++	    (qtx & 0x80000000U) ? ", power override" : "");
++	{
++		static char *vars[] = { "pm2_sleep_ret", "bcn_li_dtim",
++		    "bcn_li_bcn", "btc_mode", "btc_wire", "ampdu_ba_wsize",
++		    "ampdu_rx_factor", "ampdu_mpdu", "amsdu",
++		    "rx_amsdu_in_ampdu", "roam_off", "mpc", "apsta",
++		    "rsdb_mode" };
++		char line[320];
++		size_t o = 0;
++		uint32_t v;
++		int i;
++
++		for (i = 0; i < nitems(vars) && o < sizeof(line) - 40; i++) {
++			if (bwfm_fwvar_var_get_int(sc, vars[i], &v) != 0)
++				o += snprintf(line + o, sizeof(line) - o,
++				    " %s -", vars[i]);
++			else
++				o += snprintf(line + o, sizeof(line) - o,
++				    " %s %d", vars[i], (int)v);
++		}
++		bwfm_log("%s: link:%s\n", DEVNAME(sc), line);
+ 	}
+ 
 -	if (board_type != NULL) {
 -		r = snprintf(name, sizeof(name), "%sbrcmfmac%s%s.%s.clm_blob",
 -		    sc->sc_fwdir, chip, bus, board_type);
@@ -1957,11 +2481,182 @@
 -		snprintf(name, sizeof(name), "%sbrcmfmac%s%s.txcap_blob",
 -		    sc->sc_fwdir, chip, bus);
 -		loadfirmware(name, &sc->sc_txcap, &sc->sc_txcapsize);
--	}
-+	BWFM_FW_TRY("clm_blob", &sc->sc_clm, &sc->sc_clmsize);
-+	BWFM_FW_TRY("txcap_blob", &sc->sc_txcap, &sc->sc_txcapsize);
-+#undef	BWFM_FW_TRY
++	b = malloc(BWFM_ASSOC_INFO_MAX, M_TEMP, M_WAITOK | M_ZERO);
++	if (bwfm_fwvar_var_get_data(sc, "assoc_info", b,
++	    BWFM_ASSOC_INFO_MAX) == 0) {
++		reqlen = bwfm_le32(b);
++		resplen = bwfm_le32(b + 4);
++	}
++	if (reqlen > 0) {
++		memset(b, 0, BWFM_ASSOC_INFO_MAX);
++		if (bwfm_fwvar_var_get_data(sc, "assoc_req_ies", b,
++		    BWFM_ASSOC_INFO_MAX) == 0)
++			bwfm_ies_caps(sc, "our assoc request", b,
++			    MIN(reqlen, BWFM_ASSOC_INFO_MAX));
++	}
++	if (resplen > 0) {
++		memset(b, 0, BWFM_ASSOC_INFO_MAX);
++		if (bwfm_fwvar_var_get_data(sc, "assoc_resp_ies", b,
++		    BWFM_ASSOC_INFO_MAX) == 0)
++			bwfm_ies_caps(sc, "AP's assoc response", b,
++			    MIN(resplen, BWFM_ASSOC_INFO_MAX));
+ 	}
++	free(b, M_TEMP, BWFM_ASSOC_INFO_MAX);
  
-+	free(bt, M_TEMP, BWFM_MAX_BOARD_TYPES * sizeof(*bt));
- 	return 0;
+-	return 0;
++	bwfm_sta_rates(sc, 1);
++}
++
++/*
++ * illumos: the firmware's country, bands and valid channels, as Linux's
++ * brcmf_construct_chaninfo asks for them; no 5 GHz channel here means
++ * no 5 GHz network in any scan.
++ */
++static void
++bwfm_print_regulatory(struct bwfm_softc *sc)
++{
++	struct {
++		char		abbrev[4];
++		uint32_t	rev;
++		char		ccode[4];
++	} cc;
++	uint32_t bl[3], *ch, i, n, c, n2 = 0, n5 = 0, lo5 = 0, hi5 = 0;
++	char bands[16];
++	const size_t chsz = sizeof (uint32_t) * 65;
++
++	memset(&cc, 0, sizeof(cc));
++	(void) bwfm_fwvar_var_get_data(sc, "country", &cc, sizeof(cc));
++	cc.abbrev[3] = cc.ccode[3] = '\0';
++	bands[0] = '\0';
++	memset(bl, 0, sizeof(bl));
++	if (bwfm_fwvar_cmd_get_data(sc, BWFM_C_GET_BANDLIST, bl,
++	    sizeof(bl)) == 0) {
++		for (i = 1; i <= letoh32(bl[0]) && i < nitems(bl); i++)
++			(void) strlcat(bands,
++			    letoh32(bl[i]) == BWFM_BAND_2G ? " 2G" :
++			    letoh32(bl[i]) == BWFM_BAND_5G ? " 5G" : " ?",
++			    sizeof(bands));
++	}
++	ch = malloc(chsz, M_TEMP, M_WAITOK | M_ZERO);
++	ch[0] = htole32(64);
++	if (bwfm_fwvar_cmd_get_data(sc, BWFM_C_GET_VALID_CHANNELS, ch,
++	    chsz) == 0) {
++		n = MIN(letoh32(ch[0]), 64);
++		for (i = 1; i <= n; i++) {
++			c = letoh32(ch[i]);
++			if (c <= 14) {
++				n2++;
++			} else {
++				n5++;
++				if (lo5 == 0)
++					lo5 = c;
++				hi5 = c;
++			}
++		}
++	}
++	free(ch, M_TEMP, chsz);
++	bwfm_log("%s: country %s/%d (ccode %s), bands%s, valid channels: "
++	    "%u at 2.4 GHz, %u at 5 GHz (%u-%u)\n", DEVNAME(sc), cc.abbrev,
++	    (int)letoh32(cc.rev), cc.ccode, bands[0] ? bands : " none",
++	    n2, n5, lo5, hi5);
++}
++
++static void
++bwfm_set_country(struct bwfm_softc *sc)
++{
++	dev_info_t *dip = sc->sc_dev.dv_dip;
++	struct {
++		char		abbrev[4];
++		uint32_t	rev;
++		char		ccode[4];
++	} cc, old;
++	char *s;
++	int rev;
++	uint32_t n2 = 0, n5 = 0;
++
++	if (ddi_prop_lookup_string(DDI_DEV_T_ANY, dip, DDI_PROP_DONTPASS,
++	    "country", &s) != DDI_PROP_SUCCESS)
++		return;
++	if (strlen(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' ||
++	    s[1] > 'Z') {
++		printf("%s: bwfm.conf country \"%s\" is not an ISO 3166 "
++		    "alpha-2 code\n", DEVNAME(sc), s);
++		ddi_prop_free(s);
++		return;
++	}
++	rev = ddi_prop_get_int(DDI_DEV_T_ANY, dip, DDI_PROP_DONTPASS,
++	    "country-rev", 0);
++	memset(&old, 0, sizeof(old));
++	(void) bwfm_fwvar_var_get_data(sc, "country", &old, sizeof(old));
++	old.abbrev[3] = old.ccode[3] = '\0';
++	memset(&cc, 0, sizeof(cc));
++	memcpy(cc.abbrev, s, 2);
++	memcpy(cc.ccode, s, 2);
++	cc.rev = htole32(rev);
++	if (bwfm_fwvar_var_set_data(sc, "country", &cc, sizeof(cc)) != 0) {
++		printf("%s: the firmware refused country %s/%d, keeps %s/%d\n",
++		    DEVNAME(sc), s, rev, old.ccode, (int)letoh32(old.rev));
++	} else if (bwfm_count_channels(sc, &n2, &n5) != 0 || n2 + n5 == 0) {
++		printf("%s: no valid channels with country %s/%d, back to "
++		    "%s/%d\n", DEVNAME(sc), s, rev, old.ccode,
++		    (int)letoh32(old.rev));
++		(void) bwfm_fwvar_var_set_data(sc, "country", &old,
++		    sizeof(old));
++	} else {
++		bwfm_log("%s: country %s/%d from bwfm.conf\n", DEVNAME(sc),
++		    s, rev);
++	}
++	ddi_prop_free(s);
++}
++
++/*
++ * illumos: an escan while joined, for dladm scan-wifi and NWAM; waits
++ * up to 8 s for the firmware to finish, so the caller reads the new
++ * scan table.
++ */
++void
++bwfm_bgscan(struct bwfm_softc *sc)
++{
++	struct ieee80211com *ic = &sc->sc_ic;
++	int i;
++
++	if (ic->ic_state != IEEE80211_S_RUN || sc->sc_scanning)
++		return;
++	sc->sc_bgscan = 1;
++	sc->sc_scanning = 1;
++	sc->sc_scan_n2 = sc->sc_scan_n5 = sc->sc_scan_nochan = 0;
++	sc->sc_scans++;
++	bwfm_scan(sc);
++	for (i = 0; i < 80 && sc->sc_bgscan; i++)
++		delay(drv_usectohz(100000));
++	if (sc->sc_bgscan) {
++		bwfm_scan_abort(sc);
++		sc->sc_bgscan = 0;
++		sc->sc_scanning = 0;
++	}
++}
++
++/* the firmware's valid channels at 2.4 and 5 GHz; 0, or -1 if unknown */
++static int
++bwfm_count_channels(struct bwfm_softc *sc, uint32_t *n2, uint32_t *n5)
++{
++	const size_t chsz = sizeof (uint32_t) * 65;
++	uint32_t *ch, i, n;
++	int err;
++
++	*n2 = *n5 = 0;
++	ch = malloc(chsz, M_TEMP, M_WAITOK | M_ZERO);
++	ch[0] = htole32(64);
++	err = bwfm_fwvar_cmd_get_data(sc, BWFM_C_GET_VALID_CHANNELS, ch, chsz);
++	if (err == 0) {
++		n = MIN(letoh32(ch[0]), 64);
++		for (i = 1; i <= n; i++) {
++			if (letoh32(ch[i]) <= 14)
++				(*n2)++;
++			else
++				(*n5)++;
++		}
++	}
++	free(ch, M_TEMP, chsz);
++	return (err == 0 ? 0 : -1);
  }

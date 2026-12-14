@@ -33,7 +33,12 @@ extern "C" {
 #define	APPLETB_IOC_GET			(APPLETB_IOC | 1)
 #define	APPLETB_IOC_SET			(APPLETB_IOC | 2)
 
-#define	APPLETB_SETTINGS_VERS		1
+/*
+ * 2: ats_kbd_bl, ats_kbd_bl_max (23512.8); a SET of version 1 leaves the
+ * keyboard backlight alone (its fields were spare, sent as 0).
+ */
+#define	APPLETB_SETTINGS_VERS		2
+#define	APPLETB_SETTINGS_VERS1		1
 
 /* ats_mode: what the bar shows */
 #define	APPLETB_MODE_ESC		0	/* Esc only */
@@ -46,13 +51,47 @@ extern "C" {
 #define	APPLETB_BRIGHT_DIM		1
 #define	APPLETB_BRIGHT_ON		2
 
+/*
+ * ats_kbd_bl: the keyboard backlight of the T2 Macs (the 8102 device's
+ * keyboard backlight interface, Linux hid-apple's magic backlight,
+ * "apple::kbd_backlight" / ":white:kbd_backlight"), 0 (off) to
+ * ats_kbd_bl_max; ats_kbd_bl_max is GET only, 0 without one (present bit
+ * 2).  The T1 Macs' keyboard backlight is atopcase(4D)'s.
+ */
 typedef struct appletb_settings {
 	uint32_t	ats_vers;
 	int32_t		ats_mode;
 	int32_t		ats_bright;
-	int32_t		ats_present;	/* GET: bit 0 mode, bit 1 backlight */
-	int32_t		ats_spare[4];
+	int32_t		ats_present;	/* GET: bit 0 mode, bit 1 backlight, */
+					/* bit 2 keyboard backlight */
+	int32_t		ats_kbd_bl;
+	int32_t		ats_kbd_bl_max;
+	int32_t		ats_spare[2];
 } appletb_settings_t;
+
+/*
+ * /dev/appletb/keys (23512.9): the keys of a Touch Bar drawn by the host
+ * (appletb-dock in the 8302's second configuration, which has no keyboard
+ * interface).  APPLETB_IOC_KEY presses (atk_down 1) or releases (0) one
+ * key of the HID keyboard page; appletb's virtual keyboard, linked under
+ * conskbd as the Touch Bar's own keys are, delivers it, so X and GNOME
+ * see the codes appletb sends in the special-keys mode: Esc, F1-F12,
+ * 0xa5/0xa6 screen brightness, 0xa7/0xa8 keyboard backlight,
+ * 0xea/0xe8/0xeb previous/play-pause/next, 0x7f/0x81/0x80 mute/volume
+ * down/up; nothing else (EINVAL).  The console user only (the owner of
+ * /dev/vt/console_user, as logindevperm gives the keyboard), one opener
+ * at a time; its keys still down are released at close.  Linux tiny-dfr
+ * writes the same through uinput.
+ */
+#define	APPLETB_IOC_KEY			(APPLETB_IOC | 3)
+#define	APPLETB_KEY_VERS		1
+
+typedef struct appletb_key {
+	uint32_t	atk_vers;
+	uint32_t	atk_usage;	/* HID keyboard page */
+	int32_t		atk_down;
+	int32_t		atk_spare;
+} appletb_key_t;
 
 #ifdef __cplusplus
 }

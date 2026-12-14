@@ -40,13 +40,13 @@
 COMPONENT_NAME=		atopcase
 # the illumos-gate commit of hipster's osnet build OSNET_VERSION
 # (osnet-incorporation's illumos-gate.info.git-rev)
-GATE_COMMIT=		478432bc6ffb6e53c6cf827fefe887e539197106
-GATE_SHORT=		478432bc6f
-OSNET_VERSION=		0.5.11-2026.0.0.23512
+GATE_COMMIT=		86a9cb68d293e6bd09ccd6d2a4317936f4b7ac91
+GATE_SHORT=		86a9cb68d2
+OSNET_VERSION=		0.5.11-2026.0.0.23520
 COMPONENT_SRC=		illumos-gate-$(GATE_COMMIT)
 COMPONENT_ARCHIVE=	$(COMPONENT_SRC).tar.gz
 COMPONENT_ARCHIVE_HASH=	\
-	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
+	sha256:df3d329bb27d0af7714cbfd63d113b636bf7716591254b86b81852a6891e0be6
 COMPONENT_ARCHIVE_URL=	\
 	https://github.com/illumos/illumos-gate/archive/$(GATE_COMMIT).tar.gz
 COMPONENT_LICENSE=	BSD-2-Clause AND CDDL-1.0
@@ -63,8 +63,11 @@ SRC=			$(CURDIR)/src
 # with the gate's own kernel headers only (-nostdinc, as uts' CCYFLAG);
 # 23512.1: the same driver on 478432bc6f (hipster osnet of 2026-12-01);
 # 23512.2: atopcase_fn_register(), the Fn state for appletb (the T1
-# Touch Bar shows F1-F12 while Fn is held)
-PKG_VERSION=		$(OSNET_VERSION).2
+# Touch Bar shows F1-F12 while Fn is held); 23512.3: atopcase_fn_add()
+# and atopcase_fn_remove(), more Fn listeners (appletbfb on the T1, the
+# Fn layer of the host-drawn Touch Bar)
+# 23520.1: the same source on 86a9cb68d2 (hipster osnet 23520 of 2026-12-07)
+PKG_VERSION=		$(OSNET_VERSION).1
 REPO?=			$(HOME)/oi-local-repo
 # the publish gate (tools/oi-manifest-gate.sh): new version, no
 # build-host paths or names

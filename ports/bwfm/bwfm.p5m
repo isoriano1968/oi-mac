@@ -42,7 +42,7 @@ dir path=kernel/firmware/bwfm group=sys mode=0755 owner=root \
 file bwfm path=kernel/drv/amd64/bwfm group=sys mode=0755 owner=root \
     reboot-needed=true variant.opensolaris.zone=global
 file bwfm.conf path=kernel/drv/bwfm.conf group=sys mode=0644 owner=root \
-    preserve=true variant.opensolaris.zone=global
+    overlay=allow preserve=true variant.opensolaris.zone=global
 dir path=usr group=sys mode=0755 owner=root
 dir path=usr/sbin group=bin mode=0755 owner=root
 file bwfm-firmware path=usr/sbin/bwfm-firmware group=bin mode=0555 \

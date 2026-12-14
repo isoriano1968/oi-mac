@@ -47,11 +47,11 @@
 #   gmake / gmake check / gmake publish / gmake clean   (GNU make, on OI)
 
 COMPONENT_NAME=		applesmc
-GATE_COMMIT=		478432bc6ffb6e53c6cf827fefe887e539197106
+GATE_COMMIT=		86a9cb68d293e6bd09ccd6d2a4317936f4b7ac91
 COMPONENT_SRC=		illumos-gate-$(GATE_COMMIT)
 COMPONENT_ARCHIVE=	$(COMPONENT_SRC).tar.gz
 COMPONENT_ARCHIVE_HASH=	\
-	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
+	sha256:df3d329bb27d0af7714cbfd63d113b636bf7716591254b86b81852a6891e0be6
 COMPONENT_ARCHIVE_URL=	\
 	https://github.com/illumos/illumos-gate/archive/$(GATE_COMMIT).tar.gz
 COMPONENT_LICENSE=	CDDL-1.0
@@ -219,7 +219,8 @@ check: all $(BUILD_DIR)/applesmc_fan_test $(BUILD_DIR)/applesmc_mmio_test
 # year, the OS build the module was built and tested against (the VM's),
 # and our revision.  Kernel interfaces used: DDI, ksensor(9E), acpica.
 # .7: the same driver built from the gate of osnet 23512 (478432bc6f)
-PKG_VERSION=	0.5.11-2026.0.0.7
+# .8: the same driver built from the gate of osnet 23520 (86a9cb68d2)
+PKG_VERSION=	0.5.11-2026.0.0.8
 MIN_OSNET=	0.5.11-2026.0.0.23344
 GATE_SHORT=	$(shell echo $(GATE_COMMIT) | cut -c1-10)
 REPO?=		$(HOME)/oi-local-repo

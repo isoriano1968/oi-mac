@@ -198,6 +198,8 @@ struct vhu_ep {
 	uint8_t			ve_type;	/* USB_EP_ATTR_* */
 	uint16_t		ve_maxp;
 	usba_pipe_handle_data_t	*ve_ph;
+	usb_ep_descr_t		ve_ed;		/* as created */
+	boolean_t		ve_stale;	/* recreate at open; vu_lock */
 
 	bce_cq_t		*ve_cq;
 	bce_sq_t		*ve_sq_in;
@@ -228,6 +230,9 @@ struct vhu_ep {
 	hrtime_t		ve_kbd_down[6];	/* when each went down */
 	boolean_t		ve_fnkbd;	/* the internal keyboard's */
 	boolean_t		ve_fn;		/* its Fn key is down */
+	uint8_t			ve_kbd_raw[6];	/* its last keys as sent */
+	uint8_t			ve_fn_from[6];	/* keys down with an Fn */
+	uint8_t			ve_fn_to[6];	/* meaning, and that one */
 	usb_cr_t		ve_abort_cr;
 	timeout_id_t		ve_tid;
 	vhu_req_t		*ve_qhead, *ve_qtail;
@@ -775,12 +780,85 @@ applebce_keypress_get(uint64_t after, applebce_keypress_t *kp, uint_t max)
 }
 
 /*
- * A keyboard report (ep->ve_lock held): the keys that went down since the
- * endpoint's last report are presses; keys that stay down (held, or the
- * keyboard sending the same report again) are not.
+ * The Fn combinations of the internal keyboard, as Linux hid-apple's
+ * macbookpro_dedicated_esc_fn_keys (the T2 MacBook Pros with Esc) without
+ * the digit row, which the Touch Bar gives as F1-F12 while Fn is down:
+ * Fn+Backspace = Delete, Fn+Return = Insert, Fn+Up/Down = Page Up/Down,
+ * Fn+Left/Right = Home/End.  0 in /etc/system passes the keys unchanged.
+ */
+int applebce_fn_keys = 1;
+
+static uint8_t
+vhu_fn_key(uint8_t u)
+{
+	switch (u) {
+	case 0x2a:	return (0x4c);	/* Backspace: Delete */
+	case 0x28:	return (0x49);	/* Return: Insert */
+	case 0x52:	return (0x4b);	/* Up: Page Up */
+	case 0x51:	return (0x4e);	/* Down: Page Down */
+	case 0x50:	return (0x4a);	/* Left: Home */
+	case 0x4f:	return (0x4d);	/* Right: End */
+	default:	return (u);
+	}
+}
+
+/*
+ * Rewrite the six keys of an internal keyboard report in place (ep->ve_lock
+ * held, ep->ve_fn already this report's).  A key's Fn meaning is chosen
+ * when it goes down, as hid-apple's pressed_fn: it stays while the key is
+ * held even if Fn is let go first, so its release matches its press, and
+ * a key already down when Fn goes down keeps its own meaning.
  */
 static void
-vhu_kbd_report(vhu_ep_t *ep, const uint8_t *r, size_t len)
+vhu_kbd_fn(vhu_ep_t *ep, uint8_t *keys)
+{
+	uint8_t raw[6], from[6], to[6];
+	uint_t i, j, n = 0;
+
+	/* error rollover (too many keys): pass it on, keep the state */
+	for (i = 0; i < 6; i++) {
+		if (keys[i] == 1)
+			return;
+	}
+	bcopy(keys, raw, sizeof (raw));
+	bzero(from, sizeof (from));
+	bzero(to, sizeof (to));
+	for (i = 0; i < 6; i++) {
+		uint8_t k = raw[i], t = k;
+		boolean_t held = B_FALSE, mapped = B_FALSE;
+
+		if (!VHU_KEY(k))
+			continue;
+		for (j = 0; j < 6; j++) {
+			if (ep->ve_fn_from[j] == k) {
+				t = ep->ve_fn_to[j];
+				mapped = B_TRUE;
+			}
+			if (ep->ve_kbd_raw[j] == k)
+				held = B_TRUE;
+		}
+		if (!mapped && !held && ep->ve_fn && applebce_fn_keys)
+			t = vhu_fn_key(k);
+		if (t != k) {
+			from[n] = k;
+			to[n++] = t;
+			keys[i] = t;
+		}
+	}
+	bcopy(raw, ep->ve_kbd_raw, sizeof (raw));
+	bcopy(from, ep->ve_fn_from, sizeof (from));
+	bcopy(to, ep->ve_fn_to, sizeof (to));
+}
+
+/*
+ * A keyboard report (ep->ve_lock held): the keys that went down since the
+ * endpoint's last report are presses; keys that stay down (held, or the
+ * keyboard sending the same report again) are not.  The internal
+ * keyboard's Fn combinations are rewritten here, before the client
+ * (usbkbm, hid) gets the report.
+ */
+static void
+vhu_kbd_report(vhu_ep_t *ep, uint8_t *r, size_t len)
 {
 	uint8_t keys[6], mods;
 	hrtime_t down[6], now = gethrtime(), held;
@@ -811,6 +889,8 @@ vhu_kbd_report(vhu_ep_t *ep, const uint8_t *r, size_t len)
 		}
 		mutex_exit(&applebce_kp_lock);
 	}
+	if (ep->ve_fnkbd && len >= first + 6)
+		vhu_kbd_fn(ep, &r[first]);
 	for (i = 0; i < 6; i++) {
 		keys[i] = first + i < len ? r[first + i] : 0;
 		down[i] = 0;
@@ -870,6 +950,7 @@ vhu_ep_create(vhu_dev_t *vd, const usb_ep_descr_t *ed)
 	ep->ve_addr = (type == USB_EP_ATTR_CONTROL) ? 0 :
 	    ed->bEndpointAddress;
 	ep->ve_type = type;
+	ep->ve_ed = *ed;
 	ep->ve_maxp = mps & 0x7ff;
 	ep->ve_kbd = type == USB_EP_ATTR_INTR &&
 	    (ed->bEndpointAddress & USB_EP_DIR_IN) &&
@@ -2528,6 +2609,16 @@ vhu_hub_update(usba_device_t *ud, uint8_t nports, uint8_t ttt)
 	return (USB_SUCCESS);
 }
 
+/* An endpoint created for this descriptor (same alternate setting) */
+static boolean_t
+vhu_ep_same(const vhu_ep_t *ep, const usb_ep_descr_t *ed)
+{
+	return (ep->ve_ed.bEndpointAddress == ed->bEndpointAddress &&
+	    ep->ve_ed.bmAttributes == ed->bmAttributes &&
+	    ep->ve_ed.wMaxPacketSize == ed->wMaxPacketSize &&
+	    ep->ve_ed.bInterval == ed->bInterval);
+}
+
 static int
 vhu_pipe_open(usba_pipe_handle_data_t *ph, usb_flags_t fl)
 {
@@ -2535,6 +2626,7 @@ vhu_pipe_open(usba_pipe_handle_data_t *ph, usb_flags_t fl)
 	vhu_dev_t *vd;
 	vhu_ep_t *ep;
 	uint_t idx;
+	boolean_t busy;
 
 	if (vu == NULL)
 		return (USB_FAILURE);
@@ -2553,6 +2645,25 @@ vhu_pipe_open(usba_pipe_handle_data_t *ph, usb_flags_t fl)
 		vd->vd_nopen++;
 		mutex_exit(&vu->vu_lock);
 		vhu_dev_wake(vu, vd);
+	}
+	/*
+	 * An endpoint stays on the T2 after its pipe closes (see
+	 * vhu_pipe_close()); a pipe of another alternate setting at the
+	 * same address, or one after SET_INTERFACE or SET_CONFIGURATION
+	 * (vhu_ep_mark_stale()), replaces it.
+	 */
+	if (idx != 0 && (ep = vd->vd_ep[idx]) != NULL) {
+		mutex_enter(&ep->ve_lock);
+		busy = ep->ve_ph != NULL;
+		mutex_exit(&ep->ve_lock);
+		mutex_enter(&vu->vu_lock);
+		if (!busy && (ep->ve_stale || !vhu_ep_same(ep, &ph->p_ep)))
+			vd->vd_ep[idx] = NULL;
+		else
+			ep = NULL;		/* kept (or open) */
+		mutex_exit(&vu->vu_lock);
+		if (ep != NULL)
+			vhu_ep_destroy(vu, ep);
 	}
 	if ((ep = vd->vd_ep[idx]) == NULL &&
 	    (ep = vhu_ep_create(vd, &ph->p_ep)) != NULL)
@@ -2611,11 +2722,20 @@ vhu_pipe_close(usba_pipe_handle_data_t *ph, usb_flags_t fl)
 	mutex_exit(&ep->ve_lock);
 	ph->p_hcd_private = NULL;
 
-	/* endpoint 0 lives as long as the device */
+	/*
+	 * The endpoint stays on the T2 until the device goes (or another
+	 * alternate setting or configuration replaces it), as with the
+	 * reference: Linux drops endpoints only for a new configuration or
+	 * alternate setting, never when a driver lets go of the interface.
+	 * The T2 asks for an OUT endpoint's next data (TRANSFER_REQUEST)
+	 * once, when it is ready, and not again for an endpoint created
+	 * anew with the same address: after appletbfb's detach (CLRD, then
+	 * pipe close) its request came for a destroyed endpoint, and every
+	 * later attach timed out on the first bulk OUT.  A request that
+	 * comes now is kept (ve_fw_req) for the next open.
+	 */
 	vd = ep->ve_dev;
 	if (ep != vd->vd_ep[0]) {
-		vd->vd_ep[VHU_EP_IDX(ep->ve_addr)] = NULL;
-		vhu_ep_destroy(vu, ep);
 		mutex_enter(&vu->vu_lock);
 		if (vd->vd_nopen > 0)
 			vd->vd_nopen--;
@@ -2669,6 +2789,57 @@ vhu_pipe_reset_data_toggle(usba_pipe_handle_data_t *ph)
 {
 }
 
+/*
+ * SET_INTERFACE or SET_CONFIGURATION on endpoint 0: Linux drops the
+ * endpoints of the old setting and adds those of the new one
+ * (usb_hcd_alloc_bandwidth(): ENDPOINT_DESTROY, ENDPOINT_CREATE), so the
+ * T2 starts them afresh.  The closed endpoints of that interface (of
+ * every interface, for a configuration) are created anew at their next
+ * pipe open; usbvc closes its stream pipe before SET_INTERFACE(alt 0).
+ */
+static void
+vhu_ep_mark_stale(vhu_dev_t *vd, const usb_ctrl_req_t *r)
+{
+	usba_device_t *ud = vd->vd_ud;
+	boolean_t all;
+	int ifno = -1;
+	size_t off;
+
+	if (r->ctrl_bmRequestType == (USB_DEV_REQ_HOST_TO_DEV |
+	    USB_DEV_REQ_TYPE_STANDARD | USB_DEV_REQ_RCPT_IF) &&
+	    r->ctrl_bRequest == USB_REQ_SET_IF)
+		all = B_FALSE;
+	else if (r->ctrl_bmRequestType == (USB_DEV_REQ_HOST_TO_DEV |
+	    USB_DEV_REQ_TYPE_STANDARD | USB_DEV_REQ_RCPT_DEV) &&
+	    r->ctrl_bRequest == USB_REQ_SET_CFG)
+		all = B_TRUE;
+	else
+		return;
+	if (ud == NULL || ud->usb_cfg == NULL)
+		return;
+	/* the endpoints of the current configuration, by interface */
+	for (off = 0; off + 2 <= ud->usb_cfg_length &&
+	    ud->usb_cfg[off] >= 2; off += ud->usb_cfg[off]) {
+		const uchar_t *d = &ud->usb_cfg[off];
+		vhu_ep_t *ep;
+
+		if (off + d[0] > ud->usb_cfg_length)
+			break;
+		if (d[1] == USB_DESCR_TYPE_IF && d[0] >= 3) {
+			ifno = d[2];
+			continue;
+		}
+		if (d[1] != USB_DESCR_TYPE_EP || d[0] < 3 ||
+		    (d[2] & USB_EP_NUM_MASK) == 0 ||
+		    (!all && ifno != (r->ctrl_wIndex & 0xff)))
+			continue;
+		mutex_enter(&vd->vd_vhu->vu_lock);
+		if ((ep = vd->vd_ep[VHU_EP_IDX(d[2])]) != NULL)
+			ep->ve_stale = B_TRUE;
+		mutex_exit(&vd->vd_vhu->vu_lock);
+	}
+}
+
 static int
 vhu_ctrl_xfer(usba_pipe_handle_data_t *ph, usb_ctrl_req_t *r, usb_flags_t fl)
 {
@@ -2681,6 +2852,8 @@ vhu_ctrl_xfer(usba_pipe_handle_data_t *ph, usb_ctrl_req_t *r, usb_flags_t fl)
 		return (vhu_rh_ctrl(vu, ph, r));
 	if (ep == NULL)
 		return (USB_FAILURE);
+	if (ep == ep->ve_dev->vd_ep[0])
+		vhu_ep_mark_stale(ep->ve_dev, r);
 	return (vhu_xfer_queue(ep, (usb_opaque_t)r, fl));
 }
 

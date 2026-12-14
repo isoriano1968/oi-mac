@@ -264,7 +264,7 @@ e.rep("""	if (bwfm_loadfirmware(bwfm, chip, "-pcie", &ucode, &size,
 	    &nvram, &nvsize, &nvlen) != 0)
 		return 1;
 """, """	strlcpy(bwfm->sc_chip.ch_name, chip, sizeof(bwfm->sc_chip.ch_name));
-	printf("%s: chip %x rev %u (%s), RAM 0x%x at 0x%x, board %s%s%s\\n",
+	bwfm_log("%s: chip %x rev %u (%s), RAM 0x%x at 0x%x, board %s%s%s\\n",
 	    DEVNAME(sc), bwfm->sc_chip.ch_chip, bwfm->sc_chip.ch_chiprev,
 	    chip, bwfm->sc_chip.ch_ramsize, bwfm->sc_chip.ch_rambase,
 	    bwfm->sc_board_type[0] ? bwfm->sc_board_type : "-",
@@ -285,7 +285,7 @@ e.rep("""	if (bwfm_loadfirmware(bwfm, chip, "-pcie", &ucode, &size,
 e.rep("""	sc->sc_shared_flags = bus_space_read_4(sc->sc_tcm_iot, sc->sc_tcm_ioh,
 	    sc->sc_shared_address + BWFM_SHARED_INFO);""", """	sc->sc_shared_flags = bus_space_read_4(sc->sc_tcm_iot, sc->sc_tcm_ioh,
 	    sc->sc_shared_address + BWFM_SHARED_INFO);
-	printf("%s: firmware up, shared RAM at 0x%08x, flags 0x%08x\\n",
+	bwfm_log("%s: firmware up, shared RAM at 0x%08x, flags 0x%08x\\n",
 	    DEVNAME(sc), sc->sc_shared_address, sc->sc_shared_flags);""")
 e.rep("""	/* Read ring information. */
 	bus_space_read_region_1(sc->sc_tcm_iot, sc->sc_tcm_ioh,
@@ -1116,7 +1116,7 @@ e.rep("""	if (nvram) {
 			bus_space_write_1(sc->sc_tcm_iot, sc->sc_tcm_ioh,
 			    addr + i, nvram[i]);
 		/* illumos: where the NVRAM went, for the 43602 bisection */
-		printf("%s: NVRAM %u bytes at 0x%x-0x%x (firmware 0x%x-0x%x),"
+		bwfm_log("%s: NVRAM %u bytes at 0x%x-0x%x (firmware 0x%x-0x%x),"
 		    " token 0x%08x\\n", DEVNAME(sc), (uint32_t)nvlen, addr,
 		    addr + (uint32_t)nvlen - 1, bwfm->sc_chip.ch_rambase,
 		    bwfm->sc_chip.ch_rambase + (uint32_t)size - 1,

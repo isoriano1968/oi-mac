@@ -29,6 +29,10 @@ e.rep("""	char			 sc_board_type[128];
 	int			 sc_running;	/* mac started */
 	int			 sc_tx_blocked;	/* mac_tx_update() owed */
 	int			 sc_scanning;	/* firmware escan running */
+	uint_t			 sc_scan_n2, sc_scan_n5; /* BSSs of the last scan */
+	uint_t			 sc_scan_nochan;	/* ... on channels we lack */
+	uint_t			 sc_scans;	/* escans since attach */
+	volatile int		 sc_bgscan;	/* escan while joined (RUN) */
 	int			 sc_stage;	/* bwfm-init-stage */
 	char			 sc_antenna_sku[3];
 	int			 sc_otp_valid;
@@ -95,6 +99,7 @@ int bwfm_illumos_intr_disable(ddi_intr_handle_t, int);
 void bwfm_illumos_intr_teardown(ddi_intr_handle_t, int);
 void bwfm_illumos_board_type(dev_info_t *, char *, size_t, char *, size_t);
 void bwfm_illumos_props(dev_info_t *, struct bwfm_softc *);
+void bwfm_bgscan(struct bwfm_softc *);
 int bwfm_illumos_mac_attach(struct bwfm_softc *);
 int bwfm_illumos_mac_detach(struct bwfm_softc *);
 void bwfm_mac_rx(struct bwfm_softc *, struct mbuf_list *);
@@ -102,4 +107,30 @@ void bwfm_tx_update(struct bwfm_softc *);
 int bwfm_classify(struct mbuf *);
 mblk_t *bwfm_scan_beacon(struct bwfm_softc *, const uint8_t *, size_t,
     int *);""")
+e.save()
+
+# 23520.2: the firmware's own view of the link (rates, PHY mode, IEs) for
+# the link-up report and the link speed (bwfm.c bwfm_link_report,
+# bwfm_sta_rates), the power save mode tunable
+e = Ed(sys.argv[1])
+e.rep("""	int			 sc_otp_valid;
+""", """	int			 sc_otp_valid;
+	uint32_t		 sc_txrate_kbps;	/* sta_info: last TX */
+	uint32_t		 sc_rxrate_kbps;	/* sta_info: last RX */
+	hrtime_t		 sc_rate_time;	/* last sta_info query */
+	volatile uint_t		 sc_rate_queued; /* query in the task */
+	int			 sc_pm_set;	/* as last set: PM, */
+	int			 sc_pm2_set;	/* pm2_sleep_ret, */
+	int			 sc_btc_set;	/* btc_mode (-1 not set) */
+""")
+e.rep("""void bwfm_mac_rx(struct bwfm_softc *, struct mbuf_list *);
+""", """void bwfm_mac_rx(struct bwfm_softc *, struct mbuf_list *);
+void bwfm_link_report(struct bwfm_softc *);
+void bwfm_sta_rates(struct bwfm_softc *, int);
+void bwfm_rate_cb(struct bwfm_softc *, void *);
+extern int bwfm_pm;
+extern int bwfm_rate_log;
+extern int bwfm_pm2_sleep_ret;
+extern int bwfm_btc_mode;
+""")
 e.save()

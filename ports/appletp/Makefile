@@ -27,12 +27,12 @@ COMPONENT_LICENSE=	CDDL-1.0
 COMPONENT_LICENSE_FILE=	$(COMPONENT_NAME).license
 
 # USBA headers from the pristine gate of the target kernel (as applebce)
-GATE_COMMIT=		478432bc6ffb6e53c6cf827fefe887e539197106
-OSNET_VERSION=		0.5.11-2026.0.0.23512
+GATE_COMMIT=		86a9cb68d293e6bd09ccd6d2a4317936f4b7ac91
+OSNET_VERSION=		0.5.11-2026.0.0.23520
 COMPONENT_SRC=		illumos-gate-$(GATE_COMMIT)
 COMPONENT_ARCHIVE=	$(COMPONENT_SRC).tar.gz
 COMPONENT_ARCHIVE_HASH=	\
-	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
+	sha256:df3d329bb27d0af7714cbfd63d113b636bf7716591254b86b81852a6891e0be6
 COMPONENT_ARCHIVE_URL=	\
 	https://github.com/illumos/illumos-gate/archive/$(GATE_COMMIT).tar.gz
 ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
@@ -45,9 +45,10 @@ ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
 # touches that begin while typing; key presses from applebce 23512.3, not
 # held keys, shortcuts or non-typing keys; 200 ms after a single key,
 # dwt-ms 500 during typing)
-PKG_VERSION=		$(OSNET_VERSION).3
-# the applebce with applebce_keypress_get()
-APPLEBCE_VERSION=	$(OSNET_VERSION).3
+# 23520.1: the same source on 86a9cb68d2 (hipster osnet 23520 of 2026-12-07)
+PKG_VERSION=		$(OSNET_VERSION).1
+# the applebce with applebce_keypress_get() (23512.3 on; 23520.1 on this line)
+APPLEBCE_VERSION=	$(OSNET_VERSION).1
 REPO?=			$(HOME)/oi-local-repo
 GATE?=			$(HOME)/src/oi-userland/tools/oi-manifest-gate
 
@@ -123,13 +124,21 @@ $(BUILD_DIR)/$(LINKMOD): files/appletp_link.c
 	$(CC) -m32 -O2 -std=gnu17 -Wall -Wextra -Werror -fPIC -shared \
 	    -Wl,-h$(LINKMOD) -o $(@:$(CURDIR)/%=%) $< -ldevinfo -lc
 
+# drv/applebce as built in ../applebce from the same recipes (the build
+# host has none, or another version): never the host's /kernel
+APPLEBCE_MODULE=	$(CURDIR)/../applebce/build/applebce
+$(APPLEBCE_MODULE):
+	$(MAKE) -C $(CURDIR)/../applebce all
+
 KERNEL_ROOT?=
 KERNEL_OBJS=	$(KERNEL_ROOT)/platform/i86pc/kernel/amd64/unix \
 		$(KERNEL_ROOT)/kernel/amd64/genunix \
-		$(KERNEL_ROOT)/kernel/drv/amd64/applebce \
+		$(APPLEBCE_MODULE) \
 		$(KERNEL_ROOT)/kernel/misc/amd64/usba
 
-check: $(BUILD_DIR)/appletp
+check: $(BUILD_DIR)/appletp $(APPLEBCE_MODULE)
+	@for k in $(KERNEL_OBJS); do test -f $$k || \
+	    { echo "$$k: no such kernel object" >&2; exit 1; }; done
 	/usr/bin/nm -u -h $(BUILD_DIR)/appletp | awk '{print $$NF}' | \
 	    LC_ALL=C sort -u > $(BUILD_DIR)/undef.txt
 	for k in $(KERNEL_OBJS); do /usr/bin/nm -h -g $$k; done | \

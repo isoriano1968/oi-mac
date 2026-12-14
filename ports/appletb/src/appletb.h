@@ -27,15 +27,24 @@
 
 #define	APPLETB_KBD_NKEYS	6
 
-/* minors: the keyboard (T2 8302) and the settings node, per instance */
-#define	APPLETB_MINOR_KBD(i)	((minor_t)(i) << 1)
-#define	APPLETB_MINOR_CTL(i)	(((minor_t)(i) << 1) | 1)
-#define	APPLETB_MINOR_INST(m)	((int)((m) >> 1))
-#define	APPLETB_MINOR_IS_CTL(m)	(((m) & 1) != 0)
+/*
+ * minors, per instance: the keyboard (the Touch Bar's keys, or the
+ * virtual keyboard of /dev/appletb/keys), the settings node and the
+ * keys node (the T2 backlight device's instance)
+ */
+#define	APPLETB_MINOR_KBD(i)	((minor_t)(i) << 2)
+#define	APPLETB_MINOR_CTL(i)	(((minor_t)(i) << 2) | 1)
+#define	APPLETB_MINOR_KEYS(i)	(((minor_t)(i) << 2) | 2)
+#define	APPLETB_MINOR_INST(m)	((int)((m) >> 2))
+#define	APPLETB_MINOR_IS_CTL(m)	(((m) & 3) == 1)
+#define	APPLETB_MINOR_IS_KEYS(m)	(((m) & 3) == 2)
 
 /* the T2 Touch Bar's keys, delivered by appletb itself (appletb_kbd.c) */
 typedef struct appletb_kbd {
 	boolean_t		ak_present;	/* this instance is the keys */
+	boolean_t		ak_virtual;	/* fed by /dev/appletb/keys */
+	boolean_t		ak_keys_open;
+	uint8_t			ak_vdown[32];	/* keys down by it, by usage */
 	usb_ep_descr_t		ak_ep;
 	usb_pipe_handle_t	ak_ph;
 	uint8_t			ak_rid;		/* input report id, 0 none */
@@ -63,6 +72,14 @@ typedef struct appletb_report {
 	uint_t		ar_auxsize;
 } appletb_report_t;
 
+/* a report of the keyboard backlight: value field 0, flags field 1 */
+typedef struct appletb_kbl_report {
+	uint8_t		kr_rid;
+	uint_t		kr_bits;	/* without the report id */
+	uint_t		kr_pos0, kr_size0;
+	uint_t		kr_pos1, kr_size1;
+} appletb_kbl_report_t;
+
 typedef struct appletb {
 	dev_info_t		*atb_dip;
 	int			atb_inst;
@@ -81,12 +98,19 @@ typedef struct appletb {
 	int			atb_sent_mode;	/* last sent, -1 none */
 	int			atb_sent_state;	/* last display state, -1 */
 	boolean_t		atb_fn_reg;	/* receives applebce's Fn */
+	/* the T2 keyboard backlight (8102): -1 not found */
+	int			atb_kbl_if;
+	appletb_kbl_report_t	atb_kbl_bright;	/* feature report 1 */
+	appletb_kbl_report_t	atb_kbl_power;	/* feature report 3 */
+	int32_t			atb_kbl_max;
+	int			atb_kbl_sent;	/* last sent, -1 none */
 } appletb_t;
 
 
 
 extern int appletb_mode;
 extern int appletb_bright;
+extern int appletb_kbd_bl;
 
 /* appletb.c */
 extern void appletb_apply_all(void);
@@ -102,6 +126,7 @@ extern int appletb_ctl_set(const appletb_settings_t *);
 /* appletb_kbd.c */
 extern struct streamtab appletb_str_info;
 extern int appletb_kbd_setup(appletb_t *);
+extern int appletb_vkbd_setup(appletb_t *);
 extern int appletb_drain_start(appletb_t *);
 extern void appletb_drain_stop(appletb_t *);
 extern void appletb_kbd_fini(appletb_t *);

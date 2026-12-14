@@ -27,12 +27,12 @@ COMPONENT_LICENSE=	CDDL-1.0
 COMPONENT_LICENSE_FILE=	$(COMPONENT_NAME).license
 
 # audio framework headers from the pristine gate of the target kernel
-GATE_COMMIT=		478432bc6ffb6e53c6cf827fefe887e539197106
-OSNET_VERSION=		0.5.11-2026.0.0.23512
+GATE_COMMIT=		86a9cb68d293e6bd09ccd6d2a4317936f4b7ac91
+OSNET_VERSION=		0.5.11-2026.0.0.23520
 COMPONENT_SRC=		illumos-gate-$(GATE_COMMIT)
 COMPONENT_ARCHIVE=	$(COMPONENT_SRC).tar.gz
 COMPONENT_ARCHIVE_HASH=	\
-	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
+	sha256:df3d329bb27d0af7714cbfd63d113b636bf7716591254b86b81852a6891e0be6
 COMPONENT_ARCHIVE_URL=	\
 	https://github.com/illumos/illumos-gate/archive/$(GATE_COMMIT).tar.gz
 ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
@@ -51,8 +51,21 @@ ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
 # framework's start/stop (its periodic soft interrupt at DDI_IPL_8 blocked
 # waiting for the T2's reply, which held back the BCE interrupt and the
 # timestamp tick on that CPU: the T2 USB host gave up at the GDM
-# greeter's first sound)
-PKG_VERSION=		$(OSNET_VERSION).4
+# greeter's first sound); 23512.5: the capture engine (Digital Mic) on by
+# default and started on its own, as aaudio (the 12-03 "mic alone" T2
+# death was the IPL 8 wait fixed in .4); without it PulseAudio had no
+# macbook_mic (open of the input: ENODEV); 23512.6: a stop and a start
+# that both reach the work task queue before it runs (a client closes,
+# another opens; e.g. PulseAudio reopening for Cheese) restart the device
+# with STOP_IO + START_IO; before, the position stayed frozen and reads
+# (or writes) blocked for good: Cheese hung, parecord got 0 frames;
+# 23512.7: the microphone level: the T2's 3 raw microphones (about -37
+# dBFS for a -12 dBFS tone from the speakers, two with a DC offset) are
+# mixed to their mean without DC and get a record-gain control (0 mute,
+# 1..100 = -19.4..+40 dB, default 67 = +20 dB), which PulseAudio uses as
+# the source's hardware volume
+# 23520.1: the same source on 86a9cb68d2 (hipster osnet 23520 of 2026-12-07)
+PKG_VERSION=		$(OSNET_VERSION).1
 REPO?=			$(HOME)/oi-local-repo
 GATE?=			$(HOME)/src/oi-userland/tools/oi-manifest-gate
 
@@ -117,13 +130,21 @@ $(BUILD_DIR)/appleaudio: $(BUILD_DIR)/appleaudio.o
 	mv $@.tmp $@
 	/usr/bin/digest -a sha256 $@
 
+# drv/applebce as built in ../applebce from the same recipes (the build
+# host has none, or another version): never the host's /kernel
+APPLEBCE_MODULE=	$(CURDIR)/../applebce/build/applebce
+$(APPLEBCE_MODULE):
+	$(MAKE) -C $(CURDIR)/../applebce all
+
 KERNEL_ROOT?=
 KERNEL_OBJS=	$(KERNEL_ROOT)/platform/i86pc/kernel/amd64/unix \
 		$(KERNEL_ROOT)/kernel/amd64/genunix \
 		$(KERNEL_ROOT)/kernel/drv/amd64/audio \
-		$(KERNEL_ROOT)/kernel/drv/amd64/applebce
+		$(APPLEBCE_MODULE)
 
-check: $(BUILD_DIR)/appleaudio
+check: $(BUILD_DIR)/appleaudio $(APPLEBCE_MODULE)
+	@for k in $(KERNEL_OBJS); do test -f $$k || \
+	    { echo "$$k: no such kernel object" >&2; exit 1; }; done
 	/usr/bin/nm -u -h $(BUILD_DIR)/appleaudio | awk '{print $$NF}' | \
 	    LC_ALL=C sort -u > $(BUILD_DIR)/undef.txt
 	for k in $(KERNEL_OBJS); do /usr/bin/nm -h -g $$k; done | \

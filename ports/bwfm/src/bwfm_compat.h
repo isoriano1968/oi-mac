@@ -394,6 +394,13 @@ int	loadfirmware(const char *, u_char **, size_t *);
 
 /* ether_sprintf(9): illumos' takes a struct ether_addr */
 #define	ether_sprintf	bwfm_ether_sprintf
+
+/*
+ * Information for the system log only, not the console (cmn_err "!"):
+ * attach progress, firmware versions, the link report.  Errors stay
+ * printf (console and log).
+ */
+#define	bwfm_log(...)	cmn_err(CE_CONT, "!" __VA_ARGS__)
 char	*bwfm_ether_sprintf(const u_char *);
 
 #define	ETHER_ADDR_LEN		ETHERADDRL

@@ -58,6 +58,19 @@
  * channels, L/R alternating over the speakers) into the T2's ring, and
  * back for recording.  The kernel has no floating point: the float
  * conversion is done on the bits.
+ *
+ * Recording: the "Digital Mic" is the T2's raw 3-microphone array (24
+ * bits right-justified in 32, no gain of its own: aaudio sets none and
+ * offers the 3 channels unchanged; macOS amplifies and processes in its
+ * own software).  Its level is low (a -12 dBFS tone from the speakers
+ * reads about -37 dBFS per microphone) and two of the three carry a DC
+ * offset (about -43 dBFS).  So the record engine gets the mean of the
+ * microphones on both channels, without DC (a 7.5 Hz high-pass), and a
+ * gain: the record-gain control (0 mute, 1..100 = -19.4..+40 dB in 0.6
+ * dB steps, appleaudio_recgain at attach, default 67 = +20 dB), applied
+ * on the 24-bit samples before the framework converts them for the
+ * application.  PulseAudio's module-oss takes it as the source's
+ * hardware volume (MIXF_RECVOL), so the desktop's input level is it.
  */
 
 #include <sys/types.h>
@@ -145,6 +158,8 @@
 #define	AA_MAXDEV		8
 #define	AA_UID_MAX		128
 #define	AA_IN_FRAMES		16640	/* host input buffer, as the T2 wants */
+#define	AA_RECGAIN_MAX		100
+#define	AA_GAIN_SHIFT		12	/* aa_recgain_q12: 4096 = 0 dB */
 #define	AA_ENG_FRAMES		4096	/* the framework's ring */
 
 typedef struct aa_fmt {
@@ -212,6 +227,9 @@ typedef struct aa_port {
 	uint_t			ap_nframes;
 	uint64_t		ap_head;	/* frames converted so far */
 	uint64_t		ap_count;	/* last count reported */
+	/* recording: the DC high-pass on the microphones' sum */
+	int64_t			ap_hp_x;	/* last input */
+	int64_t			ap_hp_y;	/* last output, << 8 */
 	boolean_t		ap_started;	/* T2 running, position valid */
 	/*
 	 * Start and stop are asked for by the framework from its periodic
@@ -226,6 +244,16 @@ typedef struct aa_port {
 	 * and the START_IO/STOP_IO run in aa_io_task on aa_worktq.
 	 */
 	boolean_t		ap_want;	/* the framework started it */
+	/*
+	 * The framework stopped it since aa_io_task last looked (aa_lock).
+	 * A stop and the next start (a client closes, another opens) often
+	 * both come before aa_io_task runs: it is one thread and may sit in
+	 * another device's restart gap.  It then sees the port wanted and
+	 * the T2 running, but aa_eng_stop has already frozen the position
+	 * (ap_started) and the framework has reset its count (aa_eng_open):
+	 * without a STOP_IO and START_IO the position never moves again.
+	 */
+	boolean_t		ap_stopped;
 	boolean_t		ap_io;		/* START_IO done, no STOP_IO */
 	struct aa_dev		*ap_iodev;	/* the device ap_io refers to */
 } aa_port_t;
@@ -270,6 +298,8 @@ typedef struct aa {
 	audio_dev_t		*aa_adev;
 	aa_port_t		aa_play, aa_rec;
 	uint32_t		aa_rate;	/* the engines' rate */
+	audio_ctrl_t		*aa_recctl;	/* record-gain */
+	volatile uint32_t	aa_recgain;	/* its value, 0..100 */
 } aa_t;
 
 int appleaudio_debug = 0;
@@ -287,11 +317,36 @@ int appleaudio_playahead_ms = 30;
 static uint_t aa_ts_count;
 int appleaudio_softvol = 0;	/* 1: a framework soft volume control */
 /*
- * Capture engine (Digital Mic): 0 off.  START_IO for the mic alone, after
- * a stop of both devices, killed the T2 (2026-12-03).  With 1 the mic
- * starts only while the speaker runs.
+ * Capture engine (Digital Mic): 1 on, 0 off.  It was off from 2026-12-03,
+ * when a START_IO for the mic alone got no reply and the T2 went down;
+ * that START_IO was sent from the framework's periodic soft interrupt at
+ * DDI_IPL_8 and waited there, which held back the BCE interrupt with the
+ * reply and the timestamp tick (the T2 deaths fixed in 23512.4, the same
+ * for the speaker).  START_IO/STOP_IO now run on aa_worktq, and the mic
+ * starts on its own, as aaudio's capture PCM (nonatomic trigger).
  */
-int appleaudio_record = 0;
+int appleaudio_record = 1;
+/*
+ * The record gain at attach (record-gain control, 0..100): 0 mutes,
+ * v = 1..100 gives 0.6 * v - 20 dB (-19.4 .. +40 dB); 33 is about 0 dB.
+ */
+int appleaudio_recgain = 67;
+/* 10^((0.6 v - 20) / 20) * 4096, v = 0..100 (0: mute) */
+static const uint32_t aa_recgain_q12[AA_RECGAIN_MAX + 1] = {
+	0, 439, 470, 504, 540, 579, 620, 664,
+	712, 763, 817, 876, 938, 1005, 1077, 1154,
+	1237, 1325, 1420, 1522, 1631, 1747, 1872, 2006,
+	2150, 2303, 2468, 2645, 2834, 3036, 3254, 3486,
+	3736, 4003, 4289, 4596, 4924, 5277, 5654, 6058,
+	6492, 6956, 7453, 7987, 8558, 9170, 9826, 10528,
+	11281, 12088, 12953, 13879, 14872, 15935, 17075, 18296,
+	19605, 21007, 22509, 24119, 25844, 27692, 29673, 31795,
+	34069, 36506, 39116, 41914, 44912, 48124, 51566, 55254,
+	59205, 63440, 67977, 72838, 78048, 83630, 89611, 96020,
+	102887, 110245, 118130, 126579, 135631, 145332, 155726, 166863,
+	178797, 191584, 205286, 219968, 235700, 252557, 270620, 289975,
+	310713, 332935, 356747, 382261, 409600
+};
 /* Minimum time from a device's STOP_IO reply to its next START_IO. */
 int appleaudio_restart_ms = 500;
 static void *aa_statep;
@@ -932,6 +987,8 @@ aa_eng_open(void *arg, int flag, uint_t *nframes, caddr_t *buf)
 	bzero(p->ap_ring, p->ap_nframes * 2 * sizeof (int32_t));
 	p->ap_head = 0;
 	p->ap_count = 0;
+	p->ap_hp_x = 0;
+	p->ap_hp_y = 0;
 	*nframes = p->ap_nframes;
 	*buf = (caddr_t)p->ap_ring;
 	if (appleaudio_debug) {
@@ -957,17 +1014,23 @@ aa_io_task(void *arg)
 	aa_port_t *p = arg;
 	aa_t *aa = p->ap_aa;
 	aa_dev_t *d;
-	boolean_t want;
+	boolean_t want, stopped;
 	hrtime_t wait;
 	int ret;
 
 	mutex_enter(&aa->aa_lock);
 	want = p->ap_want;
+	stopped = p->ap_stopped;
+	p->ap_stopped = B_FALSE;
 	d = p->ap_dev;
 	mutex_exit(&aa->aa_lock);
 
-	/* stop what runs if it is no longer wanted (or another device) */
-	if (p->ap_io && (!want || p->ap_iodev != d)) {
+	/*
+	 * Stop what runs if it is no longer wanted, is another device, or
+	 * was stopped and started again meanwhile (a new run, as aaudio's
+	 * trigger stop and start: STOP_IO, then START_IO)
+	 */
+	if (p->ap_io && (!want || p->ap_iodev != d || stopped)) {
 		aa_dev_t *od = p->ap_iodev;
 
 		mutex_enter(&aa->aa_lock);
@@ -982,15 +1045,6 @@ aa_io_task(void *arg)
 	if (!want || p->ap_io || d == NULL)
 		return;
 
-	/*
-	 * The mic never alone: its START_IO after both devices stopped got
-	 * no reply and took the T2 down.
-	 */
-	if (!p->ap_play && !aa->aa_play.ap_io) {
-		dev_err(aa->aa_dip, CE_NOTE, "!%s: not started without the "
-		    "speaker", d->ad_uid);
-		return;
-	}
 	/* Let the T2 settle after this device's last STOP_IO. */
 	wait = d->ad_tstop + MSEC2NSEC(appleaudio_restart_ms) - gethrtime();
 	if (d->ad_tstop != 0 && wait > 0) {
@@ -1034,11 +1088,6 @@ aa_eng_start(void *arg)
 
 	if (p->ap_dev == NULL)
 		return (EIO);
-	if (!p->ap_play && !aa->aa_play.ap_want) {
-		dev_err(aa->aa_dip, CE_NOTE, "!%s: not started without the "
-		    "speaker", p->ap_dev->ad_uid);
-		return (EIO);
-	}
 	mutex_enter(&aa->aa_lock);
 	p->ap_want = B_TRUE;
 	mutex_exit(&aa->aa_lock);
@@ -1065,6 +1114,7 @@ aa_eng_stop(void *arg)
 		return;
 	}
 	p->ap_want = B_FALSE;
+	p->ap_stopped = B_TRUE;
 	/* the position stands still from here, as after STOP_IO */
 	p->ap_started = B_FALSE;
 	if (p->ap_dev != NULL)
@@ -1109,6 +1159,7 @@ aa_eng_sync(void *arg, uint_t nframes)
 	aa_stream_t *s;
 	const aa_fmt_t *f;
 	uint_t i, c, ss;
+	int64_t gain;
 
 	if (d == NULL)
 		return;
@@ -1121,6 +1172,7 @@ aa_eng_sync(void *arg, uint_t nframes)
 		(void) ddi_dma_sync(d->ad_indmah, 0, 0,
 		    DDI_DMA_SYNC_FORKERNEL);
 	}
+	gain = aa_recgain_q12[MIN(aa->aa_recgain, AA_RECGAIN_MAX)];
 	for (i = 0; i < nframes; i++) {
 		uint64_t fr = p->ap_head + i;
 		int32_t *h = &p->ap_ring[(fr % p->ap_nframes) * 2];
@@ -1133,10 +1185,22 @@ aa_eng_sync(void *arg, uint_t nframes)
 				    h[c & 1]);
 		} else {
 			const uint8_t *src = (uint8_t *)d->ad_inbuf + doff;
+			int64_t x = 0, y;
 
-			h[0] = aa_get_sample(src, f);
-			h[1] = f->af_ch > 1 ? aa_get_sample(src + ss, f) :
-			    h[0];
+			/* the microphones' sum, its DC removed */
+			for (c = 0; c < f->af_ch; c++)
+				x += aa_get_sample(src + c * ss, f);
+			p->ap_hp_y += (x - p->ap_hp_x) * 256 -
+			    (p->ap_hp_y >> 10);
+			p->ap_hp_x = x;
+			/* their mean, with the record gain */
+			y = (p->ap_hp_y >> 8) * gain /
+			    ((int64_t)f->af_ch << AA_GAIN_SHIFT);
+			if (y > 0x7fffff)
+				y = 0x7fffff;
+			else if (y < -0x7fffff)
+				y = -0x7fffff;
+			h[0] = h[1] = (int32_t)y;
 		}
 	}
 	p->ap_head += nframes;
@@ -1169,6 +1233,29 @@ static audio_engine_ops_t aa_engine_ops = {
 	NULL,
 	aa_eng_playahead
 };
+
+/*
+ * The record gain (record-gain control)
+ */
+static int
+aa_recgain_rd(void *arg, uint64_t *v)
+{
+	aa_t *aa = arg;
+
+	*v = aa->aa_recgain;
+	return (0);
+}
+
+static int
+aa_recgain_wr(void *arg, uint64_t v)
+{
+	aa_t *aa = arg;
+
+	if (v > AA_RECGAIN_MAX)
+		return (EINVAL);
+	aa->aa_recgain = (uint32_t)v;
+	return (0);
+}
 
 /*
  * The headphone jack (work task queue)
@@ -1665,9 +1752,23 @@ aa_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
 	audio_dev_set_version(aa->aa_adev, "T2");
 	if (aa_add_engine(aa, &aa->aa_play, B_TRUE) != 0)
 		goto fail;
-	if (aa->aa_mic != NULL && appleaudio_record &&
-	    aa_add_engine(aa, &aa->aa_rec, B_FALSE) != 0)
-		goto fail;
+	if (aa->aa_mic != NULL && appleaudio_record) {
+		audio_ctrl_desc_t desc;
+
+		if (aa_add_engine(aa, &aa->aa_rec, B_FALSE) != 0)
+			goto fail;
+		aa->aa_recgain = MIN((uint_t)MAX(appleaudio_recgain, 0),
+		    AA_RECGAIN_MAX);
+		bzero(&desc, sizeof (desc));
+		desc.acd_name = AUDIO_CTRL_ID_RECGAIN;
+		desc.acd_type = AUDIO_CTRL_TYPE_MONO;
+		desc.acd_minvalue = 0;
+		desc.acd_maxvalue = AA_RECGAIN_MAX;
+		desc.acd_flags = AUDIO_CTRL_FLAG_RW | AUDIO_CTRL_FLAG_REC |
+		    AUDIO_CTRL_FLAG_RECVOL;
+		aa->aa_recctl = audio_dev_add_control(aa->aa_adev, &desc,
+		    aa_recgain_rd, aa_recgain_wr, aa);
+	}
 	/*
 	 * No volume control of our own by default: with the framework's
 	 * soft volume, PulseAudio's module-oss maps its (cubic) volume onto
@@ -1705,6 +1806,8 @@ aa_teardown(aa_t *aa)
 				audio_engine_free(ports[i]->ap_engine);
 			}
 		}
+		if (aa->aa_recctl != NULL)
+			audio_dev_del_control(aa->aa_recctl);
 		audio_dev_free(aa->aa_adev);
 	}
 	for (i = 0; i < 2; i++) {

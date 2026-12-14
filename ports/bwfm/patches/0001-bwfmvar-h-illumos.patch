@@ -16,7 +16,7 @@
  	struct bwfm_bus_ops	*sc_bus_ops;
  	struct bwfm_buscore_ops	*sc_buscore_ops;
  	struct bwfm_proto_ops	*sc_proto_ops;
-@@ -202,17 +200,45 @@
+@@ -202,17 +200,56 @@
  	int			 sc_key_tasks;
  
  	char			 sc_board_type[128];
@@ -35,9 +35,20 @@
 +	int			 sc_running;	/* mac started */
 +	int			 sc_tx_blocked;	/* mac_tx_update() owed */
 +	int			 sc_scanning;	/* firmware escan running */
++	uint_t			 sc_scan_n2, sc_scan_n5; /* BSSs of the last scan */
++	uint_t			 sc_scan_nochan;	/* ... on channels we lack */
++	uint_t			 sc_scans;	/* escans since attach */
++	volatile int		 sc_bgscan;	/* escan while joined (RUN) */
 +	int			 sc_stage;	/* bwfm-init-stage */
 +	char			 sc_antenna_sku[3];
 +	int			 sc_otp_valid;
++	uint32_t		 sc_txrate_kbps;	/* sta_info: last TX */
++	uint32_t		 sc_rxrate_kbps;	/* sta_info: last RX */
++	hrtime_t		 sc_rate_time;	/* last sta_info query */
++	volatile uint_t		 sc_rate_queued; /* query in the task */
++	int			 sc_pm_set;	/* as last set: PM, */
++	int			 sc_pm2_set;	/* pm2_sleep_ret, */
++	int			 sc_btc_set;	/* btc_mode (-1 not set) */
 +	uint64_t		 sc_ipackets, sc_opackets;
 +	uint64_t		 sc_rbytes, sc_obytes;
 +	uint64_t		 sc_ierrors, sc_oerrors;
@@ -67,7 +78,7 @@
  int bwfm_chip_attach(struct bwfm_softc *);
  int bwfm_chip_set_active(struct bwfm_softc *, uint32_t);
  void bwfm_chip_set_passive(struct bwfm_softc *);
-@@ -226,3 +252,37 @@
+@@ -226,3 +263,45 @@
  int bwfm_nvram_convert(int, u_char **, size_t *, size_t *);
  int bwfm_loadfirmware(struct bwfm_softc *, const char *, const char *,
      u_char **, size_t *, u_char **, size_t *, size_t *);
@@ -98,9 +109,17 @@
 +void bwfm_illumos_intr_teardown(ddi_intr_handle_t, int);
 +void bwfm_illumos_board_type(dev_info_t *, char *, size_t, char *, size_t);
 +void bwfm_illumos_props(dev_info_t *, struct bwfm_softc *);
++void bwfm_bgscan(struct bwfm_softc *);
 +int bwfm_illumos_mac_attach(struct bwfm_softc *);
 +int bwfm_illumos_mac_detach(struct bwfm_softc *);
 +void bwfm_mac_rx(struct bwfm_softc *, struct mbuf_list *);
++void bwfm_link_report(struct bwfm_softc *);
++void bwfm_sta_rates(struct bwfm_softc *, int);
++void bwfm_rate_cb(struct bwfm_softc *, void *);
++extern int bwfm_pm;
++extern int bwfm_rate_log;
++extern int bwfm_pm2_sleep_ret;
++extern int bwfm_btc_mode;
 +void bwfm_tx_update(struct bwfm_softc *);
 +int bwfm_classify(struct mbuf *);
 +mblk_t *bwfm_scan_beacon(struct bwfm_softc *, const uint8_t *, size_t,

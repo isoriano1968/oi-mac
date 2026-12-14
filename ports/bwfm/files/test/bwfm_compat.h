@@ -83,6 +83,7 @@ static inline void drv_usecwait(clock_t us) { }
 static inline void *kmem_zalloc(size_t n, int f) { return (calloc(1, n)); }
 static inline void kmem_free(void *p, size_t n) { free(p); }
 #define	dev_err(dip, ce, ...)	((void) printf(__VA_ARGS__))
+#define	bwfm_log(...)		((void) printf(__VA_ARGS__))
 const char	*ddi_driver_name(dev_info_t *);
 int		ddi_get_instance(dev_info_t *);
 void		ddi_set_driver_private(dev_info_t *, void *);

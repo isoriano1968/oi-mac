@@ -1129,8 +1129,27 @@ bwfm_m_stat(void *arg, uint_t stat, uint64_t *val)
 
 	switch (stat) {
 	case MAC_STAT_IFSPEED:
-		/* the firmware chooses the rate; report the link as up/down */
-		*val = (ic->ic_state == IEEE80211_S_RUN) ? 54000000ULL : 0;
+		/*
+		 * The firmware chooses the rate: the TX rate of its last
+		 * frame to the AP (sta_info), queried in the task at most
+		 * every 2 s; 54 Mb/s until the first answer.
+		 */
+		if (ic->ic_state != IEEE80211_S_RUN) {
+			sc->sc_txrate_kbps = sc->sc_rxrate_kbps = 0;
+			*val = 0;
+			break;
+		}
+		/* a command dropped by a full ring is not answered */
+		if (sc->sc_rate_queued &&
+		    gethrtime() - sc->sc_rate_time > 10 * NANOSEC)
+			sc->sc_rate_queued = 0;
+		if (gethrtime() - sc->sc_rate_time > 2 * NANOSEC &&
+		    atomic_cas_uint(&sc->sc_rate_queued, 0, 1) == 0) {
+			sc->sc_rate_time = gethrtime();
+			bwfm_do_async(sc, bwfm_rate_cb, NULL, 0);
+		}
+		*val = sc->sc_txrate_kbps != 0 ?
+		    sc->sc_txrate_kbps * 1000ULL : 54000000ULL;
 		break;
 	case MAC_STAT_IPACKETS:
 		*val = sc->sc_ipackets;
@@ -1443,6 +1462,19 @@ static void
 bwfm_m_ioctl(void *arg, queue_t *wq, mblk_t *mp)
 {
 	struct bwfm_softc *sc = arg;
+	struct iocblk *iocp = (struct iocblk *)mp->b_rptr;
+
+	/*
+	 * WL_SCAN (dladm scan-wifi, NWAM) while joined: net80211 keeps the
+	 * old scan table in RUN; the firmware scans off-channel first
+	 * (bwfm_bgscan), net80211 then answers from the new table.
+	 */
+	if (MBLKL(mp) >= sizeof (struct iocblk) &&
+	    iocp->ioc_cmd == WLAN_COMMAND && mp->b_cont != NULL &&
+	    MBLKL(mp->b_cont) >= offsetof(wldp_t, wldp_buf) &&
+	    ((wldp_t *)mp->b_cont->b_rptr)->wldp_id == WL_SCAN &&
+	    sc->sc_running && sc->sc_ic.ic_state == IEEE80211_S_RUN)
+		bwfm_bgscan(sc);
 
 	if (ieee80211_ioctl(&sc->sc_ic, wq, mp) == ENETRESET)
 		bwfm_reconnect(sc);

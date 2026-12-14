@@ -84,13 +84,13 @@ OBSD_FILES=	\
   sys/dev/pci/if_bwfm_pci.h:0271c0abd035a766726c8ed03be6ca8942157fc184df27e16abd3608378864fe \
   share/man/man4/bwfm.4:edf268f55dc66a6ac4eb4be6210ce63dd4b1125f0abbbcb174a6aa422dd35c9f
 
-GATE_COMMIT=		478432bc6ffb6e53c6cf827fefe887e539197106
-GATE_SHORT=		478432bc6f
-OSNET_VERSION=		0.5.11-2026.0.0.23512
+GATE_COMMIT=		86a9cb68d293e6bd09ccd6d2a4317936f4b7ac91
+GATE_SHORT=		86a9cb68d2
+OSNET_VERSION=		0.5.11-2026.0.0.23520
 GATE_SRC=		illumos-gate-$(GATE_COMMIT)
 GATE_ARCHIVE=		$(GATE_SRC).tar.gz
 GATE_ARCHIVE_HASH=	\
-	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
+	sha256:df3d329bb27d0af7714cbfd63d113b636bf7716591254b86b81852a6891e0be6
 GATE_ARCHIVE_URL=	\
 	https://github.com/illumos/illumos-gate/archive/$(GATE_COMMIT).tar.gz
 
@@ -120,7 +120,24 @@ GATE_ARCHIVE_URL=	\
 # NVRAM file with the SROM's MAC), 7 (the public Apple 43602 NVRAM set
 # from the SROM, revision 11), 8 (as 7, reference board identity);
 # default mode 0 (no NVRAM, works)
-PKG_VERSION=		$(OSNET_VERSION).9
+# 23520.1: the same source on 86a9cb68d2 (hipster osnet 23520 of 2026-12-07)
+# 23520.2: throughput work on the 4364 (0.5 MB/s, one frame per interrupt
+# at a 6 Mb/s air rate): firmware/CLM versions and the CLM/txcap load
+# status logged; frame bursting (BRCMF_C_SET_FAKEFRAG) as Linux; the
+# power save mode as tunable bwfm_pm; at link up the firmware's chanspec,
+# 11n/11ac modes, chains, country, power, rate, RSSI, the HT/VHT
+# capabilities of the assoc request/response and the AP's sta_info;
+# ifspeed from the firmware's TX rate (bwfm_rate_log logs each query);
+# NVRAM text parsed as Linux (values end at tabs)
+# 23520.3: 23520.2 showed VHT80 3x3, 1170 Mb/s both ways, 1% RX retries,
+# yet the AP sends single frames ms apart: pm2_sleep_ret 2000 ms as
+# Linux; bwfm_pm, bwfm_pm2_sleep_ret, bwfm_btc_mode applied at runtime
+# (next ifspeed query); sta_info read at its aligned offsets; power,
+# aggregation and coexistence variables in the link report
+# 23520.4: the diagnostics of 23520.2/.3 and the attach messages (chip,
+# firmware files, NVRAM, firmware up, address) to the log only, not the
+# console; one link-up line, the full report with bwfm_rate_log
+PKG_VERSION=		$(OSNET_VERSION).8
 REPO?=			$(HOME)/oi-local-repo
 GATE?=			$(HOME)/src/oi-userland/tools/oi-manifest-gate
 ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives

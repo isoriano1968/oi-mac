@@ -32,7 +32,7 @@
 COMPONENT_NAME=		applebce
 COMPONENT_LICENSE=	CDDL-1.0
 COMPONENT_LICENSE_FILE=	$(COMPONENT_NAME).license
-OSNET_VERSION=		0.5.11-2026.0.0.23512
+OSNET_VERSION=		0.5.11-2026.0.0.23520
 # 23395.1: first package (VHCI host, selective suspend, quiet by default);
 # 23512.1: the same driver on 478432bc6f (hipster osnet of 2026-12-01);
 # 23512.2: applebce 11faf069 (timestamp at soft interrupt level, wedged
@@ -55,8 +55,18 @@ OSNET_VERSION=		0.5.11-2026.0.0.23512
 # ENDPOINT_CREATE declares, as the reference's transfer queues), posted
 # again after the T2 pauses and resumes the endpoint; ENDPOINT_RESET
 # only after a stall; the endpoint state log is debug only (FaceTime
-# camera stream stopped after a pause/resume storm)
-PKG_VERSION=		$(OSNET_VERSION).8
+# camera stream stopped after a pause/resume storm);
+# 23512.9: the internal keyboard's Fn combinations as Linux hid-apple
+# (Fn+Backspace = Delete, Fn+Return = Insert, Fn+arrows = Page Up/Down,
+# Home/End), chosen when a key goes down (applebce_fn_keys = 0 turns
+# them off);
+# 23512.10: endpoints stay on the T2 after their pipe closes (until the
+# device goes, SET_INTERFACE/SET_CONFIGURATION or another alternate
+# setting replaces them), as Linux; the T2's TRANSFER_REQUEST after
+# appletbfb's detach no longer gets lost, so the Touch Bar display
+# attaches again (its first bulk OUT timed out before)
+# 23520.1: the same source on 86a9cb68d2 (hipster osnet 23520 of 2026-12-07)
+PKG_VERSION=		$(OSNET_VERSION).1
 REPO?=			$(HOME)/oi-local-repo
 GATE?=			$(HOME)/src/oi-userland/tools/oi-manifest-gate
 PROTO=			$(BUILD_DIR)/proto
@@ -74,12 +84,12 @@ HDRS=		$(SRC)/applebce.h $(SRC)/applebce_reg.h $(SRC)/applebce_vhci.h
 
 # The USBA headers are not installed (system/header has no sys/usb): they
 # come from the pristine illumos-gate snapshot of the kernel the module is
-# built for (as ports/applegmux's ACPI headers): 478432bc6f = osnet 23512.
-GATE_COMMIT=		478432bc6ffb6e53c6cf827fefe887e539197106
+# built for (as ports/applegmux's ACPI headers): 86a9cb68d2 = osnet 23520.
+GATE_COMMIT=		86a9cb68d293e6bd09ccd6d2a4317936f4b7ac91
 COMPONENT_SRC=		illumos-gate-$(GATE_COMMIT)
 COMPONENT_ARCHIVE=	$(COMPONENT_SRC).tar.gz
 COMPONENT_ARCHIVE_HASH=	\
-	sha256:882534774f359f847769a4ed1eb5a49ddbf2c0ea0a09aa622dd0281dacdb774e
+	sha256:df3d329bb27d0af7714cbfd63d113b636bf7716591254b86b81852a6891e0be6
 COMPONENT_ARCHIVE_URL=	\
 	https://github.com/illumos/illumos-gate/archive/$(GATE_COMMIT).tar.gz
 ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
