@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 00:55:08 +0100
+Subject: [PATCH] sgs: bld_vernote.ksh builds the SPARC version note without
+ cpp
+
+(cherry picked from commit 98ef3943923e5bf86e551b0ee2e5e6fd72107945)
+(cherry picked from commit fee6f77a5b212c07e740aba660ff303a8b05b95f)
+---
+ usr/src/cmd/sgs/libconv/common/bld_vernote.ksh | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/usr/src/cmd/sgs/libconv/common/bld_vernote.ksh b/usr/src/cmd/sgs/libconv/common/bld_vernote.ksh
+index 6f83eb9393..909d30cb0f 100644
+--- a/usr/src/cmd/sgs/libconv/common/bld_vernote.ksh
++++ b/usr/src/cmd/sgs/libconv/common/bld_vernote.ksh
+@@ -54,8 +54,6 @@ build_sparcnote()
+ cat > $notefile <<EOF
+ 	.section	".note"
+ 
+-#include <sgs.h>
+-
+ 	.align	4
+ 	.word	.endname - .startname	/* note name size */
+ 	.word	0			/* note desc size */

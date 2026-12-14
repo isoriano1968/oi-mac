@@ -1,0 +1,1068 @@
+From d6e393a64e99d83cd0dfe6b54b7c35c245b26c21 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:32:04 +0100
+Subject: [PATCH] bhyve: virtio-gpu blob resources, context types and Venus
+
+Options (all off by default; blob and venus need virgl=...):
+- blob=on offers VIRTIO_GPU_F_RESOURCE_BLOB and _CONTEXT_INIT:
+  RESOURCE_CREATE_BLOB (guest, host3d, host3d_guest), SET_SCANOUT_BLOB
+  for guest-memory blobs (read at each flush, as Linux makes dumb
+  buffers blobs once the feature is offered), RESOURCE_MAP_BLOB /
+  _UNMAP_BLOB, contexts with a context type, and per-ring context
+  fences (virglrenderer callbacks version 3).
+- hostvis=<MB> sizes the host-visible region: BAR 4 with a virtio
+  shared memory capability (vi_add_shm_cap(), new in virtio.c).
+  MAP_BLOB exports the blob's dma-buf and has vmm map it there
+  (vm_map_hostmem); the mappings follow the BAR when the guest moves
+  or disables it.  SHM-type blobs are refused for now.
+- venus=on adds the Venus capset, through virglrenderer's render server.
+  Its contexts share memory with bhyve through files that virglrenderer
+  creates in bhyve's process (mkostemp() in $XDG_RUNTIME_DIR, without
+  memfd_create()): bhyve keeps PRIV_FILE_WRITE, and sets XDG_RUNTIME_DIR
+  to /tmp when it is unset (as in a zone).
+---
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c | 650 ++++++++++++++++++++--
+ usr/src/cmd/bhyve/common/virtio.c         |  28 +
+ usr/src/cmd/bhyve/common/virtio.h         |   2 +
+ usr/src/compat/bhyve/dev/virtio/virtio.h  |   9 +
+ 4 files changed, 643 insertions(+), 46 deletions(-)
+
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 7f5a51fb..16025b4b 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -58,11 +58,25 @@
+  *			offer 3D (VIRTIO_GPU_F_VIRGL) through virglrenderer
+  *			with EGL surfaceless (any Mesa driver, llvmpipe
+  *			included) or GBM on the first DRM render node
++ *	blob=on		also offer blob resources and context types
++ *			(VIRTIO_GPU_F_RESOURCE_BLOB, _CONTEXT_INIT; needs
++ *			virgl): guest-memory blobs as scanouts, and host
++ *			buffers mapped into the host-visible region
++ *	hostvis=<MB>	size of that region, BAR 4, a power of two
++ *			(default 1024)
++ *	venus=on	offer the Venus (Vulkan) context type, run by
++ *			virglrenderer's render server (needs blob=on)
+  *	debug=true	log every command
++ *
++ * Blob mappings: RESOURCE_MAP_BLOB exports the host buffer of a resource
++ * (a dma-buf) and has vmm map it at its offset in the host-visible region
++ * (vm_map_hostmem); the pages stay pinned until RESOURCE_UNMAP_BLOB.  When
++ * the guest moves or disables BAR 4, the mappings follow.
+  */
+ 
+ #include <sys/param.h>
+ #include <sys/linker_set.h>
++#include <sys/mman.h>
+ #include <sys/uio.h>
+ 
+ #include <sys/queue.h>
+@@ -81,6 +95,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h>
++
++#include <machine/vmm.h>
++#include <vmmapi.h>
+ 
+ #include "bhyverun.h"
+ #include "bhyvegc.h"
+@@ -89,6 +107,7 @@
+ #include "debug.h"
+ #include "iov.h"
+ #include "pci_emul.h"
++#include "privileges.h"
+ #include "virtio.h"
+ #include "virtio_gpu.h"
+ 
+@@ -128,13 +147,34 @@ static int pci_vtgpu_debug;
+ #define	VIRGL_RES_BIND_RENDER_TARGET	(1 << 1)
+ #define	VIRGL_RES_BIND_SCANOUT		(1 << 18)
+ #define	VIRGL_PIPE_TEXTURE_2D		2
+-
+-struct virgl_callbacks_v1 {
++#define	VIRGL_RENDERER_VENUS		(1 << 6)
++#define	VIRGL_RENDERER_RENDER_SERVER	(1 << 9)
++#define	VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF	1
++#define	VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE	2
++#define	VIRGL_RENDERER_BLOB_FD_TYPE_SHM		3
++#define	VIRGL_RENDERER_MAP_CACHE_MASK	0x0f
++
++/* Version 1 without blob=on; version 3 (context fences) with it. */
++struct virgl_callbacks {
+ 	int	version;
+ 	void	(*write_fence)(void *, uint32_t);
+ 	void	*create_gl_context;	/* unused with USE_EGL */
+ 	void	*destroy_gl_context;
+ 	void	*make_current;
++	void	*get_drm_fd;		/* v2: NULL, the library opens one */
++	void	(*write_context_fence)(void *, uint32_t, uint32_t, uint64_t);
++	void	*get_server_fd;		/* v3: NULL, the library starts it */
++};
++
++struct virgl_blob_args {
++	uint32_t		res_handle;
++	uint32_t		ctx_id;
++	uint32_t		blob_mem;
++	uint32_t		blob_flags;
++	uint64_t		blob_id;
++	uint64_t		size;
++	const struct iovec	*iovecs;
++	uint32_t		num_iovs;
+ };
+ 
+ struct virgl_create_args {
+@@ -152,7 +192,7 @@ struct virgl_resource_info {
+ 
+ struct vtgpu_virgl {
+ 	void	*handle;
+-	int	(*init)(void *, int, struct virgl_callbacks_v1 *);
++	int	(*init)(void *, int, struct virgl_callbacks *);
+ 	void	(*poll)(void);
+ 	void	(*reset)(void);
+ 	void	(*get_cap_set)(uint32_t, uint32_t *, uint32_t *);
+@@ -176,12 +216,23 @@ struct vtgpu_virgl {
+ 		    unsigned int);
+ 	int	(*create_fence)(int, uint32_t);
+ 	void	*(*get_cursor_data)(uint32_t, uint32_t *, uint32_t *);
++	/* blob=on */
++	int	(*resource_create_blob)(const struct virgl_blob_args *);
++	int	(*resource_export_blob)(uint32_t, uint32_t *, int *);
++	int	(*resource_get_map_info)(uint32_t, uint32_t *);
++	int	(*context_create_with_flags)(uint32_t, uint32_t, uint32_t,
++		    const char *);
++	int	(*context_create_fence)(uint32_t, uint32_t, uint32_t,
++		    uint64_t);
+ };
+ 
+ /* A response held back until its fence signals (3D only). */
+ struct vtgpu_fence {
+ 	STAILQ_ENTRY(vtgpu_fence) vf_link;
+ 	uint32_t	vf_id;		/* low 32 bits of fence_id */
++	int32_t		vf_ring;	/* context ring; -1: global timeline */
++	uint32_t	vf_ctx;		/* with vf_ring >= 0 */
++	uint64_t	vf_cid;		/* with vf_ring >= 0: fence_id */
+ 	uint16_t	vf_idx;		/* descriptor chain */
+ 	uint32_t	vf_rlen;
+ 	int		vf_niov;
+@@ -200,6 +251,12 @@ struct vtgpu_resource {
+ 	uint8_t		*vr_data;	/* host copy (3D: for scanout only) */
+ 	struct iovec	*vr_iov;	/* guest backing, mapped */
+ 	int		vr_niov;
++	bool		vr_blob;
++	uint64_t	vr_blob_size;
++	uint32_t	vr_gstride;	/* blob scanout: guest bytes per row */
++	uint32_t	vr_goffset;	/* blob scanout: first pixel */
++	int		vr_map_fd;	/* mapped blob: its buffer, else -1 */
++	uint64_t	vr_map_off;	/* mapped blob: in the region */
+ };
+ 
+ struct vtgpu_scanout {
+@@ -246,13 +303,22 @@ struct pci_vtgpu_softc {
+ 
+ 	struct virtio_consts	vg_consts;
+ 	struct vtgpu_virgl	*vg_vr;		/* NULL: 2D only */
+-	struct virgl_callbacks_v1 vg_vr_cb;
++	struct virgl_callbacks	vg_vr_cb;
+ 	int			vg_vr_flags;
+ 	int			vg_init_state;	/* 3D: 0 pending, 1 ok, -1 */
+ 	pthread_cond_t		vg_init_cv;
+ 	STAILQ_HEAD(, vtgpu_fence) vg_fences;
++
++	bool			vg_blob;	/* blob=on */
++	uint64_t		vg_hv_size;	/* host-visible region, BAR 4 */
++	uint64_t		vg_hv_addr;	/* where it decodes; 0: off */
++	uint32_t		vg_capsets[3];	/* by GET_CAPSET_INFO index */
+ };
+ 
++#define	VTGPU_HV_BAR		4
++#define	VTGPU_DEF_HOSTVIS_MB	1024
++#define	VIRTIO_GPU_CAPSET_VENUS	4
++
+ #define	VTGPU_RSPBUF_SIZE	(64 * 1024)
+ 
+ static void pci_vtgpu_reset(void *);
+@@ -618,12 +684,31 @@ vtgpu_scanout_disable(struct pci_vtgpu_softc *sc, uint32_t head)
+ 		sc->vg_cursor.vc_visible = false;
+ }
+ 
++/* Take a mapped blob out of the guest and drop its buffer. */
++static void
++vtgpu_blob_unmap(struct pci_vtgpu_softc *sc, struct vtgpu_resource *res)
++{
++	if (res->vr_map_fd < 0)
++		return;
++	/* EINVAL: a VM reset removed the mapping already. */
++	if (sc->vg_hv_addr != 0 &&
++	    vm_unmap_hostmem(sc->vg_vs.vs_pi->pi_vmctx,
++	    sc->vg_hv_addr + res->vr_map_off, res->vr_blob_size) != 0 &&
++	    errno != EINVAL)
++		WPRINTF(("vtgpu: resource %u: unmap: %s", res->vr_id,
++		    strerror(errno)));
++	(void) close(res->vr_map_fd);
++	res->vr_map_fd = -1;
++}
++
+ static void
+ vtgpu_resource_destroy(struct pci_vtgpu_softc *sc, struct vtgpu_resource *res)
+ {
+ 	bool relayout = false;
+ 	uint32_t i;
+ 
++	vtgpu_blob_unmap(sc, res);
++
+ 	for (i = 0; i < sc->vg_heads; i++) {
+ 		if (sc->vg_scanout[i].vs_res == res) {
+ 			vtgpu_scanout_disable(sc, i);
+@@ -654,6 +739,7 @@ vtgpu_destroy_all(struct pci_vtgpu_softc *sc)
+ 		vtgpu_scanout_disable(sc, i);
+ 	(void) memset(&sc->vg_cursor, 0, sizeof (sc->vg_cursor));
+ 	while ((res = LIST_FIRST(&sc->vg_resources)) != NULL) {
++		vtgpu_blob_unmap(sc, res);
+ 		LIST_REMOVE(res, vr_link);
+ 		vtgpu_resource_detach(res);
+ 		free(res->vr_data);
+@@ -740,6 +826,7 @@ vtgpu_resource_new(struct pci_vtgpu_softc *sc, uint32_t id, uint32_t format,
+ 	res->vr_width = width;
+ 	res->vr_height = height;
+ 	res->vr_stride = width * 4;
++	res->vr_map_fd = -1;
+ 	LIST_INSERT_HEAD(&sc->vg_resources, res, vr_link);
+ 	*rp = res;
+ 	return (VIRTIO_GPU_RESP_OK_NODATA);
+@@ -835,40 +922,55 @@ vtgpu_cmd_unref(struct pci_vtgpu_softc *sc, const void *req)
+ 	return (VIRTIO_GPU_RESP_OK_NODATA);
+ }
+ 
++/* Guest memory entries (n of them, checked) as host iovecs. */
+ static uint32_t
+-vtgpu_cmd_attach_backing(struct pci_vtgpu_softc *sc, const void *req,
+-    size_t len)
++vtgpu_backing_map(struct pci_vtgpu_softc *sc, uint32_t id,
++    const struct virtio_gpu_mem_entry *ent, uint32_t n, struct iovec **iovp)
+ {
+-	const struct virtio_gpu_resource_attach_backing *ab = req;
+-	const struct virtio_gpu_mem_entry *ent;
+-	struct vtgpu_resource *res;
+ 	struct iovec *iov;
+ 	uint32_t i;
+ 
+-	res = vtgpu_resource_find(sc, ab->resource_id);
+-	if (res == NULL)
+-		return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
+-	if (res->vr_iov != NULL || ab->nr_entries == 0 ||
+-	    ab->nr_entries > VTGPU_MAX_BACKING ||
+-	    len < sizeof (*ab) + (size_t)ab->nr_entries * sizeof (*ent))
+-		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+-
+-	iov = calloc(ab->nr_entries, sizeof (*iov));
++	iov = calloc(n, sizeof (*iov));
+ 	if (iov == NULL)
+ 		return (VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+-	ent = (const struct virtio_gpu_mem_entry *)(ab + 1);
+-	for (i = 0; i < ab->nr_entries; i++) {
++	for (i = 0; i < n; i++) {
+ 		iov[i].iov_len = ent[i].length;
+ 		iov[i].iov_base = paddr_guest2host(sc->vg_vs.vs_pi->pi_vmctx,
+ 		    ent[i].addr, ent[i].length);
+ 		if (iov[i].iov_base == NULL) {
+ 			WPRINTF(("vtgpu: resource %u: backing entry %u "
+ 			    "(0x%" PRIx64 ", %u) is not guest RAM",
+-			    res->vr_id, i, ent[i].addr, ent[i].length));
++			    id, i, ent[i].addr, ent[i].length));
+ 			free(iov);
+ 			return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+ 		}
+ 	}
++	*iovp = iov;
++	return (VIRTIO_GPU_RESP_OK_NODATA);
++}
++
++static uint32_t
++vtgpu_cmd_attach_backing(struct pci_vtgpu_softc *sc, const void *req,
++    size_t len)
++{
++	const struct virtio_gpu_resource_attach_backing *ab = req;
++	const struct virtio_gpu_mem_entry *ent;
++	struct vtgpu_resource *res;
++	struct iovec *iov;
++	uint32_t type;
++
++	res = vtgpu_resource_find(sc, ab->resource_id);
++	if (res == NULL)
++		return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++	if (res->vr_iov != NULL || res->vr_blob || ab->nr_entries == 0 ||
++	    ab->nr_entries > VTGPU_MAX_BACKING ||
++	    len < sizeof (*ab) + (size_t)ab->nr_entries * sizeof (*ent))
++		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++
++	ent = (const struct virtio_gpu_mem_entry *)(ab + 1);
++	type = vtgpu_backing_map(sc, res->vr_id, ent, ab->nr_entries, &iov);
++	if (type != VIRTIO_GPU_RESP_OK_NODATA)
++		return (type);
+ 	if (sc->vg_vr != NULL &&
+ 	    sc->vg_vr->resource_attach_iov(res->vr_id, iov,
+ 	    (int)ab->nr_entries) != 0) {
+@@ -889,7 +991,7 @@ vtgpu_cmd_detach_backing(struct pci_vtgpu_softc *sc, const void *req)
+ 	res = vtgpu_resource_find(sc, db->resource_id);
+ 	if (res == NULL)
+ 		return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
+-	if (res->vr_iov == NULL)
++	if (res->vr_iov == NULL || res->vr_blob)
+ 		return (VIRTIO_GPU_RESP_ERR_UNSPEC);
+ 	if (sc->vg_vr != NULL)
+ 		sc->vg_vr->resource_detach_iov(res->vr_id, NULL, NULL);
+@@ -938,6 +1040,34 @@ vtgpu_backing_read(const struct vtgpu_resource *res, size_t off, void *dst,
+ 	return (true);
+ }
+ 
++/*
++ * Blob scanout: copy rectangle r of the guest's buffer (vr_goffset,
++ * vr_gstride) into the host copy.
++ */
++static void
++vtgpu_blob_read(struct vtgpu_resource *res, const struct virtio_gpu_rect *r)
++{
++	size_t base = 0, rowlen = (size_t)r->width * 4;
++	uint32_t y;
++	int idx = 0;
++
++	if (res->vr_data == NULL)
++		return;
++	for (y = 0; y < r->height; y++) {
++		size_t src = res->vr_goffset +
++		    (size_t)(r->y + y) * res->vr_gstride + (size_t)r->x * 4;
++		size_t dst = (size_t)(r->y + y) * res->vr_stride +
++		    (size_t)r->x * 4;
++
++		if (!vtgpu_backing_read(res, src, res->vr_data + dst, rowlen,
++		    &idx, &base)) {
++			DPRINTF(("vtgpu: resource %u: scanout row %u beyond "
++			    "the blob", res->vr_id, r->y + y));
++			return;
++		}
++	}
++}
++
+ static uint32_t
+ vtgpu_cmd_transfer_2d(struct pci_vtgpu_softc *sc, const void *req)
+ {
+@@ -950,6 +1080,8 @@ vtgpu_cmd_transfer_2d(struct pci_vtgpu_softc *sc, const void *req)
+ 	res = vtgpu_resource_find(sc, t->resource_id);
+ 	if (res == NULL)
+ 		return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++	if (res->vr_blob)	/* guest memory: read when flushed */
++		return (VIRTIO_GPU_RESP_OK_NODATA);
+ 	if (res->vr_iov == NULL)
+ 		return (VIRTIO_GPU_RESP_ERR_UNSPEC);
+ 	if (!vtgpu_rect_ok(&t->r, res->vr_width, res->vr_height))
+@@ -1123,7 +1255,7 @@ vtgpu_cmd_flush(struct pci_vtgpu_softc *sc, const void *req)
+ 
+ 		if (so->vs_res != res)
+ 			continue;
+-		if (sc->vg_vr != NULL) {
++		if (res->vr_blob || sc->vg_vr != NULL) {
+ 			struct virtio_gpu_rect rr;
+ 			uint32_t rx0 = MAX(f->r.x, so->vs_rect.x);
+ 			uint32_t ry0 = MAX(f->r.y, so->vs_rect.y);
+@@ -1138,7 +1270,10 @@ vtgpu_cmd_flush(struct pci_vtgpu_softc *sc, const void *req)
+ 			rr.y = ry0;
+ 			rr.width = rx1 - rx0;
+ 			rr.height = ry1 - ry0;
+-			vtgpu_virgl_readback(sc, res, &rr);
++			if (res->vr_blob)
++				vtgpu_blob_read(res, &rr);
++			else
++				vtgpu_virgl_readback(sc, res, &rr);
+ 		}
+ 		x0 = (int32_t)f->r.x - (int32_t)so->vs_rect.x;
+ 		y0 = (int32_t)f->r.y - (int32_t)so->vs_rect.y;
+@@ -1164,7 +1299,7 @@ vtgpu_cmd_capset_info(struct pci_vtgpu_softc *sc, const void *req, void *rsp)
+ 		return (sizeof (ri->hdr));
+ 	}
+ 	/* Index 0 is VIRGL, index 1 is VIRGL2. */
+-	ri->capset_id = gi->capset_index + VIRTIO_GPU_CAPSET_VIRGL;
++	ri->capset_id = sc->vg_capsets[gi->capset_index];
+ 	sc->vg_vr->get_cap_set(ri->capset_id, &ver, &size);
+ 	ri->capset_max_version = ver;
+ 	ri->capset_max_size = size;
+@@ -1201,7 +1336,15 @@ vtgpu_cmd_ctx_create(struct pci_vtgpu_softc *sc, const void *req)
+ 
+ 	(void) memcpy(name, cc->debug_name, nlen);
+ 	name[nlen] = '\0';
+-	DPRINTF(("vtgpu: context %u \"%s\"", cc->hdr.ctx_id, name));
++	DPRINTF(("vtgpu: context %u \"%s\" init 0x%x", cc->hdr.ctx_id, name,
++	    cc->context_init));
++	if (cc->context_init != 0) {
++		/* Negotiated only with blob=on. */
++		if (!sc->vg_blob || sc->vg_vr->context_create_with_flags(
++		    cc->hdr.ctx_id, cc->context_init, nlen, name) != 0)
++			return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID);
++		return (VIRTIO_GPU_RESP_OK_NODATA);
++	}
+ 	if (sc->vg_vr->context_create(cc->hdr.ctx_id, nlen, name) != 0)
+ 		return (VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID);
+ 	return (VIRTIO_GPU_RESP_OK_NODATA);
+@@ -1260,6 +1403,216 @@ vtgpu_cmd_submit_3d(struct pci_vtgpu_softc *sc, void *req, size_t len)
+ 	return (VIRTIO_GPU_RESP_OK_NODATA);
+ }
+ 
++/*
++ * Blob resources (blob=on).
++ */
++static uint32_t
++vtgpu_cmd_create_blob(struct pci_vtgpu_softc *sc, const void *req,
++    size_t len)
++{
++	const struct virtio_gpu_resource_create_blob *cb = req;
++	const struct virtio_gpu_mem_entry *ent;
++	struct virgl_blob_args a;
++	struct vtgpu_resource *res;
++	struct iovec *iov = NULL;
++	uint32_t type;
++
++	if (cb->resource_id == 0 ||
++	    vtgpu_resource_find(sc, cb->resource_id) != NULL)
++		return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++	if (cb->size == 0 || (cb->size & (PAGE_SIZE - 1)) != 0)
++		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++	switch (cb->blob_mem) {
++	case VIRTIO_GPU_BLOB_MEM_GUEST:
++	case VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST:
++		if (cb->nr_entries == 0 || cb->nr_entries > VTGPU_MAX_BACKING ||
++		    len < sizeof (*cb) + (size_t)cb->nr_entries * sizeof (*ent))
++			return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++		ent = (const struct virtio_gpu_mem_entry *)(cb + 1);
++		type = vtgpu_backing_map(sc, cb->resource_id, ent,
++		    cb->nr_entries, &iov);
++		if (type != VIRTIO_GPU_RESP_OK_NODATA)
++			return (type);
++		break;
++	case VIRTIO_GPU_BLOB_MEM_HOST3D:
++		if (cb->nr_entries != 0)
++			return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++		break;
++	default:
++		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++	}
++
++	(void) memset(&a, 0, sizeof (a));
++	a.res_handle = cb->resource_id;
++	a.ctx_id = cb->hdr.ctx_id;
++	a.blob_mem = cb->blob_mem;
++	a.blob_flags = cb->blob_flags;
++	a.blob_id = cb->blob_id;
++	a.size = cb->size;
++	a.iovecs = iov;
++	a.num_iovs = iov != NULL ? cb->nr_entries : 0;
++	if (sc->vg_vr->resource_create_blob(&a) != 0) {
++		free(iov);
++		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++	}
++	type = vtgpu_resource_new(sc, cb->resource_id, 0, 0, 0, false, &res);
++	if (type != VIRTIO_GPU_RESP_OK_NODATA) {
++		if (iov != NULL)
++			sc->vg_vr->resource_detach_iov(cb->resource_id, NULL,
++			    NULL);
++		sc->vg_vr->resource_unref(cb->resource_id);
++		free(iov);
++		return (type);
++	}
++	res->vr_blob = true;
++	res->vr_blob_size = cb->size;
++	res->vr_iov = iov;
++	res->vr_niov = a.num_iovs;
++	DPRINTF(("vtgpu: create_blob %u mem %u flags 0x%x id %" PRIu64
++	    " size %" PRIu64, cb->resource_id, cb->blob_mem, cb->blob_flags,
++	    cb->blob_id, cb->size));
++	return (VIRTIO_GPU_RESP_OK_NODATA);
++}
++
++/* A scanout of guest memory: the guest's buffer, read at each flush. */
++static uint32_t
++vtgpu_cmd_set_scanout_blob(struct pci_vtgpu_softc *sc, const void *req)
++{
++	const struct virtio_gpu_set_scanout_blob *s = req;
++	struct vtgpu_scanout *so;
++	struct vtgpu_resource *res;
++	uint64_t end;
++	size_t size;
++
++	if (s->scanout_id >= sc->vg_heads)
++		return (VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID);
++	so = &sc->vg_scanout[s->scanout_id];
++	if (s->resource_id == 0) {
++		vtgpu_scanout_disable(sc, s->scanout_id);
++		vtgpu_relayout(sc);
++		return (VIRTIO_GPU_RESP_OK_NODATA);
++	}
++	res = vtgpu_resource_find(sc, s->resource_id);
++	if (res == NULL)
++		return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++	/* Host-only blobs (no guest memory) cannot be shown yet. */
++	if (!res->vr_blob || res->vr_iov == NULL)
++		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++	if (!vtgpu_format_ok(s->format) || s->width == 0 || s->height == 0 ||
++	    s->width > VTGPU_MAX_DIM || s->height > VTGPU_MAX_DIM ||
++	    s->strides[0] < s->width * 4)
++		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++	end = (uint64_t)s->offsets[0] + (uint64_t)s->strides[0] *
++	    (s->height - 1) + (uint64_t)s->width * 4;
++	if (end > res->vr_blob_size || s->r.width == 0 || s->r.height == 0 ||
++	    !vtgpu_rect_ok(&s->r, s->width, s->height))
++		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++
++	size = (size_t)s->width * s->height * 4;
++	if (res->vr_data == NULL || res->vr_width != s->width ||
++	    res->vr_height != s->height) {
++		if (size > sc->vg_hostmem_max -
++		    (sc->vg_hostmem - res->vr_size))
++			return (VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
++		free(res->vr_data);
++		sc->vg_hostmem -= res->vr_size;
++		res->vr_size = 0;
++		res->vr_data = calloc(1, size);
++		if (res->vr_data == NULL)
++			return (VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
++		res->vr_size = size;
++		sc->vg_hostmem += size;
++	}
++	res->vr_format = s->format;
++	res->vr_width = s->width;
++	res->vr_height = s->height;
++	res->vr_stride = s->width * 4;
++	res->vr_gstride = s->strides[0];
++	res->vr_goffset = s->offsets[0];
++
++	DPRINTF(("vtgpu: scanout %u: blob %u %ux%u+%u+%u", s->scanout_id,
++	    s->resource_id, s->r.width, s->r.height, s->r.x, s->r.y));
++	so->vs_res = res;
++	so->vs_rect = s->r;
++	vtgpu_blob_read(res, &s->r);
++	vtgpu_relayout(sc);
++	return (VIRTIO_GPU_RESP_OK_NODATA);
++}
++
++/*
++ * Map the host buffer of a blob at offset mb->offset of the host-visible
++ * region.  vmm pins the buffer (a dma-buf) and maps its pages; the
++ * descriptor is kept to map it again when the guest moves BAR 4.
++ */
++static size_t
++vtgpu_cmd_map_blob(struct pci_vtgpu_softc *sc, const void *req, void *rsp)
++{
++	const struct virtio_gpu_resource_map_blob *mb = req;
++	struct virtio_gpu_resp_map_info *mi = rsp;
++	struct vtgpu_resource *res;
++	uint32_t fd_type, info;
++	int fd;
++
++	mi->hdr.type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++	res = vtgpu_resource_find(sc, mb->resource_id);
++	if (res == NULL) {
++		mi->hdr.type = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
++		return (sizeof (mi->hdr));
++	}
++	if (!res->vr_blob || res->vr_map_fd >= 0 ||
++	    (mb->offset & (PAGE_SIZE - 1)) != 0 ||
++	    mb->offset > sc->vg_hv_size ||
++	    res->vr_blob_size > sc->vg_hv_size - mb->offset)
++		return (sizeof (mi->hdr));
++	if (sc->vg_vr->resource_get_map_info(res->vr_id, &info) != 0 ||
++	    sc->vg_vr->resource_export_blob(res->vr_id, &fd_type, &fd) != 0) {
++		mi->hdr.type = VIRTIO_GPU_RESP_ERR_UNSPEC;
++		return (sizeof (mi->hdr));
++	}
++	if (fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF &&
++	    fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE) {
++		WPRINTF(("vtgpu: resource %u: blob of fd type %u cannot be "
++		    "mapped yet", res->vr_id, fd_type));
++		(void) close(fd);
++		mi->hdr.type = VIRTIO_GPU_RESP_ERR_UNSPEC;
++		return (sizeof (mi->hdr));
++	}
++	if (sc->vg_hv_addr != 0 &&
++	    vm_map_hostmem(sc->vg_vs.vs_pi->pi_vmctx,
++	    sc->vg_hv_addr + mb->offset, fd, 0, res->vr_blob_size,
++	    PROT_READ | PROT_WRITE) != 0) {
++		WPRINTF(("vtgpu: resource %u: map at 0x%" PRIx64 ": %s",
++		    res->vr_id, sc->vg_hv_addr + mb->offset, strerror(errno)));
++		(void) close(fd);
++		mi->hdr.type = VIRTIO_GPU_RESP_ERR_UNSPEC;
++		return (sizeof (mi->hdr));
++	}
++	res->vr_map_fd = fd;
++	res->vr_map_off = mb->offset;
++	DPRINTF(("vtgpu: map_blob %u at +0x%" PRIx64 ", %" PRIu64 " bytes, "
++	    "cache %u", res->vr_id, mb->offset, res->vr_blob_size,
++	    info & VIRGL_RENDERER_MAP_CACHE_MASK));
++	mi->map_info = info & VIRGL_RENDERER_MAP_CACHE_MASK;
++	mi->padding = 0;
++	mi->hdr.type = VIRTIO_GPU_RESP_OK_MAP_INFO;
++	return (sizeof (*mi));
++}
++
++static uint32_t
++vtgpu_cmd_unmap_blob(struct pci_vtgpu_softc *sc, const void *req)
++{
++	const struct virtio_gpu_resource_unmap_blob *ub = req;
++	struct vtgpu_resource *res;
++
++	res = vtgpu_resource_find(sc, ub->resource_id);
++	if (res == NULL)
++		return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++	if (res->vr_map_fd < 0)
++		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++	vtgpu_blob_unmap(sc, res);
++	return (VIRTIO_GPU_RESP_OK_NODATA);
++}
++
+ /* Minimum request size of each command; 0: not supported. */
+ static size_t
+ vtgpu_cmd_size(struct pci_vtgpu_softc *sc, uint32_t type)
+@@ -1307,6 +1660,20 @@ vtgpu_cmd_size(struct pci_vtgpu_softc *sc, uint32_t type)
+ 		return (sizeof (struct virtio_gpu_transfer_host_3d));
+ 	case VIRTIO_GPU_CMD_SUBMIT_3D:
+ 		return (sizeof (struct virtio_gpu_cmd_submit));
++	default:
++		break;
++	}
++	if (!sc->vg_blob)
++		return (0);
++	switch (type) {
++	case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
++		return (sizeof (struct virtio_gpu_resource_create_blob));
++	case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
++		return (sizeof (struct virtio_gpu_set_scanout_blob));
++	case VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB:
++		return (sizeof (struct virtio_gpu_resource_map_blob));
++	case VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB:
++		return (sizeof (struct virtio_gpu_resource_unmap_blob));
+ 	default:
+ 		return (0);
+ 	}
+@@ -1389,6 +1756,19 @@ vtgpu_ctrl_cmd(struct pci_vtgpu_softc *sc, void *req, size_t len, void *rsp)
+ 		case VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D:
+ 			type = vtgpu_cmd_transfer_3d(sc, req, false);
+ 			break;
++		case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
++			type = vtgpu_cmd_create_blob(sc, req, len);
++			break;
++		case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
++			type = vtgpu_cmd_set_scanout_blob(sc, req);
++			break;
++		case VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB:
++			rlen = vtgpu_cmd_map_blob(sc, req, rsp);
++			type = rh->type;
++			break;
++		case VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB:
++			type = vtgpu_cmd_unmap_blob(sc, req);
++			break;
+ 		case VIRTIO_GPU_CMD_SUBMIT_3D:
+ 		default:
+ 			type = vtgpu_cmd_submit_3d(sc, req, len);
+@@ -1514,10 +1894,17 @@ vtgpu_fences_drop(struct pci_vtgpu_softc *sc)
+ 	}
+ }
+ 
++/*
++ * Hold the response to a fenced command until its fence signals: on the
++ * global timeline, or on ring hdr->ring_idx of context hdr->ctx_id when the
++ * guest asks for that (VIRTIO_GPU_FLAG_INFO_RING_IDX, context types).
++ */
+ static bool
+ vtgpu_fence_hold(struct pci_vtgpu_softc *sc, const struct vi_req *vireq,
+-    uint32_t fence_id, size_t rlen)
++    const struct virtio_gpu_ctrl_hdr *hdr, size_t rlen)
+ {
++	bool ring = (hdr->flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) != 0;
++	uint32_t fence_id = (uint32_t)hdr->fence_id;
+ 	struct vtgpu_fence *f;
+ 
+ 	f = calloc(1, sizeof (*f));
+@@ -1536,25 +1923,42 @@ vtgpu_fence_hold(struct pci_vtgpu_softc *sc, const struct vi_req *vireq,
+ 	f->vf_rlen = (uint32_t)rlen;
+ 	f->vf_idx = (uint16_t)vireq->idx;
+ 	f->vf_id = fence_id;
++	f->vf_ring = -1;
++	if (ring) {
++		if (!sc->vg_blob || sc->vg_vr->context_create_fence(
++		    hdr->ctx_id, 0, hdr->ring_idx, hdr->fence_id) != 0) {
++			vtgpu_fence_free(f);
++			return (false);
++		}
++		f->vf_ring = hdr->ring_idx;
++		f->vf_ctx = hdr->ctx_id;
++		f->vf_cid = hdr->fence_id;
++	}
+ 	STAILQ_INSERT_TAIL(&sc->vg_fences, f, vf_link);
+-	sc->vg_vr->create_fence((int)fence_id, 0);
++	if (!ring)
++		sc->vg_vr->create_fence((int)fence_id, 0);
+ 	return (true);
+ }
+ 
+-/* virglrenderer callback: fences up to `fence' are done. */
++/*
++ * Answer the held commands whose fences signalled: global fences up to
++ * `id' (ring < 0), or fences up to `id' of ring `ring' of context `ctx'.
++ */
+ static void
+-vtgpu_write_fence(void *cookie, uint32_t fence)
++vtgpu_fences_signal(struct pci_vtgpu_softc *sc, int32_t ring, uint32_t ctx,
++    uint64_t id)
+ {
+-	struct pci_vtgpu_softc *sc = (struct pci_vtgpu_softc *)
+-	    ((char *)cookie - offsetof(struct pci_vtgpu_softc, vg_vr_cb));
+ 	struct vqueue_info *vq = &sc->vg_queues[VTGPU_CTRLQ];
+-	struct vtgpu_fence *f;
++	struct vtgpu_fence *f, *next;
+ 	bool used = false;
+ 
+-	/* Fences signal in submission order. */
+-	while ((f = STAILQ_FIRST(&sc->vg_fences)) != NULL &&
+-	    (int32_t)(fence - f->vf_id) >= 0) {
+-		STAILQ_REMOVE_HEAD(&sc->vg_fences, vf_link);
++	for (f = STAILQ_FIRST(&sc->vg_fences); f != NULL; f = next) {
++		next = STAILQ_NEXT(f, vf_link);
++		if (ring < 0 ? (f->vf_ring >= 0 ||
++		    (int32_t)((uint32_t)id - f->vf_id) < 0) :
++		    (f->vf_ring != ring || f->vf_ctx != ctx || f->vf_cid > id))
++			continue;
++		STAILQ_REMOVE(&sc->vg_fences, f, vtgpu_fence, vf_link);
+ 		(void) buf_to_iov(f->vf_rsp, f->vf_rlen, f->vf_iov,
+ 		    f->vf_niov);
+ 		vq_relchain(vq, f->vf_idx, f->vf_rlen);
+@@ -1565,6 +1969,27 @@ vtgpu_write_fence(void *cookie, uint32_t fence)
+ 		vq_endchains(vq, 0);
+ }
+ 
++/* virglrenderer callback: global fences up to `fence' are done. */
++static void
++vtgpu_write_fence(void *cookie, uint32_t fence)
++{
++	struct pci_vtgpu_softc *sc = (struct pci_vtgpu_softc *)
++	    ((char *)cookie - offsetof(struct pci_vtgpu_softc, vg_vr_cb));
++
++	vtgpu_fences_signal(sc, -1, 0, fence);
++}
++
++/* virglrenderer callback (v3): a context ring's fences up to `id' done. */
++static void
++vtgpu_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring,
++    uint64_t id)
++{
++	struct pci_vtgpu_softc *sc = (struct pci_vtgpu_softc *)
++	    ((char *)cookie - offsetof(struct pci_vtgpu_softc, vg_vr_cb));
++
++	vtgpu_fences_signal(sc, (int32_t)ring, ctx, id);
++}
++
+ /*
+  * Queue processing, on the worker thread with vg_mtx held.
+  */
+@@ -1619,8 +2044,7 @@ vtgpu_process_queue(struct pci_vtgpu_softc *sc, struct vqueue_info *vq)
+ 			 */
+ 			if (fenced && sc->vg_vr != NULL &&
+ 			    rh->type < VIRTIO_GPU_RESP_ERR_UNSPEC &&
+-			    vtgpu_fence_hold(sc, &vireq,
+-			    (uint32_t)hdr->fence_id, rlen))
++			    vtgpu_fence_hold(sc, &vireq, hdr, rlen))
+ 				continue;
+ 			rlen = buf_to_iov(rh, rlen,
+ 			    &sc->vg_iov[vireq.readable], vireq.writable);
+@@ -1678,10 +2102,23 @@ vtgpu_virgl_load(struct pci_vtgpu_softc *sc)
+ 	VIRGL_SYM(transfer_write_iov, "virgl_renderer_transfer_write_iov");
+ 	VIRGL_SYM(create_fence, "virgl_renderer_create_fence");
+ 	VIRGL_SYM(get_cursor_data, "virgl_renderer_get_cursor_data");
++	if (sc->vg_blob) {
++		VIRGL_SYM(resource_create_blob,
++		    "virgl_renderer_resource_create_blob");
++		VIRGL_SYM(resource_export_blob,
++		    "virgl_renderer_resource_export_blob");
++		VIRGL_SYM(resource_get_map_info,
++		    "virgl_renderer_resource_get_map_info");
++		VIRGL_SYM(context_create_with_flags,
++		    "virgl_renderer_context_create_with_flags");
++		VIRGL_SYM(context_create_fence,
++		    "virgl_renderer_context_create_fence");
++	}
+ #undef	VIRGL_SYM
+ 
+-	sc->vg_vr_cb.version = 1;
++	sc->vg_vr_cb.version = sc->vg_blob ? 3 : 1;
+ 	sc->vg_vr_cb.write_fence = vtgpu_write_fence;
++	sc->vg_vr_cb.write_context_fence = vtgpu_write_context_fence;
+ 	if (vr->init(&sc->vg_vr_cb, sc->vg_vr_flags, &sc->vg_vr_cb) != 0) {
+ 		EPRINTLN("virtio-gpu: virglrenderer could not create a %s "
+ 		    "GL context",
+@@ -1824,12 +2261,70 @@ vtgpu_get_u32(nvlist_t *nvl, const char *name, uint32_t def, uint32_t min,
+ 	return (0);
+ }
+ 
++/*
++ * The guest placed, moved or disabled BAR 4: move the blob mappings with it
++ * (vCPU thread; vmm freezes the vCPUs for each change).
++ */
++static void
++pci_vtgpu_baraddr(struct pci_devinst *pi, int baridx, int enabled,
++    uint64_t address)
++{
++	struct pci_vtgpu_softc *sc = pi->pi_arg;
++	struct vtgpu_resource *res;
++
++	if (baridx != VTGPU_HV_BAR)
++		return;
++	pthread_mutex_lock(&sc->vg_mtx);
++	LIST_FOREACH(res, &sc->vg_resources, vr_link) {
++		if (res->vr_map_fd < 0 || sc->vg_hv_addr == 0)
++			continue;
++		if (vm_unmap_hostmem(pi->pi_vmctx,
++		    sc->vg_hv_addr + res->vr_map_off, res->vr_blob_size) != 0 &&
++		    errno != EINVAL)
++			WPRINTF(("vtgpu: resource %u: unmap: %s", res->vr_id,
++			    strerror(errno)));
++	}
++	sc->vg_hv_addr = enabled ? address : 0;
++	LIST_FOREACH(res, &sc->vg_resources, vr_link) {
++		if (res->vr_map_fd < 0 || sc->vg_hv_addr == 0)
++			continue;
++		/* On failure the guest reads zeros there (pe_barread). */
++		if (vm_map_hostmem(pi->pi_vmctx,
++		    sc->vg_hv_addr + res->vr_map_off, res->vr_map_fd, 0,
++		    res->vr_blob_size, PROT_READ | PROT_WRITE) != 0)
++			WPRINTF(("vtgpu: resource %u: map at 0x%" PRIx64 ": %s",
++			    res->vr_id, sc->vg_hv_addr + res->vr_map_off,
++			    strerror(errno)));
++	}
++	pthread_mutex_unlock(&sc->vg_mtx);
++}
++
++/* Unmapped parts of the host-visible region read as zeros. */
++static uint64_t
++pci_vtgpu_barread(struct pci_devinst *pi, int baridx, uint64_t offset,
++    int size)
++{
++	if (baridx == VTGPU_HV_BAR)
++		return (0);
++	return (vi_pci_read(pi, baridx, offset, size));
++}
++
++static void
++pci_vtgpu_barwrite(struct pci_devinst *pi, int baridx, uint64_t offset,
++    int size, uint64_t value)
++{
++	if (baridx == VTGPU_HV_BAR)
++		return;
++	vi_pci_write(pi, baridx, offset, size, value);
++}
++
+ static int
+ pci_vtgpu_init(struct pci_devinst *pi, nvlist_t *nvl)
+ {
+ 	struct pci_vtgpu_softc *sc;
+-	uint32_t heads, w, h, mb;
++	uint32_t heads, w, h, mb, hvmb;
+ 	const char *virgl;
++	bool blob, venus;
+ 	int error, flags = 0;
+ 
+ 	if (vtgpu_get_u32(nvl, "heads", 1, 1, VTGPU_MAX_HEADS, &heads) != 0 ||
+@@ -1838,8 +2333,17 @@ pci_vtgpu_init(struct pci_devinst *pi, nvlist_t *nvl)
+ 	    vtgpu_get_u32(nvl, "h", VTGPU_DEF_HEIGHT, VTGPU_MIN_HEIGHT,
+ 	    GC_ROWS_MAX, &h) != 0 ||
+ 	    vtgpu_get_u32(nvl, "hostmem", VTGPU_DEF_HOSTMEM_MB, 16, 65536,
+-	    &mb) != 0)
++	    &mb) != 0 ||
++	    vtgpu_get_u32(nvl, "hostvis", VTGPU_DEF_HOSTVIS_MB, 64, 65536,
++	    &hvmb) != 0)
++		return (1);
++	if ((hvmb & (hvmb - 1)) != 0) {
++		EPRINTLN("virtio-gpu: hostvis=%u: must be a power of two",
++		    hvmb);
+ 		return (1);
++	}
++	blob = get_config_bool_node_default(nvl, "blob", false);
++	venus = get_config_bool_node_default(nvl, "venus", false);
+ 
+ 	virgl = get_config_value_node(nvl, "virgl");
+ 	if (virgl != NULL) {
+@@ -1855,6 +2359,26 @@ pci_vtgpu_init(struct pci_devinst *pi, nvlist_t *nvl)
+ 		}
+ 	}
+ 
++	if (blob && flags == 0) {
++		EPRINTLN("virtio-gpu: blob=on needs virgl=surfaceless|gbm");
++		return (1);
++	}
++	if (venus && !blob) {
++		EPRINTLN("virtio-gpu: venus=on needs blob=on");
++		return (1);
++	}
++	if (venus) {
++		flags |= VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
++		/*
++		 * The render server's contexts share memory with bhyve
++		 * through anonymous files that virglrenderer creates in this
++		 * process (in $XDG_RUNTIME_DIR, without memfd_create()).
++		 */
++		illumos_priv_add_min(PRIV_FILE_WRITE, "virtio-gpu");
++		/* Zones start bhyve without one; the files are unlinked. */
++		(void) setenv("XDG_RUNTIME_DIR", "/tmp", 0);
++	}
++
+ 	if (get_config_bool_node_default(nvl, "debug", false))
+ 		pci_vtgpu_debug = 1;
+ 
+@@ -1869,6 +2393,8 @@ pci_vtgpu_init(struct pci_devinst *pi, nvlist_t *nvl)
+ 	sc->vg_cfg.num_scanouts = heads;
+ 	sc->vg_cfg.num_capsets = 0;
+ 	sc->vg_vr_flags = flags;
++	sc->vg_blob = blob;
++	sc->vg_hv_size = (uint64_t)hvmb << 20;
+ 	sc->vg_consts = vtgpu_vi_consts;
+ 	LIST_INIT(&sc->vg_resources);
+ 	STAILQ_INIT(&sc->vg_fences);
+@@ -1902,8 +2428,33 @@ pci_vtgpu_init(struct pci_devinst *pi, nvlist_t *nvl)
+ 		if (sc->vg_init_state < 0)
+ 			return (1);
+ 		sc->vg_consts.vc_hv_caps_modern |= 1ULL << VIRTIO_GPU_F_VIRGL;
+-		sc->vg_cfg.num_capsets = 2;	/* VIRGL, VIRGL2 */
+-		PRINTLN("virtio-gpu: 3D through virglrenderer (%s)", virgl);
++		sc->vg_capsets[sc->vg_cfg.num_capsets++] =
++		    VIRTIO_GPU_CAPSET_VIRGL;
++		sc->vg_capsets[sc->vg_cfg.num_capsets++] =
++		    VIRTIO_GPU_CAPSET_VIRGL2;
++		if (venus) {
++			uint32_t ver, size;
++
++			/* The worker owns the library: call it locked. */
++			pthread_mutex_lock(&sc->vg_mtx);
++			sc->vg_vr->get_cap_set(VIRTIO_GPU_CAPSET_VENUS, &ver,
++			    &size);
++			pthread_mutex_unlock(&sc->vg_mtx);
++			if (size == 0) {
++				EPRINTLN("virtio-gpu: virglrenderer offers no "
++				    "Venus capset (render server missing?)");
++				return (1);
++			}
++			sc->vg_capsets[sc->vg_cfg.num_capsets++] =
++			    VIRTIO_GPU_CAPSET_VENUS;
++		}
++		if (blob) {
++			sc->vg_consts.vc_hv_caps_modern |=
++			    (1ULL << VIRTIO_GPU_F_RESOURCE_BLOB) |
++			    (1ULL << VIRTIO_GPU_F_CONTEXT_INIT);
++		}
++		PRINTLN("virtio-gpu: 3D through virglrenderer (%s%s%s)", virgl,
++		    blob ? ", blob" : "", venus ? ", venus" : "");
+ 	}
+ 
+ 	vi_softc_linkup(&sc->vg_vs, &sc->vg_consts, sc, pi, sc->vg_queues);
+@@ -1919,6 +2470,12 @@ pci_vtgpu_init(struct pci_devinst *pi, nvlist_t *nvl)
+ 		return (1);
+ 	if (!vi_pcibar_setup(&sc->vg_vs))
+ 		return (1);
++	/* The host-visible region: blob mappings, backed by vmm. */
++	if (blob && (pci_emul_alloc_bar(pi, VTGPU_HV_BAR, PCIBAR_MEM64,
++	    sc->vg_hv_size) != 0 ||
++	    !vi_add_shm_cap(&sc->vg_vs, VTGPU_HV_BAR,
++	    VIRTIO_GPU_SHM_ID_HOST_VISIBLE, 0, sc->vg_hv_size)))
++		return (1);
+ 
+ 	return (0);
+ }
+@@ -1929,7 +2486,8 @@ static const struct pci_devemu pci_de_vgpu = {
+ 	.pe_legacy_config =	pci_parse_legacy_config,
+ 	.pe_cfgwrite =		vi_pci_cfgwrite,
+ 	.pe_cfgread =		vi_pci_cfgread,
+-	.pe_barwrite =		vi_pci_write,
+-	.pe_barread =		vi_pci_read,
++	.pe_barwrite =		pci_vtgpu_barwrite,
++	.pe_barread =		pci_vtgpu_barread,
++	.pe_baraddr =		pci_vtgpu_baraddr,
+ };
+ PCI_EMUL_SET(pci_de_vgpu);
+diff --git a/usr/src/cmd/bhyve/common/virtio.c b/usr/src/cmd/bhyve/common/virtio.c
+index 420695e9..683593e8 100644
+--- a/usr/src/cmd/bhyve/common/virtio.c
++++ b/usr/src/cmd/bhyve/common/virtio.c
+@@ -361,6 +361,34 @@ vi_modern_add_cfg(struct virtio_softc *vs, struct virtio_pci_cap *cap,
+ 	return (true);
+ }
+ 
++/*
++ * Add a shared memory region capability (virtio 1.2 4.1.4.7): `len' bytes
++ * at `off' of BAR `barnum' make region `id'.  The device backs that BAR
++ * itself; the capability is not one of the configuration structures that
++ * vs_caps dispatches accesses for.
++ */
++bool
++vi_add_shm_cap(struct virtio_softc *vs, int barnum, uint8_t id, uint64_t off,
++    uint64_t len)
++{
++	virtio_pci_cap64_t cap;
++	int capoff;
++
++	(void) memset(&cap, 0, sizeof (cap));
++	cap.cap.cap_vndr = PCIY_VENDOR;
++	cap.cap.cap_len = sizeof (cap);
++	cap.cap.cfg_type = VIRTIO_PCI_CAP_SHARED_MEMORY_CFG;
++	cap.cap.bar = barnum;
++	cap.cap.id = id;
++	cap.cap.offset = (uint32_t)off;
++	cap.cap.length = (uint32_t)len;
++	cap.offset_hi = (uint32_t)(off >> 32);
++	cap.length_hi = (uint32_t)(len >> 32);
++
++	return (pci_emul_add_capability(vs->vs_pi, (uchar_t *)&cap,
++	    sizeof (cap), &capoff) == 0);
++}
++
+ /*
+  * Add COMMON_CFG configuration structure capability.
+  */
+diff --git a/usr/src/cmd/bhyve/common/virtio.h b/usr/src/cmd/bhyve/common/virtio.h
+index d486fcc3..cf1169aa 100644
+--- a/usr/src/cmd/bhyve/common/virtio.h
++++ b/usr/src/cmd/bhyve/common/virtio.h
+@@ -543,6 +543,8 @@ bool	vi_intr_init(struct virtio_softc *vs, bool use_msix);
+ void	vi_pci_init(struct pci_devinst *, virtio_mode_t, uint16_t,
+     uint16_t, uint8_t);
+ bool	vi_pcibar_setup(struct virtio_softc *);
++bool	vi_add_shm_cap(struct virtio_softc *, int, uint8_t, uint64_t,
++	    uint64_t);
+ virtio_pci_capcfg_t *vi_pci_cfg_bytype(struct virtio_softc *, uint8_t);
+ virtio_pci_capcfg_t *vi_pci_cfg_bycapaddr(struct virtio_softc *,
+     uint32_t, uint32_t);
+diff --git a/usr/src/compat/bhyve/dev/virtio/virtio.h b/usr/src/compat/bhyve/dev/virtio/virtio.h
+index 93d64bb1..c76e972e 100644
+--- a/usr/src/compat/bhyve/dev/virtio/virtio.h
++++ b/usr/src/compat/bhyve/dev/virtio/virtio.h
+@@ -173,6 +173,8 @@ vring_size(unsigned int num, unsigned long align)
+ #define VIRTIO_PCI_CAP_DEVICE_CFG	4
+ #define VIRTIO_PCI_CAP_PCI_CFG		5
+ #define	VIRTIO_PCI_CAP_MAX		VIRTIO_PCI_CAP_PCI_CFG
++/* Not a configuration structure: not counted in VIRTIO_PCI_CAP_MAX */
++#define VIRTIO_PCI_CAP_SHARED_MEMORY_CFG	8
+ 
+ /*
+  * Alignment requirements for the BAR regions pointed to by each capability.
+@@ -200,6 +202,13 @@ typedef struct virtio_pci_cap {
+ 	uint32_t length;
+ } virtio_pci_cap_t;
+ 
++/* VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: 64-bit offset and length */
++typedef struct virtio_pci_cap64 {
++	struct virtio_pci_cap cap;
++	uint32_t offset_hi;
++	uint32_t length_hi;
++} virtio_pci_cap64_t;
++
+ typedef struct virtio_pci_notify_cap {
+ 	struct virtio_pci_cap cap;
+ 	uint32_t notify_off_multiplier;
+-- 
+2.56.1
+

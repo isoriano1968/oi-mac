@@ -1,0 +1,919 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:29:36 +0100
+Subject: [PATCH] vmm: map host memory by its user mapping (VM_MAP_HOSTMEM_VA)
+
+For virtio-gpu host-visible memory of GL contexts: virglrenderer has no
+descriptor for a GL buffer blob (only GBM-allocated ones export a
+dma-buf), so MAP_BLOB failed (ERR_UNSPEC) for every host-visible GL
+buffer, glamor's persistent maps among them (Xorg in the guest aborted).
+QEMU maps such blobs through the renderer's own mapping
+(virgl_renderer_resource_map); bhyve now does the same, and vmm pins the
+buffer behind that mapping instead of its pages.
+
+- <sys/dmabuf_kpin.h>: DMABUF_KPIN_MMAP, kernel-only: a driver pins the
+  buffer behind a piece of a mapping of its device, found by the mmap
+  offset, and returns where the piece lies in it (dmabuf_kpin_mmap_t).
+- vmm: VM_MAP_HOSTMEM_VA (write lock) takes a page-aligned range of the
+  caller's own address space: one shared device segment that allows the
+  access; its vnode and offset (SEGOP_GETVP, SEGOP_GETOFFSET) go to the
+  driver with DMABUF_KPIN_MMAP, and the pin is mapped as with
+  VM_MAP_HOSTMEM.  The map holds the buffer, not the user mapping.
+  Anything else (anonymous memory, private mappings, another driver)
+  gets ENOTSUP or EACCES.  Interface version 22.
+- libvmmapi: vm_map_hostmem_va().
+- bhyve virtio-gpu: MAP_BLOB of a blob without a descriptor maps it with
+  virgl_renderer_resource_map (optional symbols) and the guest gets it
+  with vm_map_hostmem_va; UNMAP_BLOB, reset and BAR moves handle both.
+- bhyve-tests: vmm_kpin_test maps its buffers (devmap) and answers
+  DMABUF_KPIN_MMAP; hostmem_map_va: pages of a user mapping reach the
+  guest both ways, the pin outlives munmap and close, destroy releases
+  it, and bad requests fail without a pin left.
+---
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c     | 115 +++++++-
+ usr/src/lib/libvmmapi/common/mapfile-vers     |   1 +
+ usr/src/lib/libvmmapi/common/vmmapi.c         |  20 ++
+ usr/src/lib/libvmmapi/common/vmmapi.h         |   2 +
+ usr/src/pkg/manifests/system-bhyve-tests.p5m  |   1 +
+ usr/src/test/bhyve-tests/runfiles/default.run |   1 +
+ usr/src/test/bhyve-tests/tests/vmm/Makefile   |   1 +
+ .../bhyve-tests/tests/vmm/hostmem_map_va.c    | 245 ++++++++++++++++++
+ usr/src/uts/common/sys/dmabuf_kpin.h          |  30 +++
+ usr/src/uts/intel/io/vmm/vmm_kpin_test.c      |  62 ++++-
+ usr/src/uts/intel/io/vmm/vmm_sol_dev.c        |  91 +++++++
+ usr/src/uts/intel/sys/vmm_dev.h               |  19 +-
+ usr/src/uts/intel/sys/vmm_kpin_test.h         |   2 +
+ 13 files changed, 575 insertions(+), 15 deletions(-)
+ create mode 100644 usr/src/test/bhyve-tests/tests/vmm/hostmem_map_va.c
+
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 7493bea7..1be59108 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -281,6 +281,9 @@ struct vtgpu_virgl {
+ 	int	(*resource_create_blob)(const struct virgl_blob_args *);
+ 	int	(*resource_export_blob)(uint32_t, uint32_t *, int *);
+ 	int	(*resource_get_map_info)(uint32_t, uint32_t *);
++	/* blob=on, optional: blobs without a descriptor (GL buffers) */
++	int	(*resource_map)(uint32_t, void **, uint64_t *);
++	int	(*resource_unmap)(uint32_t);
+ 	int	(*context_create_with_flags)(uint32_t, uint32_t, uint32_t,
+ 		    const char *);
+ 	int	(*context_create_fence)(uint32_t, uint32_t, uint32_t,
+@@ -317,6 +320,7 @@ struct vtgpu_resource {
+ 	uint32_t	vr_gstride;	/* blob scanout: guest bytes per row */
+ 	uint32_t	vr_goffset;	/* blob scanout: first pixel */
+ 	int		vr_map_fd;	/* mapped blob: its buffer, else -1 */
++	void		*vr_map_ptr;	/* mapped blob without one: host map */
+ 	uint64_t	vr_map_off;	/* mapped blob: in the region */
+ 	uint32_t	vr_vconn;	/* viewer connection that has it */
+ };
+@@ -792,11 +796,35 @@ vtgpu_scanout_disable(struct pci_vtgpu_softc *sc, uint32_t head)
+ 		sc->vg_cursor.vc_visible = false;
+ }
+ 
++static bool
++vtgpu_blob_mapped(const struct vtgpu_resource *res)
++{
++	return (res->vr_map_fd >= 0 || res->vr_map_ptr != NULL);
++}
++
++/*
++ * Put a mapped blob into the guest at its place in the host-visible region
++ * (BAR 4 at gpa `hv_addr'): by its descriptor, or for a blob that has none
++ * (a GL buffer) by the renderer's own mapping of it, whose buffer vmm pins.
++ */
++static int
++vtgpu_blob_guest_map(struct vmctx *ctx, uint64_t hv_addr,
++    const struct vtgpu_resource *res)
++{
++	const int prot = PROT_READ | PROT_WRITE;
++
++	if (res->vr_map_fd >= 0)
++		return (vm_map_hostmem(ctx, hv_addr + res->vr_map_off,
++		    res->vr_map_fd, 0, res->vr_blob_size, prot));
++	return (vm_map_hostmem_va(ctx, hv_addr + res->vr_map_off,
++	    res->vr_map_ptr, res->vr_blob_size, prot));
++}
++
+ /* Take a mapped blob out of the guest and drop its buffer. */
+ static void
+ vtgpu_blob_unmap(struct pci_vtgpu_softc *sc, struct vtgpu_resource *res)
+ {
+-	if (res->vr_map_fd < 0)
++	if (!vtgpu_blob_mapped(res))
+ 		return;
+ 	/* EINVAL: a VM reset removed the mapping already. */
+ 	if (sc->vg_hv_addr != 0 &&
+@@ -805,8 +833,14 @@ vtgpu_blob_unmap(struct pci_vtgpu_softc *sc, struct vtgpu_resource *res)
+ 	    errno != EINVAL)
+ 		WPRINTF(("vtgpu: resource %u: unmap: %s", res->vr_id,
+ 		    strerror(errno)));
+-	(void) close(res->vr_map_fd);
+-	res->vr_map_fd = -1;
++	if (res->vr_map_fd >= 0) {
++		(void) close(res->vr_map_fd);
++		res->vr_map_fd = -1;
++	} else {
++		/* After the guest's map is gone: vmm held the buffer. */
++		(void) sc->vg_vr->resource_unmap(res->vr_id);
++		res->vr_map_ptr = NULL;
++	}
+ }
+ 
+ static void
+@@ -1667,6 +1701,54 @@ vtgpu_cmd_set_scanout_blob(struct pci_vtgpu_softc *sc, const void *req)
+ 	return (VIRTIO_GPU_RESP_OK_NODATA);
+ }
+ 
++/*
++ * MAP_BLOB for a blob without a descriptor: map it in bhyve with the
++ * renderer (a page-aligned host mapping of a GPU buffer) and give the
++ * guest the buffer behind that mapping (VM_MAP_HOSTMEM_VA).
++ */
++static size_t
++vtgpu_map_blob_ptr(struct pci_vtgpu_softc *sc, struct vtgpu_resource *res,
++    uint64_t offset, uint32_t info, struct virtio_gpu_resp_map_info *mi)
++{
++	void *ptr = NULL;
++	uint64_t size = 0;
++
++	mi->hdr.type = VIRTIO_GPU_RESP_ERR_UNSPEC;
++	if (sc->vg_vr->resource_map == NULL ||
++	    sc->vg_vr->resource_unmap == NULL) {
++		WPRINTF(("vtgpu: resource %u: blob has no descriptor and "
++		    "the renderer cannot map it", res->vr_id));
++		return (sizeof (mi->hdr));
++	}
++	if (sc->vg_vr->resource_map(res->vr_id, &ptr, &size) != 0)
++		return (sizeof (mi->hdr));
++	if (((uintptr_t)ptr & (PAGE_SIZE - 1)) != 0 ||
++	    size < res->vr_blob_size) {
++		WPRINTF(("vtgpu: resource %u: host map %p, %" PRIu64 " bytes, "
++		    "cannot go into the guest", res->vr_id, ptr, size));
++		(void) sc->vg_vr->resource_unmap(res->vr_id);
++		return (sizeof (mi->hdr));
++	}
++	res->vr_map_ptr = ptr;
++	res->vr_map_off = offset;
++	if (sc->vg_hv_addr != 0 &&
++	    vtgpu_blob_guest_map(sc->vg_vs.vs_pi->pi_vmctx, sc->vg_hv_addr,
++	    res) != 0) {
++		WPRINTF(("vtgpu: resource %u: map at 0x%" PRIx64 ": %s",
++		    res->vr_id, sc->vg_hv_addr + offset, strerror(errno)));
++		(void) sc->vg_vr->resource_unmap(res->vr_id);
++		res->vr_map_ptr = NULL;
++		return (sizeof (mi->hdr));
++	}
++	DPRINTF(("vtgpu: map_blob %u (host map) at +0x%" PRIx64 ", %" PRIu64
++	    " bytes, cache %u", res->vr_id, offset, res->vr_blob_size,
++	    info & VIRGL_RENDERER_MAP_CACHE_MASK));
++	mi->map_info = info & VIRGL_RENDERER_MAP_CACHE_MASK;
++	mi->padding = 0;
++	mi->hdr.type = VIRTIO_GPU_RESP_OK_MAP_INFO;
++	return (sizeof (*mi));
++}
++
+ /*
+  * Map the host buffer of a blob at offset mb->offset of the host-visible
+  * region.  vmm pins the buffer (a dma-buf) and maps its pages; the
+@@ -1687,16 +1769,22 @@ vtgpu_cmd_map_blob(struct pci_vtgpu_softc *sc, const void *req, void *rsp)
+ 		mi->hdr.type = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+ 		return (sizeof (mi->hdr));
+ 	}
+-	if (!res->vr_blob || res->vr_map_fd >= 0 ||
++	if (!res->vr_blob || vtgpu_blob_mapped(res) ||
+ 	    (mb->offset & (PAGE_SIZE - 1)) != 0 ||
+ 	    mb->offset > sc->vg_hv_size ||
+ 	    res->vr_blob_size > sc->vg_hv_size - mb->offset)
+ 		return (sizeof (mi->hdr));
+-	if (sc->vg_vr->resource_get_map_info(res->vr_id, &info) != 0 ||
+-	    sc->vg_vr->resource_export_blob(res->vr_id, &fd_type, &fd) != 0) {
++	if (sc->vg_vr->resource_get_map_info(res->vr_id, &info) != 0) {
+ 		mi->hdr.type = VIRTIO_GPU_RESP_ERR_UNSPEC;
+ 		return (sizeof (mi->hdr));
+ 	}
++	if (sc->vg_vr->resource_export_blob(res->vr_id, &fd_type, &fd) != 0) {
++		/*
++		 * No descriptor: a GL buffer (vrend), which only the
++		 * renderer's own mapping reaches, as QEMU maps it.
++		 */
++		return (vtgpu_map_blob_ptr(sc, res, mb->offset, info, mi));
++	}
+ 	if (fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF &&
+ 	    fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE &&
+ 	    fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
+@@ -1736,7 +1824,7 @@ vtgpu_cmd_unmap_blob(struct pci_vtgpu_softc *sc, const void *req)
+ 	res = vtgpu_resource_find(sc, ub->resource_id);
+ 	if (res == NULL)
+ 		return (VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
+-	if (res->vr_map_fd < 0)
++	if (!vtgpu_blob_mapped(res))
+ 		return (VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+ 	vtgpu_blob_unmap(sc, res);
+ 	return (VIRTIO_GPU_RESP_OK_NODATA);
+@@ -2866,6 +2954,10 @@ vtgpu_virgl_load(struct pci_vtgpu_softc *sc)
+ 		    "virgl_renderer_resource_export_blob");
+ 		VIRGL_SYM(resource_get_map_info,
+ 		    "virgl_renderer_resource_get_map_info");
++		*(void **)&vr->resource_map = dlsym(h,
++		    "virgl_renderer_resource_map");
++		*(void **)&vr->resource_unmap = dlsym(h,
++		    "virgl_renderer_resource_unmap");
+ 		VIRGL_SYM(context_create_with_flags,
+ 		    "virgl_renderer_context_create_with_flags");
+ 		VIRGL_SYM(context_create_fence,
+@@ -3060,7 +3152,7 @@ pci_vtgpu_baraddr(struct pci_devinst *pi, int baridx, int enabled,
+ 		return;
+ 	pthread_mutex_lock(&sc->vg_mtx);
+ 	LIST_FOREACH(res, &sc->vg_resources, vr_link) {
+-		if (res->vr_map_fd < 0 || sc->vg_hv_addr == 0)
++		if (!vtgpu_blob_mapped(res) || sc->vg_hv_addr == 0)
+ 			continue;
+ 		if (vm_unmap_hostmem(pi->pi_vmctx,
+ 		    sc->vg_hv_addr + res->vr_map_off, res->vr_blob_size) != 0 &&
+@@ -3070,12 +3162,11 @@ pci_vtgpu_baraddr(struct pci_devinst *pi, int baridx, int enabled,
+ 	}
+ 	sc->vg_hv_addr = enabled ? address : 0;
+ 	LIST_FOREACH(res, &sc->vg_resources, vr_link) {
+-		if (res->vr_map_fd < 0 || sc->vg_hv_addr == 0)
++		if (!vtgpu_blob_mapped(res) || sc->vg_hv_addr == 0)
+ 			continue;
+ 		/* On failure the guest reads zeros there (pe_barread). */
+-		if (vm_map_hostmem(pi->pi_vmctx,
+-		    sc->vg_hv_addr + res->vr_map_off, res->vr_map_fd, 0,
+-		    res->vr_blob_size, PROT_READ | PROT_WRITE) != 0)
++		if (vtgpu_blob_guest_map(pi->pi_vmctx, sc->vg_hv_addr,
++		    res) != 0)
+ 			WPRINTF(("vtgpu: resource %u: map at 0x%" PRIx64 ": %s",
+ 			    res->vr_id, sc->vg_hv_addr + res->vr_map_off,
+ 			    strerror(errno)));
+diff --git a/usr/src/lib/libvmmapi/common/mapfile-vers b/usr/src/lib/libvmmapi/common/mapfile-vers
+index 90b5a641..468dae32 100644
+--- a/usr/src/lib/libvmmapi/common/mapfile-vers
++++ b/usr/src/lib/libvmmapi/common/mapfile-vers
+@@ -93,6 +93,7 @@ SYMBOL_VERSION ILLUMOSprivate {
+ 		vm_lapic_msi;
+ 		vm_map_gpa;
+ 		vm_map_hostmem;
++		vm_map_hostmem_va;
+ 		vm_map_pptdev_mmio;
+ 		vm_mmap_getnext;
+ 		vm_mmap_memseg;
+diff --git a/usr/src/lib/libvmmapi/common/vmmapi.c b/usr/src/lib/libvmmapi/common/vmmapi.c
+index e543f051..6163ca89 100644
+--- a/usr/src/lib/libvmmapi/common/vmmapi.c
++++ b/usr/src/lib/libvmmapi/common/vmmapi.c
+@@ -416,6 +416,26 @@ vm_map_hostmem(struct vmctx *ctx, vm_paddr_t gpa, int fd, uint64_t off,
+ 	return (ioctl(ctx->fd, VM_MAP_HOSTMEM, &hm));
+ }
+ 
++/*
++ * Map `len' bytes of the buffer behind this process' own mapping at `addr'
++ * (page-aligned, e.g. a GPU buffer a GL driver mapped) at guest-physical
++ * `gpa'; the kernel keeps the buffer pinned until vm_unmap_hostmem(), a
++ * reset or the VM's end, also if the process unmaps `addr'.
++ */
++int
++vm_map_hostmem_va(struct vmctx *ctx, vm_paddr_t gpa, void *addr, size_t len,
++    int prot)
++{
++	struct vm_hostmem_map_va hv;
++
++	bzero(&hv, sizeof (hv));
++	hv.gpa = gpa;
++	hv.uaddr = (uint64_t)(uintptr_t)addr;
++	hv.len = len;
++	hv.prot = prot;
++	return (ioctl(ctx->fd, VM_MAP_HOSTMEM_VA, &hv));
++}
++
+ int
+ vm_unmap_hostmem(struct vmctx *ctx, vm_paddr_t gpa, size_t len)
+ {
+diff --git a/usr/src/lib/libvmmapi/common/vmmapi.h b/usr/src/lib/libvmmapi/common/vmmapi.h
+index 6fda9470..fc7b0a25 100644
+--- a/usr/src/lib/libvmmapi/common/vmmapi.h
++++ b/usr/src/lib/libvmmapi/common/vmmapi.h
+@@ -145,6 +145,8 @@ int	vm_mmap_memseg(struct vmctx *ctx, vm_paddr_t gpa, int segid,
+ int	vm_munmap_memseg(struct vmctx *ctx, vm_paddr_t gpa, size_t len);
+ int	vm_map_hostmem(struct vmctx *ctx, vm_paddr_t gpa, int fd, uint64_t off,
+     size_t len, int prot);
++int	vm_map_hostmem_va(struct vmctx *ctx, vm_paddr_t gpa, void *addr,
++    size_t len, int prot);
+ int	vm_unmap_hostmem(struct vmctx *ctx, vm_paddr_t gpa, size_t len);
+ 
+ #ifdef __FreeBSD__
+diff --git a/usr/src/pkg/manifests/system-bhyve-tests.p5m b/usr/src/pkg/manifests/system-bhyve-tests.p5m
+index 321638ea..56528f5d 100644
+--- a/usr/src/pkg/manifests/system-bhyve-tests.p5m
++++ b/usr/src/pkg/manifests/system-bhyve-tests.p5m
+@@ -95,6 +95,7 @@ file path=opt/bhyve-tests/tests/vmm/default_capabs mode=0555
+ file path=opt/bhyve-tests/tests/vmm/drv_hold mode=0555
+ file path=opt/bhyve-tests/tests/vmm/fpu_getset mode=0555
+ file path=opt/bhyve-tests/tests/vmm/hostmem_map mode=0555
++file path=opt/bhyve-tests/tests/vmm/hostmem_map_va mode=0555
+ file path=opt/bhyve-tests/tests/vmm/import_vlapic mode=0555
+ file path=opt/bhyve-tests/tests/vmm/interface_version mode=0555
+ file path=opt/bhyve-tests/tests/vmm/legacy_destruct mode=0555
+diff --git a/usr/src/test/bhyve-tests/runfiles/default.run b/usr/src/test/bhyve-tests/runfiles/default.run
+index a97290bf..7f25fa5c 100644
+--- a/usr/src/test/bhyve-tests/runfiles/default.run
++++ b/usr/src/test/bhyve-tests/runfiles/default.run
+@@ -33,6 +33,7 @@ tests = [
+ 	'drv_hold',
+ 	'fpu_getset',
+ 	'hostmem_map',
++	'hostmem_map_va',
+ 	'import_vlapic',
+ 	'interface_version',
+ 	'legacy_destruct',
+diff --git a/usr/src/test/bhyve-tests/tests/vmm/Makefile b/usr/src/test/bhyve-tests/tests/vmm/Makefile
+index ab8b1ffa..dc9ecf57 100644
+--- a/usr/src/test/bhyve-tests/tests/vmm/Makefile
++++ b/usr/src/test/bhyve-tests/tests/vmm/Makefile
+@@ -21,6 +21,7 @@ PROG =	mem_partial \
+ 	mem_devmem \
+ 	fpu_getset \
+ 	hostmem_map \
++	hostmem_map_va \
+ 	interface_version \
+ 	check_iommu \
+ 	auto_destruct \
+diff --git a/usr/src/test/bhyve-tests/tests/vmm/hostmem_map_va.c b/usr/src/test/bhyve-tests/tests/vmm/hostmem_map_va.c
+new file mode 100644
+index 00000000..08eb930e
+--- /dev/null
++++ b/usr/src/test/bhyve-tests/tests/vmm/hostmem_map_va.c
+@@ -0,0 +1,245 @@
++/*
++ * This file and its contents are supplied under the terms of the
++ * Common Development and Distribution License ("CDDL"), version 1.0.
++ * You may only use this file in accordance with the terms of version
++ * 1.0 of the CDDL.
++ *
++ * A full copy of the text of the CDDL should have accompanied this
++ * source.  A copy of the CDDL is also available via the Internet at
++ * http://www.illumos.org/license/CDDL.
++ */
++
++/*
++ * Copyright 2026 isoriano1968
++ */
++
++/*
++ * VM_MAP_HOSTMEM_VA with the vmm_kpin_test driver: the buffer behind a
++ * piece of this process' own mapping reaches guest-physical space, the pin
++ * holds the buffer past munmap, and requests the caller has no right to
++ * (another kind of memory, read-only or private mappings, ranges beyond
++ * the mapping) fail without leaking a pin.
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <errno.h>
++#include <strings.h>
++#include <libgen.h>
++#include <sys/types.h>
++#include <sys/mman.h>
++
++#include <sys/vmm.h>
++#include <sys/vmm_dev.h>
++#include <sys/dmabuf_kpin.h>
++#include <sys/vmm_kpin_test.h>
++#include <vmmapi.h>
++
++#include "common.h"
++
++#define	PAGE_SZ		4096
++#define	BUF_PAGES	4
++#define	BUF_SZ		(BUF_PAGES * PAGE_SZ)
++#define	LOWMEM_SZ	(2 * PAGE_SZ)
++#define	GPA_A		(1UL << 30)
++#define	GPA_B		(GPA_A + (1UL << 20))
++#define	GPA_X		(GPA_A + (2UL << 20))
++
++static const char *suite_name;
++static struct vmctx *ctx;
++
++static void
++fail(const char *what, int err)
++{
++	(void) fprintf(stderr, "%s: %s: %s\n", suite_name, what,
++	    strerror(err));
++	if (ctx != NULL)
++		vm_destroy(ctx);
++	exit(EXIT_FAILURE);
++}
++
++static void
++check(bool ok, const char *what)
++{
++	if (!ok) {
++		(void) fprintf(stderr, "%s: %s\n", suite_name, what);
++		if (ctx != NULL)
++			vm_destroy(ctx);
++		exit(EXIT_FAILURE);
++	}
++}
++
++static uint_t
++kpt_val(int fd, int cmd)
++{
++	uint_t v;
++
++	if (ioctl(fd, cmd, &v) != 0)
++		fail("vmm_kpin_test ioctl", errno);
++	return (v);
++}
++
++/*
++ * An error with errno `want' (0: any) that leaves the pin count where it
++ * was.
++ */
++static void
++expect_err(int res, int want, int kfd, uint_t pins, const char *what)
++{
++	char msg[160];
++	int err = errno;
++
++	(void) snprintf(msg, sizeof (msg), "%s: %s, not %s", what,
++	    res == 0 ? "succeeded" : strerror(err),
++	    want == 0 ? "an error" : strerror(want));
++	check(res != 0 && (want == 0 || err == want), msg);
++	(void) snprintf(msg, sizeof (msg), "%s: pin leaked", what);
++	check(kpt_val(kfd, KPT_IOC_PINS) == pins, msg);
++}
++
++static bool
++pattern_ok(const uint32_t *p, size_t first_word, size_t nwords)
++{
++	for (size_t i = 0; i < nwords; i++) {
++		if (p[i] != KPT_PATTERN(first_word + i))
++			return (false);
++	}
++	return (true);
++}
++
++int
++main(int argc, char *argv[])
++{
++	int vfd, kfd, rfd, res;
++	uint32_t *um, *ga, *ro, *pv, *anon;
++	const int rw = PROT_READ | PROT_WRITE;
++
++	suite_name = basename(argv[0]);
++
++	ctx = create_test_vm(suite_name);
++	if (ctx == NULL)
++		fail("create test VM", errno);
++	vfd = vm_get_device_fd(ctx);
++
++	if ((res = alloc_memseg(ctx, 0, LOWMEM_SZ, "")) != 0)
++		fail("alloc lowmem", errno);
++	if (vm_mmap_memseg(ctx, 0, 0, 0, LOWMEM_SZ, PROT_ALL) != 0)
++		fail("map lowmem", errno);
++
++	if ((kfd = open(VMM_KPIN_TEST_DEV, O_RDWR)) < 0)
++		fail("open " VMM_KPIN_TEST_DEV, errno);
++	if (ioctl(kfd, KPT_IOC_ALLOC, (size_t)BUF_SZ) != 0)
++		fail("KPT_IOC_ALLOC", errno);
++	um = mmap(NULL, BUF_SZ, rw, MAP_SHARED, kfd, 0);
++	if (um == MAP_FAILED)
++		fail("mmap buffer", errno);
++	check(pattern_ok(um, 0, BUF_SZ / 4), "user map: pattern differs");
++
++	/* Pages 1-2 of the user mapping at GPA_A: one pin, same pages */
++	if (vm_map_hostmem_va(ctx, GPA_A, (char *)um + PAGE_SZ, 2 * PAGE_SZ,
++	    rw) != 0)
++		fail("vm_map_hostmem_va A", errno);
++	check(kpt_val(kfd, KPT_IOC_PINS) == 1, "map A: pins != 1");
++	ga = mmap(NULL, 2 * PAGE_SZ, rw, MAP_SHARED, vfd, GPA_A);
++	if (ga == MAP_FAILED)
++		fail("mmap guest-physical A", errno);
++	check(pattern_ok(ga, PAGE_SZ / 4, 2 * PAGE_SZ / 4), "A: pattern");
++	ga[9] = 0xfeedface;
++	check(um[PAGE_SZ / 4 + 9] == 0xfeedface, "guest write not in user map");
++	um[PAGE_SZ / 4 + 10] = 0x0badf00d;
++	check(ga[10] == 0x0badf00d, "user write not in guest");
++
++	/* Requests that must fail, every one without a pin left behind */
++	expect_err(vm_map_hostmem_va(ctx, GPA_X, (char *)um + 16, PAGE_SZ, rw),
++	    EINVAL, kfd, 1, "unaligned address");
++	expect_err(vm_map_hostmem_va(ctx, GPA_X, um, BUF_SZ + PAGE_SZ, rw),
++	    EINVAL, kfd, 1, "beyond the mapping");
++	expect_err(vm_map_hostmem_va(ctx, GPA_X, um, 0, rw),
++	    EINVAL, kfd, 1, "zero length");
++	expect_err(vm_map_hostmem_va(ctx, GPA_X, um, PAGE_SZ, PROT_EXEC),
++	    EINVAL, kfd, 1, "exec prot");
++	expect_err(vm_map_hostmem_va(ctx, GPA_A, um, PAGE_SZ, rw),
++	    0, kfd, 1, "overlapping map");
++	anon = mmap(NULL, PAGE_SZ, rw, MAP_SHARED | MAP_ANON, -1, 0);
++	if (anon == MAP_FAILED)
++		fail("mmap anon", errno);
++	expect_err(vm_map_hostmem_va(ctx, GPA_X, anon, PAGE_SZ, rw),
++	    ENOTSUP, kfd, 1, "anonymous memory");
++	(void) munmap(anon, PAGE_SZ);
++	ro = mmap(NULL, PAGE_SZ, PROT_READ, MAP_SHARED, kfd, 0);
++	if (ro == MAP_FAILED)
++		fail("mmap read-only", errno);
++	expect_err(vm_map_hostmem_va(ctx, GPA_X, ro, PAGE_SZ, rw),
++	    EACCES, kfd, 1, "rw map of a read-only mapping");
++	if (vm_map_hostmem_va(ctx, GPA_X, ro, PAGE_SZ, PROT_READ) != 0)
++		fail("read-only map of a read-only mapping", errno);
++	check(kpt_val(kfd, KPT_IOC_PINS) == 2, "read-only map: pins != 2");
++	if (vm_unmap_hostmem(ctx, GPA_X, PAGE_SZ) != 0)
++		fail("unmap read-only map", errno);
++	(void) munmap(ro, PAGE_SZ);
++	check(kpt_val(kfd, KPT_IOC_PINS) == 1, "read-only unmap: pins != 1");
++	/* A private mapping of the device is not the device's memory */
++	pv = mmap(NULL, PAGE_SZ, rw, MAP_PRIVATE, kfd, 0);
++	if (pv != MAP_FAILED) {
++		expect_err(vm_map_hostmem_va(ctx, GPA_X, pv, PAGE_SZ, rw),
++		    EACCES, kfd, 1, "rw map of a private mapping");
++		(void) munmap(pv, PAGE_SZ);
++	}
++	/* Another device's mapping: refused as unknown, not misread */
++	if ((rfd = open("/dev/zero", O_RDWR)) < 0)
++		fail("open /dev/zero", errno);
++	pv = mmap(NULL, PAGE_SZ, rw, MAP_SHARED, rfd, 0);
++	if (pv != MAP_FAILED) {
++		expect_err(vm_map_hostmem_va(ctx, GPA_X, pv, PAGE_SZ, rw),
++		    ENOTSUP, kfd, 1, "/dev/zero mapping");
++		(void) munmap(pv, PAGE_SZ);
++	}
++	(void) close(rfd);
++
++	/* DMABUF_KPIN_MMAP is for the kernel only */
++	dmabuf_kpin_mmap_t km;
++	bzero(&km, sizeof (km));
++	km.dkm_version = DMABUF_KPIN_MMAP_VERSION;
++	km.dkm_len = PAGE_SZ;
++	km.dkm_pin.dk_version = DMABUF_KPIN_VERSION;
++	res = ioctl(kfd, DMABUF_KPIN_MMAP, &km);
++	check(res != 0 && errno == EPERM, "user DMABUF_KPIN_MMAP: not EPERM");
++
++	/* The map holds the buffer: munmap and close, the guest still sees it */
++	(void) munmap(um, BUF_SZ);
++	(void) close(kfd);
++	if ((kfd = open(VMM_KPIN_TEST_DEV, O_RDWR)) < 0)
++		fail("reopen", errno);
++	check(kpt_val(kfd, KPT_IOC_LIVE) >= 1, "buffer freed while mapped");
++	check(ga[9] == 0xfeedface && ga[10] == 0x0badf00d,
++	    "guest view lost after munmap");
++
++	/* Unmap releases the last pin, which frees the buffer */
++	uint_t live = kpt_val(kfd, KPT_IOC_LIVE);
++	(void) munmap(ga, 2 * PAGE_SZ);
++	if (vm_unmap_hostmem(ctx, GPA_A, 2 * PAGE_SZ) != 0)
++		fail("vm_unmap_hostmem A", errno);
++	check(kpt_val(kfd, KPT_IOC_LIVE) == live - 1, "unmap: buffer kept");
++
++	/* A map left at destroy is released with the VM */
++	int k2 = open(VMM_KPIN_TEST_DEV, O_RDWR);
++	if (k2 < 0 || ioctl(k2, KPT_IOC_ALLOC, (size_t)PAGE_SZ) != 0)
++		fail("second buffer", errno);
++	um = mmap(NULL, PAGE_SZ, rw, MAP_SHARED, k2, 0);
++	if (um == MAP_FAILED)
++		fail("mmap second buffer", errno);
++	if (vm_map_hostmem_va(ctx, GPA_B, um, PAGE_SZ, PROT_READ) != 0)
++		fail("vm_map_hostmem_va B", errno);
++	(void) munmap(um, PAGE_SZ);
++	(void) close(k2);
++	live = kpt_val(kfd, KPT_IOC_LIVE);
++	vm_destroy(ctx);
++	ctx = NULL;
++	check(kpt_val(kfd, KPT_IOC_LIVE) == live - 1, "destroy: buffer kept");
++	(void) close(kfd);
++
++	(void) printf("%s\tPASS\n", suite_name);
++	return (0);
++}
+diff --git a/usr/src/uts/common/sys/dmabuf_kpin.h b/usr/src/uts/common/sys/dmabuf_kpin.h
+index 6f4dd1be..e542289a 100644
+--- a/usr/src/uts/common/sys/dmabuf_kpin.h
++++ b/usr/src/uts/common/sys/dmabuf_kpin.h
+@@ -45,6 +45,24 @@
+  * Exporters: DRM PRIME dma-bufs (drm_core), tmpfs regular files (shared
+  * memory; a pinned file cannot shrink, EBUSY).
+  * Users: vmm (VM_MAP_HOSTMEM, virtio-gpu host-visible memory for Venus).
++ *
++ * By mapping: a consumer that is handed a piece of a user mapping of a
++ * device instead (an address range of the calling process, e.g. a GL
++ * buffer that a GPU driver mapped for its client and that has no
++ * descriptor of its own) takes the device vnode and mmap offset of the
++ * piece from its segment (SEGOP_GETVP, SEGOP_GETOFFSET) and asks
++ *
++ *	VOP_IOCTL(vp, DMABUF_KPIN_MMAP, (intptr_t)&km, FKIOCTL | FREAD | FWRITE,
++ *	    kcred, &rval, NULL)
++ *
++ * A driver that supports it finds the buffer that holds the dkm_len bytes
++ * at mmap offset dkm_off, pins the whole buffer as for DMABUF_KPIN (into
++ * dkm_pin, whose dk_version the consumer sets) and returns where dkm_off
++ * lies in it (dkm_objoff).  The same rules apply: kernel-only, unknown
++ * elsewhere.  The pin holds the buffer, not the mapping: the process may
++ * unmap the piece while the pin lasts.
++ * Exporters: DRM devices (drm_core), DRM PRIME dma-bufs.
++ * Users: vmm (VM_MAP_HOSTMEM_VA, virtio-gpu host-visible memory for GL).
+  */
+ 
+ #include <sys/types.h>
+@@ -65,6 +83,18 @@ typedef struct dmabuf_kpin {
+ 	void	*dk_arg;			/* out */
+ } dmabuf_kpin_t;
+ 
++#define	DMABUF_KPIN_MMAP	(('k' << 24) | ('p' << 16) | ('n' << 8) | 2)
++#define	DMABUF_KPIN_MMAP_VERSION	1
++
++typedef struct dmabuf_kpin_mmap {
++	uint_t		dkm_version;	/* in: DMABUF_KPIN_MMAP_VERSION */
++	uint_t		dkm_pad;	/* zero */
++	uint64_t	dkm_off;	/* in: mmap offset of the first byte */
++	size_t		dkm_len;	/* in: bytes, all in one buffer */
++	size_t		dkm_objoff;	/* out: dkm_off in the buffer */
++	dmabuf_kpin_t	dkm_pin;	/* in: dk_version; out: the buffer */
++} dmabuf_kpin_mmap_t;
++
+ #ifdef	__cplusplus
+ }
+ #endif
+diff --git a/usr/src/uts/intel/io/vmm/vmm_kpin_test.c b/usr/src/uts/intel/io/vmm/vmm_kpin_test.c
+index c60295cf..69e6b1f6 100644
+--- a/usr/src/uts/intel/io/vmm/vmm_kpin_test.c
++++ b/usr/src/uts/intel/io/vmm/vmm_kpin_test.c
+@@ -26,6 +26,8 @@
+ #include <sys/stat.h>
+ #include <sys/file.h>
+ #include <sys/atomic.h>
++#include <sys/devops.h>
++#include <sys/sunddi.h>
+ #include <sys/x86_archext.h>
+ #include <vm/hat.h>
+ #include <vm/as.h>
+@@ -204,6 +206,60 @@ kpt_ioc_kpin(kpt_soft_state_t *ss, dmabuf_kpin_t *kp, int md)
+ 	return (0);
+ }
+ 
++/*
++ * DMABUF_KPIN_MMAP: the buffer behind a piece of a mapping of this minor,
++ * whose mmap offsets are the buffer's byte offsets.
++ */
++static int
++kpt_ioc_kpin_mmap(kpt_soft_state_t *ss, dmabuf_kpin_mmap_t *km, int md)
++{
++	size_t size;
++	int error;
++
++	if ((md & FKIOCTL) == 0)
++		return (EPERM);
++	if (km->dkm_version != DMABUF_KPIN_MMAP_VERSION)
++		return (ENOTSUP);
++	mutex_enter(&ss->kss_lock);
++	size = ss->kss_buf != NULL ? ss->kss_buf->kb_size : 0;
++	mutex_exit(&ss->kss_lock);
++	if (km->dkm_len == 0 || km->dkm_off > size ||
++	    km->dkm_len > size - km->dkm_off)
++		return (EINVAL);
++	if ((error = kpt_ioc_kpin(ss, &km->dkm_pin, md)) != 0)
++		return (error);
++	km->dkm_objoff = (size_t)km->dkm_off;
++	return (0);
++}
++
++/* mmap(2) of a minor's buffer, offsets in bytes. */
++static int
++kpt_devmap(dev_t dev, devmap_cookie_t dhp, offset_t off, size_t len,
++    size_t *maplen, uint_t model)
++{
++	kpt_soft_state_t *ss = ddi_get_soft_state(kpt_state, getminor(dev));
++	kpt_buf_t *kb;
++	int error;
++
++	if (ss == NULL)
++		return (ENXIO);
++	mutex_enter(&ss->kss_lock);
++	kb = ss->kss_buf;
++	if (kb == NULL || off < 0 || (off & PAGEOFFSET) != 0 ||
++	    (size_t)off > kb->kb_size ||
++	    ptob(btopr(len)) > kb->kb_size - (size_t)off) {
++		mutex_exit(&ss->kss_lock);
++		return (EINVAL);
++	}
++	/* specfs keeps the minor open while it is mapped: kb stays. */
++	error = devmap_umem_setup(dhp, kpt_dip, NULL, kb->kb_cookie, off,
++	    ptob(btopr(len)), PROT_ALL, DEVMAP_DEFAULTS, NULL);
++	mutex_exit(&ss->kss_lock);
++	if (error == 0)
++		*maplen = ptob(btopr(len));
++	return (error);
++}
++
+ static int
+ kpt_ioctl(dev_t dev, int cmd, intptr_t data, int md, cred_t *cr, int *rv)
+ {
+@@ -217,6 +273,8 @@ kpt_ioctl(dev_t dev, int cmd, intptr_t data, int md, cred_t *cr, int *rv)
+ 	switch (cmd) {
+ 	case DMABUF_KPIN:
+ 		return (kpt_ioc_kpin(ss, (dmabuf_kpin_t *)data, md));
++	case DMABUF_KPIN_MMAP:
++		return (kpt_ioc_kpin_mmap(ss, (dmabuf_kpin_mmap_t *)data, md));
+ 	case KPT_IOC_ALLOC:
+ 		return (kpt_ioc_alloc(ss, (size_t)data));
+ 	case KPT_IOC_PINS:
+@@ -309,9 +367,9 @@ static struct cb_ops kpt_cb_ops = {
+ 	.cb_read	= nodev,
+ 	.cb_write	= nodev,
+ 	.cb_ioctl	= kpt_ioctl,
+-	.cb_devmap	= nodev,
++	.cb_devmap	= kpt_devmap,
+ 	.cb_mmap	= nodev,
+-	.cb_segmap	= nodev,
++	.cb_segmap	= ddi_devmap_segmap,
+ 	.cb_chpoll	= nochpoll,
+ 	.cb_prop_op	= ddi_prop_op,
+ 
+diff --git a/usr/src/uts/intel/io/vmm/vmm_sol_dev.c b/usr/src/uts/intel/io/vmm/vmm_sol_dev.c
+index 6e919892..d1ce157f 100644
+--- a/usr/src/uts/intel/io/vmm/vmm_sol_dev.c
++++ b/usr/src/uts/intel/io/vmm/vmm_sol_dev.c
+@@ -38,6 +38,8 @@
+ #include <sys/file.h>
+ #include <sys/vnode.h>
+ #include <sys/dmabuf_kpin.h>
++#include <vm/as.h>
++#include <vm/seg.h>
+ #include <x86/apicreg.h>
+ 
+ #include <sys/vmm.h>
+@@ -498,6 +500,84 @@ vmmdev_map_hostmem(vmm_softc_t *sc, const struct vm_hostmem_map *hm)
+ 	    hm->len, hm->prot));
+ }
+ 
++/*
++ * VM_MAP_HOSTMEM_VA: pin the buffer behind a range of the caller's own
++ * mapping (DMABUF_KPIN_MMAP, asked of the driver behind the segment's
++ * vnode) and map it into the guest.  The range must be one shared device
++ * mapping that allows the requested access.  The VM is write-locked.
++ */
++static int
++vmmdev_map_hostmem_va(vmm_softc_t *sc, const struct vm_hostmem_map_va *hv)
++{
++	struct as *as = curproc->p_as;
++	dmabuf_kpin_mmap_t km;
++	vm_object_t *vmo;
++	struct seg *seg;
++	vnode_t *vp = NULL;
++	caddr_t addr = (caddr_t)(uintptr_t)hv->uaddr, a;
++	uint_t sprot;
++	int error, rval;
++
++	if (hv->len == 0 || ((hv->uaddr | hv->len) & PAGEOFFSET) != 0 ||
++	    hv->uaddr + hv->len < hv->uaddr || hv->prot == 0 ||
++	    (hv->prot & ~(PROT_READ | PROT_WRITE)) != 0)
++		return (EINVAL);
++
++	bzero(&km, sizeof (km));
++	AS_LOCK_ENTER(as, RW_READER);
++	seg = as_segat(as, addr);
++	if (seg == NULL || addr + hv->len > seg->s_base + seg->s_size) {
++		AS_LOCK_EXIT(as);
++		return (EINVAL);
++	}
++	/* The caller's own access to every page, a shared mapping. */
++	error = 0;
++	if ((hv->prot & PROT_WRITE) != 0 &&
++	    (SEGOP_GETTYPE(seg, addr) & MAP_SHARED) == 0)
++		error = EACCES;
++	for (a = addr; error == 0 && a < addr + hv->len; a += PAGESIZE) {
++		/* One page at a time: getprot fills a value per page. */
++		if (SEGOP_GETPROT(seg, a, 0, &sprot) != 0 ||
++		    (sprot & hv->prot) != hv->prot)
++			error = EACCES;
++	}
++	if (error == 0 && (SEGOP_GETVP(seg, addr, &vp) != 0 || vp == NULL ||
++	    vp->v_type != VCHR))
++		error = ENOTSUP;
++	if (error != 0) {
++		AS_LOCK_EXIT(as);
++		return (error);
++	}
++	km.dkm_off = SEGOP_GETOFFSET(seg, addr);
++	VN_HOLD(vp);
++	AS_LOCK_EXIT(as);
++
++	km.dkm_version = DMABUF_KPIN_MMAP_VERSION;
++	km.dkm_len = hv->len;
++	km.dkm_pin.dk_version = DMABUF_KPIN_VERSION;
++	error = VOP_IOCTL(vp, DMABUF_KPIN_MMAP, (intptr_t)&km,
++	    FKIOCTL | FREAD | FWRITE, kcred, &rval, NULL);
++	VN_RELE(vp);
++	/* What drivers answer for an unknown ioctl */
++	if (error == ENOTTY || error == EINVAL || error == ENXIO ||
++	    error == ENOSYS)
++		return (ENOTSUP);
++	if (error != 0)
++		return (error);
++
++	if ((km.dkm_objoff & PAGEOFFSET) != 0 ||
++	    km.dkm_objoff > km.dkm_pin.dk_size ||
++	    hv->len > km.dkm_pin.dk_size - km.dkm_objoff) {
++		km.dkm_pin.dk_release(km.dkm_pin.dk_arg);
++		return (EINVAL);
++	}
++	/* The object takes over the pin, the map takes over the object. */
++	if ((vmo = vm_object_hostmem_allocate(&km.dkm_pin)) == NULL)
++		return (EINVAL);
++	return (vm_map_hostmem(sc->vmm_vm, hv->gpa, vmo,
++	    (uintptr_t)km.dkm_objoff, hv->len, hv->prot));
++}
++
+ static int
+ vmmdev_do_ioctl(vmm_softc_t *sc, int cmd, intptr_t arg, int md,
+     cred_t *credp, int *rvalp)
+@@ -569,6 +649,7 @@ vmmdev_do_ioctl(vmm_softc_t *sc, int cmd, intptr_t arg, int md,
+ 	case VM_MMAP_MEMSEG:
+ 	case VM_MUNMAP_MEMSEG:
+ 	case VM_MAP_HOSTMEM:
++	case VM_MAP_HOSTMEM_VA:
+ 	case VM_UNMAP_HOSTMEM:
+ 	case VM_WRLOCK_CYCLE:
+ 	case VM_PMTMR_LOCATE:
+@@ -1116,6 +1197,16 @@ vmmdev_do_ioctl(vmm_softc_t *sc, int cmd, intptr_t arg, int md,
+ 		error = vmmdev_map_hostmem(sc, &hm);
+ 		break;
+ 	}
++	case VM_MAP_HOSTMEM_VA: {
++		struct vm_hostmem_map_va hv;
++
++		if (ddi_copyin(datap, &hv, sizeof (hv), md)) {
++			error = EFAULT;
++			break;
++		}
++		error = vmmdev_map_hostmem_va(sc, &hv);
++		break;
++	}
+ 	case VM_UNMAP_HOSTMEM: {
+ 		struct vm_hostmem_unmap hu;
+ 
+diff --git a/usr/src/uts/intel/sys/vmm_dev.h b/usr/src/uts/intel/sys/vmm_dev.h
+index b494a24f..4a6c45a4 100644
+--- a/usr/src/uts/intel/sys/vmm_dev.h
++++ b/usr/src/uts/intel/sys/vmm_dev.h
+@@ -92,6 +92,22 @@ struct vm_hostmem_map {
+ 	int		prot;
+ };
+ 
++/*
++ * VM_MAP_HOSTMEM_VA: as VM_MAP_HOSTMEM, for the buffer behind `len' bytes
++ * of the calling process' own mapping at `uaddr' (page-aligned, one
++ * segment, a device that answers DMABUF_KPIN_MMAP), e.g. a GPU buffer
++ * that a GL driver mapped in bhyve.  A PROT_WRITE map needs a writable
++ * shared mapping.  The process may unmap `uaddr' afterwards: the map holds
++ * the buffer.  VM_UNMAP_HOSTMEM removes it.
++ */
++struct vm_hostmem_map_va {
++	vm_paddr_t	gpa;
++	uint64_t	uaddr;
++	size_t		len;
++	int		prot;
++	int		_pad;
++};
++
+ struct vm_hostmem_unmap {
+ 	vm_paddr_t	gpa;
+ 	size_t		len;
+@@ -511,7 +527,7 @@ struct vm_legacy_cpuid {
+  * best-effort activity.  Nothing is to be inferred about the magnitude of a
+  * change when the version is modified.  It follows no rules like semver.
+  */
+-#define	VMM_CURRENT_INTERFACE_VERSION	22
++#define	VMM_CURRENT_INTERFACE_VERSION	23
+ 
+ 
+ #define	VMMCTL_IOC_BASE		(('V' << 16) | ('M' << 8))
+@@ -574,6 +590,7 @@ struct vm_legacy_cpuid {
+ #define	VM_RESUME		(VMM_LOCK_IOC_BASE | 0x0b)
+ #define	VM_MAP_HOSTMEM		(VMM_LOCK_IOC_BASE | 0x0c)
+ #define	VM_UNMAP_HOSTMEM	(VMM_LOCK_IOC_BASE | 0x0d)
++#define	VM_MAP_HOSTMEM_VA	(VMM_LOCK_IOC_BASE | 0x0e)
+ 
+ #define	VM_WRLOCK_CYCLE		(VMM_LOCK_IOC_BASE | 0xff)
+ 
+diff --git a/usr/src/uts/intel/sys/vmm_kpin_test.h b/usr/src/uts/intel/sys/vmm_kpin_test.h
+index 24be8dc3..10a39b5d 100644
+--- a/usr/src/uts/intel/sys/vmm_kpin_test.h
++++ b/usr/src/uts/intel/sys/vmm_kpin_test.h
+@@ -22,6 +22,8 @@
+  * GPU.  Each open is a new minor; KPT_IOC_ALLOC gives it a buffer of
+  * zero-filled kernel pages whose 32-bit words hold KPT_PATTERN(word index).
+  * A buffer lives until its descriptor is closed and its last pin released.
++ * A minor maps its buffer (mmap offsets are byte offsets) and answers
++ * DMABUF_KPIN_MMAP for pieces of such mappings (VM_MAP_HOSTMEM_VA).
+  */
+ 
+ #define	VMM_KPIN_TEST_DEV	"/dev/vmm_kpin_test"
+-- 
+2.56.1
+

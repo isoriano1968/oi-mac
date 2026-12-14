@@ -1,7 +1,7 @@
 # illumos issue draft: xhci loses a device whose port is reset after it was addressed
 
 Status: draft, not filed. Fix = osnet-apple patch 0021
-(packages/system/osnet-apple/patches/0021-xhci-address-device-again-after-port-reset.patch).
+(packages/system/osnet-common/patches/0021-xhci-address-device-again-after-port-reset.patch).
 
 ## Title
 

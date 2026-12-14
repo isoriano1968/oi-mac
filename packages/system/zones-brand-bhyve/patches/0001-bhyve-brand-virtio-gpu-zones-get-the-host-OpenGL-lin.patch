@@ -1,0 +1,140 @@
+From 824961d8f051358b653fd89303fc03f260b8b3ad Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:39:33 +0100
+Subject: [PATCH] bhyve brand: virtio-gpu zones get the host OpenGL links and a
+ tmpfs for the renderer
+
+A bhyve zone whose bhyve has a virtio-gpu 3D device (virglrenderer) could
+not start: libepoxy failed to dlopen libEGL.so.1.  /usr/lib/GL/<isa>/libEGL.so.1
+and the other OpenGL vendor links point into /var/run/opengl, which
+svc:/application/opengl/ogl-select fills in the global zone, and the zone
+has its own /var/run tmpfs.
+
+The brand now has a boot callback (support boot) that runs after the
+zone's own mounts and before init.  For a zone whose configuration uses
+virtio-gpu it mounts the host's /var/run/opengl read-only on the zone's
+/var/run/opengl, and a tmpfs on /var/run/vgpu.  init points
+XDG_RUNTIME_DIR there, so virglrenderer's shared memory files (Venus
+rings) are on tmpfs, which vmm can pin for blob resources; the zone's /tmp
+is on the zone dataset.  Zones without virtio-gpu are unchanged.
+---
+ src/brand/bhyve/config.xml |  2 +-
+ src/brand/bhyve/init       |  8 +++++++
+ src/brand/bhyve/support    | 48 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 57 insertions(+), 1 deletion(-)
+
+diff --git a/src/brand/bhyve/config.xml b/src/brand/bhyve/config.xml
+index bddeebe8..66602201 100644
+--- a/src/brand/bhyve/config.xml
++++ b/src/brand/bhyve/config.xml
+@@ -29,7 +29,7 @@
+ 
+ 	<install>/usr/lib/brand/bhyve/createzone -z %z -R %R</install>
+ 	<installopts />
+-	<boot />
++	<boot>/usr/lib/brand/bhyve/support boot %z %R</boot>
+ 	<sysboot />
+ 	<halt />
+ 	<shutdown>/usr/lib/brand/bhyve/support shutdown %z</shutdown>
+diff --git a/src/brand/bhyve/init b/src/brand/bhyve/init
+index 8758d0c4..247f215d 100755
+--- a/src/brand/bhyve/init
++++ b/src/brand/bhyve/init
+@@ -14,6 +14,7 @@
+ # }}}
+ 
+ # Copyright 2020 OmniOS Community Edition (OmniOSce) Association.
++# Copyright 2026 isoriano1968
+ 
+ import logging, os, subprocess, sys, time, re, getopt, shutil
+ import xml.etree.ElementTree as etree
+@@ -428,6 +429,13 @@ logging.info('{0}'.format(' '.join(args)))
+ if testmode:
+     sys.exit(0)
+ 
++# virtio-gpu: the renderer's shared memory goes to the tmpfs that the brand's
++# boot callback mounts for it (see support); vmm pins only tmpfs files.
++vgpu_shm = '/var/run/vgpu'
++if 'XDG_RUNTIME_DIR' not in os.environ and os.path.isdir(vgpu_shm):
++    os.environ['XDG_RUNTIME_DIR'] = vgpu_shm
++    logging.info('XDG_RUNTIME_DIR={0}'.format(vgpu_shm))
++
+ if os.path.exists('/dev/vmm/{0}'.format(name)):
+     logging.info('Destroying old bhyve instance')
+     subprocess.run(['/usr/sbin/bhyvectl', '--vm={0}'.format(name), '--destroy'])
+diff --git a/src/brand/bhyve/support b/src/brand/bhyve/support
+index 6d64c6bb..9338b49b 100755
+--- a/src/brand/bhyve/support
++++ b/src/brand/bhyve/support
+@@ -10,6 +10,7 @@
+ # http://www.illumos.org/license/CDDL.
+ 
+ # Copyright 2020 OmniOS Community Edition (OmniOSce) Association.
++# Copyright 2026 isoriano1968
+ 
+ . /usr/lib/brand/bhyve/vars.ksh
+ . /usr/lib/brand/bhyve/firewall.ksh
+@@ -28,6 +29,50 @@ bhyve_shutdown()
+ 	log "bhyve shutdown done"
+ }
+ 
++#
++# A zone whose bhyve has a virtio-gpu device runs the host's OpenGL and
++# Vulkan stack (virglrenderer: libEGL, libgbm, Mesa, libvulkan).  /usr and
++# /lib are already there; two things are not:
++#
++# - The OpenGL vendor links.  /usr/lib/GL/<isa>/libEGL.so.1, libGL.so.1, ...
++#   point into /var/run/opengl, which svc:/application/opengl/ogl-select
++#   fills at host boot.  The zone has its own /var/run (platform.xml), so the
++#   host's directory is shown there read-only.
++# - A tmpfs for the renderer's shared memory (XDG_RUNTIME_DIR, see init).
++#   virglrenderer makes its shared memory files there, and vmm can pin only
++#   tmpfs files for blob resources; the zone's /tmp is on the zone dataset.
++#
++# This runs as the brand's boot callback: after the zone's own mounts
++# (/var/run) and before its init (bhyve) starts.  zoneadmd unmounts both
++# with the zone's other file systems when the zone halts.
++#
++VGPU_SHM=/var/run/vgpu
++VGPU_SHM_SIZE=1g
++
++vgpu_setup()
++{
++	typeset root="$ZONEPATH/root"
++
++	grep -q 'virtio-gpu' "/etc/zones/$ZONENAME.xml" || return 0
++
++	if [ -d /var/run/opengl ]; then
++		mkdir -p "$root/var/run/opengl" || \
++		    fatal "Could not create %s" "$root/var/run/opengl"
++		/usr/sbin/mount -F lofs -o ro,nodevices,nosetuid \
++		    /var/run/opengl "$root/var/run/opengl" || \
++		    fatal "Could not mount /var/run/opengl"
++		log "virtio-gpu: host /var/run/opengl mounted read-only"
++	fi
++
++	mkdir -m 0700 -p "$root$VGPU_SHM" || \
++	    fatal "Could not create %s" "$root$VGPU_SHM"
++	/usr/sbin/mount -F tmpfs \
++	    -o size=$VGPU_SHM_SIZE,mode=0700,nodevices,nosetuid \
++	    swap "$root$VGPU_SHM" || \
++	    fatal "Could not mount a tmpfs on %s" "$VGPU_SHM"
++	log "virtio-gpu: tmpfs (%s) on %s" $VGPU_SHM_SIZE $VGPU_SHM
++}
++
+ cmd="${1:?cmd}"
+ ZONENAME="${2:?zonename}"
+ ZONEPATH=
+@@ -44,6 +89,9 @@ case $cmd in
+     shutdown)
+ 	bhyve_shutdown 60
+ 	;;
++    boot)
++	vgpu_setup
++	;;
+     prestate)
+ 	case $1:$2 in
+ 	    *:$ZONE_STATE_CMD_READY)
+-- 
+2.56.1
+

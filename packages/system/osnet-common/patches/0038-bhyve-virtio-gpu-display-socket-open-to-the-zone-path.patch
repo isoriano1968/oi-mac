@@ -1,0 +1,36 @@
+From cd7b6ccf4f69a90acc05355dcf9e3b819fa41e91 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:23:41 +0100
+Subject: [PATCH] bhyve: virtio-gpu display socket open to the zone path
+
+The display socket was created with the default umask, root-owned and
+not writable by others: the bhyve-viewer helper (profile "bhyve Viewer")
+could not connect, as writing a root-owned object needs all privileges.
+The socket is now 0666; access control is the zone path (0700, root).
+---
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 7493bea7..2763d9be 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -2724,7 +2724,15 @@ vtgpu_disp_init(struct pci_vtgpu_softc *sc, struct pci_devinst *pi)
+ 		return (-1);
+ 	}
+ 	(void) unlink(sc->vg_disp_path);
++	/*
++	 * Anyone who reaches the socket may connect: in a bhyve zone the way
++	 * in is the zone path (0700, root), which only the bhyve-viewer
++	 * helper passes, with the "bhyve Viewer" profile.  A root-owned
++	 * socket that is not writable by others would need all privileges
++	 * to connect to.
++	 */
+ 	if (bind(fd, (struct sockaddr *)&sa, sizeof (sa)) != 0 ||
++	    chmod(sc->vg_disp_path, 0666) != 0 ||
+ 	    listen(fd, 1) != 0) {
+ 		EPRINTLN("virtio-gpu: display=unix:%s: %s", sc->vg_disp_path,
+ 		    strerror(errno));
+-- 
+2.56.1
+

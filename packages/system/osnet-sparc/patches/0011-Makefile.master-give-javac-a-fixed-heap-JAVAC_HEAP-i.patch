@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 18:44:01 +0100
+Subject: [PATCH] Makefile.master: give javac a fixed heap (JAVAC_HEAP); its
+ default initial heap grows with the build host memory and exhausts the swap
+ reservation of a parallel build
+
+(cherry picked from commit 80f9b0b74a34b4a0b66c1c11d310b0d2922c8547)
+---
+ usr/src/Makefile.master                  | 4 +++-
+ usr/src/lib/libslp/javalib/Makefile.conf | 2 +-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/usr/src/Makefile.master b/usr/src/Makefile.master
+index 7616e13fb5..79b95592f1 100644
+--- a/usr/src/Makefile.master
++++ b/usr/src/Makefile.master
+@@ -176,6 +176,8 @@ CPP=		/usr/lib/cpp
+ SH=		/usr/bin/sh
+ ANSI_CPP=	$(GNUC_ROOT)/bin/cpp
+ JAVAC=		$(JAVA_ROOT)/bin/javac
++# a fixed heap: the JVM default grows with the build host's memory
++JAVAC_HEAP=	-J-Xms64m -J-Xmx1g
+ JAVADOC=	$(JAVA_ROOT)/bin/javadoc
+ JAR=		$(JAVA_ROOT)/bin/jar
+ CTFCONVERT=	$(ONBLD_TOOLS)/bin/$(MACH)/ctfconvert
+@@ -715,7 +717,7 @@ COMPILE.b=	$(ELFWRAP) $(ELFWRAP_FLAGS$(CLASS))
+ COMPILE64.b=	$(ELFWRAP) $(ELFWRAP_FLAGS$(CLASS))
+ 
+ CLASSPATH=	.
+-COMPILE.java=	$(JAVAC) $(JAVAFLAGS) -classpath $(CLASSPATH)
++COMPILE.java=	$(JAVAC) $(JAVAC_HEAP) $(JAVAFLAGS) -classpath $(CLASSPATH)
+ 
+ #
+ # Link time macros
+diff --git a/usr/src/lib/libslp/javalib/Makefile.conf b/usr/src/lib/libslp/javalib/Makefile.conf
+index a34afab69c..4e6808b98a 100644
+--- a/usr/src/lib/libslp/javalib/Makefile.conf
++++ b/usr/src/lib/libslp/javalib/Makefile.conf
+@@ -59,7 +59,7 @@ JFLAGS= -O -d $(CLASSES) -sourcepath $(SLPCLASSPATH)
+ JFLAGS += -source 7 -target 7 -Xlint:-options
+ 
+ # The default make rule for Java files
+-COMPILE.java=$(JAVAC) $(JFLAGS)
++COMPILE.java=$(JAVAC) $(JAVAC_HEAP) $(JFLAGS)
+ 
+ $(CLASSES)/$(PKGPATH)/%.class:	$(SLPJAVASRC)/$(PKGPATH)/%.java
+ 				$(COMPILE.java) $<

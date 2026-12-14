@@ -1,0 +1,29 @@
+From d6f265ce1709d05eef73aca2e1db7626bf4489b9 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:10:11 +0100
+Subject: [PATCH] build: no build host paths in kernel objects
+
+Makefile.master maps the build host's paths away from CFLAGS
+(BUILD_PATH_MAP, patch 0013), but the kernel is compiled with
+Makefile.uts's own CFLAGS_uts.  Kernel objects mostly see relative
+paths, except headers included by absolute path: vmm and ppt kept
+usr/src/compat/bhyve/dev/pci/pcivar.h with the build host's home
+directory in an assertion's __FILE__.
+---
+ usr/src/uts/Makefile.uts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/usr/src/uts/Makefile.uts b/usr/src/uts/Makefile.uts
+index b8e5dc62..c88b6221 100644
+--- a/usr/src/uts/Makefile.uts
++++ b/usr/src/uts/Makefile.uts
+@@ -210,6 +210,9 @@ CFLAGS_uts		+= $(CSOURCEDEBUGFLAGS)
+ CFLAGS_uts		+= $(CUSERFLAGS)
+ CFLAGS_uts		+= $(CFLAGS_uts_$(MACH))
+ CFLAGS_uts		+= -_gcc=-fno-asynchronous-unwind-tables
++# No build host paths in kernel objects either (__FILE__ of headers that
++# are included by absolute path, such as vmm's usr/src/compat/bhyve).
++CFLAGS_uts		+= $(BUILD_PATH_MAP)
+ 
+ ASFLAGS_uts=		$(CFLAGS_uts)
+ 

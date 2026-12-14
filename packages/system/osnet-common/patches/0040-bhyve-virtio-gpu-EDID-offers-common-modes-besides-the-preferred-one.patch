@@ -1,0 +1,184 @@
+From 4b0bc52349d6b1dc84a543ca44a4fa3d4d8e14f5 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:49:44 +0100
+Subject: [PATCH 1/2] bhyve: virtio-gpu EDID offers common modes besides the
+ preferred one
+
+The EDID had only the preferred mode (w x h) and 640x480, 800x600 and
+1024x768, so a guest could not pick any other size in its display
+settings.  It now also has the common 16:9, 16:10 and 5:4 modes as
+standard timings (1280x720 to 1920x1200) and 3840x2160 and 2560x1600
+(or 2560x1440) as detailed timings, as far as the console limits allow.
+---
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c | 130 +++++++++++++++-------
+ 1 file changed, 90 insertions(+), 40 deletions(-)
+
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 6f762269..59874c41 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -511,18 +511,78 @@ vtgpu_to_argb(uint32_t format, const uint8_t *p)
+ }
+ 
+ /*
+- * EDID 1.4 base block with the preferred mode as the first detailed timing
+- * (CVT reduced blanking at 60 Hz) and a monitor name.
++ * A detailed timing descriptor for w x h at 60 Hz, CVT reduced blanking.
+  */
+ static void
+-vtgpu_edid(uint8_t *e, uint32_t w, uint32_t h)
++vtgpu_edid_dtd(uint8_t *d, uint32_t w, uint32_t h)
+ {
+ 	const uint32_t hblank = 160, hfront = 48, hsync = 32;
+ 	const uint32_t vfront = 3, vsync = 6, vback_min = 6;
+-	const char name[] = "bhyve vgpu";
+ 	uint32_t vblank, vtotal, pclk, wmm, hmm;
++
++	/*
++	 * Vertical blanking: at least 460 us, at least front porch, sync and
++	 * the minimum back porch.  Line time is 1 / (60 * vtotal).
++	 */
++	vblank = (460 * 60 * h + (1000000 - 460 * 60) - 1) /
++	    (1000000 - 460 * 60) + 1;
++	vblank = MAX(vblank, vfront + vsync + vback_min);
++	vtotal = h + vblank;
++	pclk = (uint32_t)(((uint64_t)(w + hblank) * vtotal * 60 + 9999) /
++	    10000);	/* 10 kHz units */
++	wmm = w * 254 / (VTGPU_EDID_DPI * 10);
++	hmm = h * 254 / (VTGPU_EDID_DPI * 10);
++
++	d[0] = pclk & 0xff;
++	d[1] = (pclk >> 8) & 0xff;
++	d[2] = w & 0xff;
++	d[3] = hblank & 0xff;
++	d[4] = ((w >> 8) & 0xf) << 4 | ((hblank >> 8) & 0xf);
++	d[5] = h & 0xff;
++	d[6] = vblank & 0xff;
++	d[7] = ((h >> 8) & 0xf) << 4 | ((vblank >> 8) & 0xf);
++	d[8] = hfront & 0xff;
++	d[9] = hsync & 0xff;
++	d[10] = (vfront & 0xf) << 4 | (vsync & 0xf);
++	d[11] = ((hfront >> 8) & 3) << 6 | ((hsync >> 8) & 3) << 4 |
++	    ((vfront >> 4) & 3) << 2 | ((vsync >> 4) & 3);
++	d[12] = wmm & 0xff;
++	d[13] = hmm & 0xff;
++	d[14] = ((wmm >> 8) & 0xf) << 4 | ((hmm >> 8) & 0xf);
++	d[17] = 0x1a;		/* digital separate sync, +hsync -vsync */
++}
++
++/*
++ * Modes offered besides the preferred one, for the guest's own display
++ * settings: the standard timings (at most 2288 wide) and two more detailed
++ * timings for larger displays.
++ */
++static const struct {
++	uint16_t	w, h;
++	uint8_t		aspect;	/* EDID standard timing aspect code */
++} vtgpu_edid_std[8] = {
++	{ 1280, 720, 3 }, { 1280, 800, 0 }, { 1280, 1024, 2 },
++	{ 1440, 900, 0 }, { 1600, 900, 3 }, { 1680, 1050, 0 },
++	{ 1920, 1080, 3 }, { 1920, 1200, 0 },
++};
++static const struct {
++	uint16_t	w, h;
++} vtgpu_edid_big[] = {
++	{ 3840, 2160 }, { 2560, 1600 }, { 2560, 1440 },
++};
++
++/*
++ * EDID 1.4 base block: the preferred mode (w x h) is the first detailed
++ * timing, followed by the modes above that fit bhyve's console limits
++ * and a monitor name.
++ */
++static void
++vtgpu_edid(uint8_t *e, uint32_t w, uint32_t h)
++{
++	const char name[] = "bhyve vgpu";
++	uint32_t wmm, hmm;
+ 	uint8_t *d, sum;
+-	size_t i;
++	size_t i, n;
+ 
+ 	(void) memset(e, 0, 128);
+ 	e[1] = e[2] = e[3] = e[4] = e[5] = e[6] = 0xff;
+@@ -551,41 +611,35 @@ vtgpu_edid(uint8_t *e, uint32_t w, uint32_t h)
+ 	/* 640x480, 800x600, 1024x768 at 60 Hz */
+ 	e[35] = 0x21;
+ 	e[36] = 0x08;
+-	for (i = 38; i < 54; i++)
+-		e[i] = 0x01;
+ 
+-	/*
+-	 * Vertical blanking: at least 460 us, at least front porch, sync and
+-	 * the minimum back porch.  Line time is 1 / (60 * vtotal).
+-	 */
+-	vblank = (460 * 60 * h + (1000000 - 460 * 60) - 1) /
+-	    (1000000 - 460 * 60) + 1;
+-	vblank = MAX(vblank, vfront + vsync + vback_min);
+-	vtotal = h + vblank;
+-	pclk = (uint32_t)(((uint64_t)(w + hblank) * vtotal * 60 + 9999) /
+-	    10000);	/* 10 kHz units */
++	/* Standard timings at 60 Hz; unused slots are 0x0101. */
++	for (i = 0; i < 8; i++) {
++		d = &e[38 + 2 * i];
++		if (vtgpu_edid_std[i].w <= GC_COLS_MAX &&
++		    vtgpu_edid_std[i].h <= GC_ROWS_MAX) {
++			d[0] = (uint8_t)(vtgpu_edid_std[i].w / 8 - 31);
++			d[1] = (uint8_t)(vtgpu_edid_std[i].aspect << 6);
++		} else {
++			d[0] = d[1] = 0x01;
++		}
++	}
+ 
+-	d = &e[54];
+-	d[0] = pclk & 0xff;
+-	d[1] = (pclk >> 8) & 0xff;
+-	d[2] = w & 0xff;
+-	d[3] = hblank & 0xff;
+-	d[4] = ((w >> 8) & 0xf) << 4 | ((hblank >> 8) & 0xf);
+-	d[5] = h & 0xff;
+-	d[6] = vblank & 0xff;
+-	d[7] = ((h >> 8) & 0xf) << 4 | ((vblank >> 8) & 0xf);
+-	d[8] = hfront & 0xff;
+-	d[9] = hsync & 0xff;
+-	d[10] = (vfront & 0xf) << 4 | (vsync & 0xf);
+-	d[11] = ((hfront >> 8) & 3) << 6 | ((hsync >> 8) & 3) << 4 |
+-	    ((vfront >> 4) & 3) << 2 | ((vsync >> 4) & 3);
+-	d[12] = wmm & 0xff;
+-	d[13] = hmm & 0xff;
+-	d[14] = ((wmm >> 8) & 0xf) << 4 | ((hmm >> 8) & 0xf);
+-	d[17] = 0x1a;		/* digital separate sync, +hsync -vsync */
++	vtgpu_edid_dtd(&e[54], w, h);
++
++	/* Two more detailed timings, or dummy descriptors. */
++	for (i = 0, n = 0; i < nitems(vtgpu_edid_big) && n < 2; i++) {
++		if (vtgpu_edid_big[i].w > GC_COLS_MAX ||
++		    vtgpu_edid_big[i].h > GC_ROWS_MAX ||
++		    (vtgpu_edid_big[i].w == w && vtgpu_edid_big[i].h == h))
++			continue;
++		vtgpu_edid_dtd(&e[72 + 18 * n++], vtgpu_edid_big[i].w,
++		    vtgpu_edid_big[i].h);
++	}
++	for (; n < 2; n++)
++		e[72 + 18 * n + 3] = 0x10;
+ 
+ 	/* Monitor name */
+-	d = &e[72];
++	d = &e[108];
+ 	d[3] = 0xfc;
+ 	for (i = 0; i < 13; i++) {
+ 		if (i < sizeof (name) - 1)
+@@ -596,10 +650,6 @@ vtgpu_edid(uint8_t *e, uint32_t w, uint32_t h)
+ 			d[5 + i] = ' ';
+ 	}
+ 
+-	/* Dummy descriptors */
+-	e[90 + 3] = 0x10;
+-	e[108 + 3] = 0x10;
+-
+ 	for (sum = 0, i = 0; i < 127; i++)
+ 		sum += e[i];
+ 	e[127] = (uint8_t)(0x100 - sum);
+-- 
+2.56.1
+

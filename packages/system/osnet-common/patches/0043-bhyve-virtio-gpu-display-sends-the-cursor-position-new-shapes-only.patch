@@ -1,0 +1,257 @@
+From 8b1ba32a1022159e22b216c4ca4a045d098ec82d Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:40:47 +0100
+Subject: [PATCH] bhyve: virtio-gpu display sends the cursor position, new
+ shapes only
+
+A viewer that captures the host pointer for the relative virtio mouse
+hides the host cursor, and the guest cursor (a cursor plane, not in the
+scanout) was not seen at all.  Viewers that say VGD_CAP_CURSOR_POS now
+get VGD_CURSOR_POS with the hot spot position after each shape and move,
+and draw the cursor themselves while they have the pointer, as QEMU does.
+
+Linux sends UPDATE_CURSOR for each new framebuffer of the cursor plane,
+so for most moves, and guests hide and show the cursor often.  The
+pixels now go to the viewer only for a new shape; the same shape shown
+again goes without them to a viewer with VGD_CAP_CURSOR_POS (visible
+with width and height 0).  Older viewers get what they got before.
+
+illumos queues only about 16 KB on a UNIX stream socket, whatever
+SO_SNDBUF says, so one cursor image nearly fills it.  Cursor messages
+no longer drop a viewer whose socket is full for a moment: they are
+skipped (a failed send writes nothing) and the cursor is sent again,
+with its pixels, once there is room.
+---
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c     | 101 +++++++++++++++++-
+ usr/src/cmd/bhyve/common/virtio_gpu_display.h |  19 ++++
+ 2 files changed, 118 insertions(+), 2 deletions(-)
+
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 55b8f3ff..6270c8c4 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -408,6 +408,14 @@ struct pci_vtgpu_softc {
+ 	int			vg_disp_fd;	/* the viewer; -1: none */
+ 	uint32_t		vg_disp_caps;	/* VGD_CAP_* of the viewer */
+ 	uint32_t		vg_disp_conn;	/* connection number */
++	uint32_t		vg_disp_cur_conn; /* the cursor last sent: */
++	bool			vg_disp_cur_shown; /* last message: visible */
++	bool			vg_disp_cur_retry; /* not sent: socket full */
++	bool			vg_disp_try;	/* a full socket skips it */
++	bool			vg_disp_skipped; /* ... and it was skipped */
++	struct vgd_cursor	vg_disp_cur;	/* last shape */
++	uint32_t		vg_disp_cur_argb[VTGPU_CURSOR_DIM *
++	    VTGPU_CURSOR_DIM];
+ 	bool			vg_disp_hello;	/* worker: send the state */
+ 	bool			vg_disp_ready;	/* hello answered */
+ 	bool			vg_disp_gone;	/* worker: viewer went away */
+@@ -433,6 +441,9 @@ static void vtgpu_disp_scanout(struct pci_vtgpu_softc *, uint32_t);
+ static void vtgpu_disp_frame(struct pci_vtgpu_softc *, uint32_t, int32_t,
+     int32_t, int32_t, int32_t);
+ static void vtgpu_disp_cursor(struct pci_vtgpu_softc *);
++static void vtgpu_disp_try_send(struct pci_vtgpu_softc *, uint32_t,
++    const void *, size_t, const void *, size_t);
++static void vtgpu_disp_cursor_pos(struct pci_vtgpu_softc *);
+ static void vtgpu_disp_buffer_gone(struct pci_vtgpu_softc *,
+     const struct vtgpu_resource *);
+ 
+@@ -2065,6 +2076,8 @@ vtgpu_cursor_cmd(struct pci_vtgpu_softc *sc, const void *req, size_t len)
+ 	if (uc->hdr.type == VIRTIO_GPU_CMD_UPDATE_CURSOR ||
+ 	    c->vc_visible != was_visible)
+ 		vtgpu_disp_cursor(sc);
++	if (c->vc_visible)
++		vtgpu_disp_cursor_pos(sc);
+ 
+ 	/* Redraw where the cursor was and where it is now. */
+ 	if (was_visible && old_head < sc->vg_heads) {
+@@ -2268,6 +2281,10 @@ vtgpu_disp_sendv(struct pci_vtgpu_softc *sc, uint32_t type, const void *p1,
+ 		(void) memcpy(CMSG_DATA(cm), fds, sizeof (int) * nfds);
+ 	}
+ 	n = sendmsg(sc->vg_disp_fd, &msg, MSG_NOSIGNAL);
++	if (n < 0 && errno == EAGAIN && sc->vg_disp_try) {
++		sc->vg_disp_skipped = true;
++		return;
++	}
+ 	if (n < 0 || (size_t)n != total) {
+ 		vtgpu_disp_drop(sc, n < 0 && errno == EAGAIN ?
+ 		    "does not read its socket, dropped" :
+@@ -2598,10 +2615,78 @@ vtgpu_disp_cursor(struct pci_vtgpu_softc *sc)
+ 			(void) memcpy(&pix[y * c->vc_w],
+ 			    &c->vc_argb[y * VTGPU_CURSOR_DIM], c->vc_w * 4);
+ 	}
+-	vtgpu_disp_send(sc, VGD_CURSOR, &vc, sizeof (vc), pix, plen, -1);
++	/*
++	 * Guests send UPDATE_CURSOR for moves too (Linux does for each new
++	 * framebuffer of the cursor plane), and hide and show the cursor
++	 * often: the viewer gets the pixels only of a new shape.  The same
++	 * shape shown again goes without them to a viewer that keeps it
++	 * (VGD_CAP_CURSOR_POS); the position comes with VGD_CURSOR_POS.
++	 */
++	if (sc->vg_disp_cur_conn == sc->vg_disp_conn) {
++		bool same = vc.visible &&
++		    memcmp(&vc, &sc->vg_disp_cur, sizeof (vc)) == 0 &&
++		    memcmp(pix, sc->vg_disp_cur_argb, plen) == 0;
++
++		if ((!vc.visible && !sc->vg_disp_cur_shown) ||
++		    (same && sc->vg_disp_cur_shown)) {
++			free(pix);
++			return;
++		}
++		if (same && (sc->vg_disp_caps & VGD_CAP_CURSOR_POS) != 0) {
++			free(pix);
++			pix = NULL;
++			plen = 0;
++			vc.width = vc.height = 0;
++		}
++	} else {
++		sc->vg_disp_cur_conn = sc->vg_disp_conn;
++		(void) memset(&sc->vg_disp_cur, 0, sizeof (sc->vg_disp_cur));
++	}
++	sc->vg_disp_cur_shown = vc.visible != 0;
++	if (plen > 0) {
++		sc->vg_disp_cur = vc;
++		(void) memcpy(sc->vg_disp_cur_argb, pix, plen);
++	}
++	vtgpu_disp_try_send(sc, VGD_CURSOR, &vc, sizeof (vc), pix, plen);
+ 	free(pix);
+ }
+ 
++/*
++ * Cursor messages can wait: when the viewer's socket is full (it is busy for
++ * a moment; illumos queues only about 16 KB on a UNIX socket, whatever
++ * SO_SNDBUF says), the cursor is sent again, with its pixels, once there is
++ * room, rather than the viewer being dropped.  A failed send writes nothing.
++ */
++static void
++vtgpu_disp_try_send(struct pci_vtgpu_softc *sc, uint32_t type, const void *p1,
++    size_t l1, const void *p2, size_t l2)
++{
++	sc->vg_disp_try = true;
++	sc->vg_disp_skipped = false;
++	vtgpu_disp_send(sc, type, p1, l1, p2, l2, -1);
++	sc->vg_disp_try = false;
++	if (sc->vg_disp_skipped) {
++		sc->vg_disp_cur_conn = 0;
++		sc->vg_disp_cur_retry = true;
++	}
++}
++
++/* The guest's cursor position, for viewers that draw the cursor. */
++static void
++vtgpu_disp_cursor_pos(struct pci_vtgpu_softc *sc)
++{
++	const struct vtgpu_cursor *c = &sc->vg_cursor;
++	struct vgd_cursor_pos vp;
++
++	if (!vtgpu_disp_on(sc) ||
++	    (sc->vg_disp_caps & VGD_CAP_CURSOR_POS) == 0)
++		return;
++	vp.head = c->vc_scanout;
++	vp.x = c->vc_x;
++	vp.y = c->vc_y;
++	vtgpu_disp_try_send(sc, VGD_CURSOR_POS, &vp, sizeof (vp), NULL, 0);
++}
++
+ /* A resource the viewer may hold goes away. */
+ static void
+ vtgpu_disp_buffer_gone(struct pci_vtgpu_softc *sc,
+@@ -2629,6 +2714,7 @@ vtgpu_disp_work(struct pci_vtgpu_softc *sc)
+ 		sc->vg_disp_gone = false;
+ 		sc->vg_disp_hello = false;
+ 		sc->vg_disp_ready = false;
++		sc->vg_disp_cur_retry = false;
+ 		sc->vg_disp_frames = 0;
+ 		/* The console image shows the dma-buf heads again. */
+ 		for (i = 0; i < sc->vg_heads; i++) {
+@@ -2667,6 +2753,8 @@ vtgpu_disp_work(struct pci_vtgpu_softc *sc)
+ 			vtgpu_disp_scanout(sc, i);
+ 		}
+ 		vtgpu_disp_cursor(sc);
++		if (sc->vg_cursor.vc_visible)
++			vtgpu_disp_cursor_pos(sc);
+ 		PRINTLN("virtio-gpu: viewer connected%s",
+ 		    (sc->vg_disp_caps & VGD_CAP_DMABUF) ? " (dma-buf)" : "");
+ 	}
+@@ -3122,7 +3210,8 @@ vtgpu_thread(void *arg)
+ 			struct timespec ts;
+ 			bool fences = !STAILQ_EMPTY(&sc->vg_fences);
+ 
+-			if (!fences && sc->vg_disp_frames == 0) {
++			if (!fences && sc->vg_disp_frames == 0 &&
++			    !sc->vg_disp_cur_retry) {
+ 				pthread_cond_wait(&sc->vg_cond, &sc->vg_mtx);
+ 				continue;
+ 			}
+@@ -3144,6 +3233,8 @@ vtgpu_thread(void *arg)
+ 				continue;
+ 			if (fences)
+ 				sc->vg_vr->poll();
++			if (sc->vg_disp_cur_retry)
++				sc->vg_pending = true;
+ 			if (sc->vg_disp_frames > 0) {
+ 				const struct timespec *d =
+ 				    &sc->vg_disp_deadline;
+@@ -3169,6 +3260,12 @@ vtgpu_thread(void *arg)
+ 		sc->vg_pending = false;
+ 		vtgpu_process_queue(sc, &sc->vg_queues[VTGPU_CTRLQ]);
+ 		vtgpu_process_queue(sc, &sc->vg_queues[VTGPU_CURSORQ]);
++		if (sc->vg_disp_cur_retry) {
++			sc->vg_disp_cur_retry = false;
++			vtgpu_disp_cursor(sc);
++			if (sc->vg_cursor.vc_visible)
++				vtgpu_disp_cursor_pos(sc);
++		}
+ 		if (sc->vg_vr != NULL)
+ 			sc->vg_vr->poll();
+ 	}
+diff --git a/usr/src/cmd/bhyve/common/virtio_gpu_display.h b/usr/src/cmd/bhyve/common/virtio_gpu_display.h
+index 143d7f28..330b5969 100644
+--- a/usr/src/cmd/bhyve/common/virtio_gpu_display.h
++++ b/usr/src/cmd/bhyve/common/virtio_gpu_display.h
+@@ -87,10 +87,12 @@ struct vgd_hdr {
+ #define	VGD_FRAME		66	/* struct vgd_frame */
+ #define	VGD_CURSOR		67	/* struct vgd_cursor + pixels */
+ #define	VGD_BUFFER_GONE		68	/* struct vgd_buffer */
++#define	VGD_CURSOR_POS		69	/* struct vgd_cursor_pos */
+ 
+ /* vgd_hello.caps */
+ #define	VGD_CAP_DMABUF		0x1	/* the viewer imports dma-bufs */
+ #define	VGD_CAP_DMABUF_PLANES	0x2	/* ... of several planes, vgd_planes */
++#define	VGD_CAP_CURSOR_POS	0x4	/* the viewer takes VGD_CURSOR_POS */
+ 
+ struct vgd_hello {
+ 	uint32_t	version;
+@@ -156,6 +158,11 @@ struct vgd_frame {
+ };
+ 
+ /* Premultiplied 0xAARRGGBB, w x h, follow when visible. */
++/*
++ * The guest's cursor shape (premultiplied ARGB, width * height words) or,
++ * with visible 0, no cursor.  To a viewer with VGD_CAP_CURSOR_POS, visible
++ * 1 with width and height 0 shows the last shape again (no pixels follow).
++ */
+ struct vgd_cursor {
+ 	uint32_t	head;
+ 	uint32_t	visible;
+@@ -163,6 +170,18 @@ struct vgd_cursor {
+ 	uint32_t	width, height;
+ };
+ 
++/*
++ * Where the guest has its cursor (VIRTIO_GPU_CMD_MOVE_CURSOR): the hot spot,
++ * in pixels of the head's picture.  Sent to viewers with VGD_CAP_CURSOR_POS
++ * after each VGD_CURSOR and each move; a viewer that shows the guest's
++ * cursor itself (while it has captured the host pointer, so the host shows
++ * none) draws it there.
++ */
++struct vgd_cursor_pos {
++	uint32_t	head;
++	int32_t		x, y;
++};
++
+ /*
+  * A key: a scan code of set 1 (XT), 0x80 set for keys with the E0 prefix,
+  * as in the QEMU extended key event of RFB.  The guest's layout turns it
+-- 
+2.56.1
+

@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 09:06:44 +0100
+Subject: [PATCH] NNNNN xhci never warm resets a USB 3 root port stuck in
+ SS.Inactive
+
+A USB 3 root port that found a link partner but could not train the
+link sits in SS.Inactive (or Compliance Mode, or has Cold Attach
+Status set) with CCS clear.  Only a warm port reset leaves that state
+(xHCI 1.2 4.19.1.2, USB 3.2 7.5.2) and USBA never asks for one, so the
+device never shows up.  Seen on the right-hand Titan Ridge xHCI of the
+MacBook Pro 16,1: PORTSC 0x2c0 on port 3 with an SSD plugged in.
+
+The root hub port scan now schedules a warm reset (timeout(9F),
+100 ms, so that a disconnect can reach RxDetect first) for such ports,
+at most 3 per port until the link comes up or the partner goes away.
+The resulting WRC/PRC/CSC change goes to USBA as a normal connect.
+As Linux hub_port_warm_reset_required() / port_event().
+---
+ usr/src/uts/common/io/usb/hcd/xhci/xhci.c     |   3 +
+ usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c | 138 ++++++++++++++++++
+ usr/src/uts/common/sys/usb/hcd/xhci/xhci.h    |  20 +++
+ usr/src/uts/common/sys/usb/hcd/xhci/xhcireg.h |   4 +
+ 4 files changed, 165 insertions(+)
+
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci.c
+index e91d8a43..047c2396 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci.c
+@@ -2017,6 +2017,9 @@ xhci_cleanup(xhci_t *xhcip)
+ 			return (ret);
+ 	}
+ 
++	if (xhcip->xhci_seq & XHCI_ATTACH_SYNCH)
++		xhci_root_hub_warm_reset_stop(xhcip);
++
+ 	if (xhcip->xhci_seq & XHCI_ATTACH_USBA) {
+ 		xhci_hcd_fini(xhcip);
+ 	}
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c
+index ba3a8f56..97b8878a 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c
+@@ -607,6 +607,121 @@ xhci_root_hub_ctrl_req(xhci_t *xhcip, usba_pipe_handle_data_t *ph,
+ 	return (USB_SUCCESS);
+ }
+ 
++/*
++ * A USB 3 root port with no connected device whose link is in SS.Inactive or
++ * Compliance Mode, or that reports Cold Attach Status, found a link partner
++ * but could not train the link.  Only a warm port reset leaves those states
++ * (xHCI 1.2 / 4.19.1.2, USB 3.2 / 7.5.2); USBA's hub driver never asks for
++ * one, so the device would stay invisible.  This happens on the USB 3 ports
++ * of Intel Thunderbolt controllers when the firmware connected the port to
++ * the xHCI before the controller was reset.  The Linux hub driver does the
++ * same (hub_port_warm_reset_required(), "do warm reset, port only").
++ *
++ * A port with CCS set belongs to USBA (it knows a device there), and a port
++ * that is being reset is left alone.  All ones (controller gone) has CCS set.
++ */
++static boolean_t
++xhci_root_hub_warm_reset_required(uint32_t reg)
++{
++	uint_t pls = XHCI_PS_PLS_GET(reg);
++
++	if ((reg & (XHCI_PS_CCS | XHCI_PS_PR | XHCI_PS_WPR)) != 0)
++		return (B_FALSE);
++	if ((reg & XHCI_PS_PP) == 0)
++		return (B_FALSE);
++
++	return (pls == XHCI_PS_PLS_INACTIVE || pls == XHCI_PS_PLS_COMPLIANCE ||
++	    (reg & XHCI_PS_CAS) != 0);
++}
++
++/*
++ * timeout(9F) handler: warm reset the root ports that still need it.  The
++ * reset ends with WRC and PRC set (and CSC when a device is there), so the
++ * port status change event that follows hands the port to USBA as a normal
++ * connect.
++ */
++static void
++xhci_root_hub_warm_reset(void *arg)
++{
++	xhci_t *xhcip = arg;
++	uint_t i;
++
++	mutex_enter(&xhcip->xhci_lock);
++	xhcip->xhci_warm_tid = 0;
++	if (xhcip->xhci_warm_stop || (xhcip->xhci_state & XHCI_S_DEAD) != 0) {
++		mutex_exit(&xhcip->xhci_lock);
++		return;
++	}
++
++	for (i = 1; i <= xhcip->xhci_caps.xcap_max_ports &&
++	    i <= XHCI_MAX_ROOT_PORTS; i++) {
++		uint32_t reg;
++		uint_t pls;
++
++		reg = xhci_get32(xhcip, XHCI_R_OPER, XHCI_PORTSC(i));
++		if (xhci_check_regs_acc(xhcip) != DDI_FM_OK ||
++		    xhci_reg_gone(xhcip, reg)) {
++			break;
++		}
++
++		pls = XHCI_PS_PLS_GET(reg);
++		if (!xhci_root_hub_warm_reset_required(reg)) {
++			if ((reg & XHCI_PS_CCS) != 0 ||
++			    pls == XHCI_PS_PLS_U0 ||
++			    pls == XHCI_PS_PLS_RXDETECT)
++				xhcip->xhci_warm_tries[i] = 0;
++			continue;
++		}
++
++		if (xhcip->xhci_warm_tries[i] > XHCI_WARM_RESET_TRIES)
++			continue;
++		if (xhcip->xhci_warm_tries[i] == XHCI_WARM_RESET_TRIES) {
++			xhci_log(xhcip, "!port %u: USB 3 link still not "
++			    "trained after %d warm resets (PORTSC 0x%x), "
++			    "giving up until the link changes", i,
++			    XHCI_WARM_RESET_TRIES, reg);
++			xhcip->xhci_warm_tries[i]++;
++			continue;
++		}
++
++		xhcip->xhci_warm_tries[i]++;
++		xhci_log(xhcip, "!port %u: USB 3 link in %s (PORTSC 0x%x), "
++		    "warm port reset %u", i,
++		    pls == XHCI_PS_PLS_INACTIVE ? "SS.Inactive" :
++		    pls == XHCI_PS_PLS_COMPLIANCE ? "Compliance Mode" :
++		    "cold attach", reg, xhcip->xhci_warm_tries[i]);
++
++		/*
++		 * Keep the RW bits, write zero to the RW1C change bits and to
++		 * the other reset and strobe bits.
++		 */
++		reg &= ~XHCI_PS_CLEAR;
++		reg |= XHCI_PS_WPR;
++		xhci_put32(xhcip, XHCI_R_OPER, XHCI_PORTSC(i), reg);
++		if (xhci_check_regs_acc(xhcip) != DDI_FM_OK) {
++			xhci_error(xhcip, "failed to write port status "
++			    "register for port %u: encountered fatal FM error",
++			    i);
++			ddi_fm_service_impact(xhcip->xhci_dip,
++			    DDI_SERVICE_DEGRADED);
++			break;
++		}
++	}
++	mutex_exit(&xhcip->xhci_lock);
++}
++
++static void
++xhci_root_hub_warm_reset_schedule(xhci_t *xhcip)
++{
++	mutex_enter(&xhcip->xhci_lock);
++	if (!xhcip->xhci_warm_stop && xhcip->xhci_warm_tid == 0 &&
++	    (xhcip->xhci_state & XHCI_S_DEAD) == 0) {
++		xhcip->xhci_warm_tid = timeout(xhci_root_hub_warm_reset, xhcip,
++		    drv_usectohz(XHCI_WARM_RESET_DELAY_US));
++	}
++	mutex_exit(&xhcip->xhci_lock);
++}
++
+ /*
+  * This function is invoked whenever the root HUBs interrupt endpoint is opened
+  * or we receive an port change event notification from the hardware on the
+@@ -624,6 +739,7 @@ xhci_root_hub_psc_callback(xhci_t *xhcip)
+ 	mblk_t *mp;
+ 	uint32_t mask;
+ 	unsigned i;
++	boolean_t warm = B_FALSE;
+ 
+ 	mask = 0;
+ 	for (i = 0; i <= xhcip->xhci_caps.xcap_max_ports; i++) {
+@@ -634,6 +750,8 @@ xhci_root_hub_psc_callback(xhci_t *xhcip)
+ 			return;
+ 		if ((reg & XHCI_HUB_INTR_CHANGE_MASK) != 0)
+ 			mask |= 1UL << i;
++		if (i > 0 && xhci_root_hub_warm_reset_required(reg))
++			warm = B_TRUE;
+ 	}
+ 
+ 	if (xhci_check_regs_acc(xhcip) != DDI_FM_OK) {
+@@ -642,6 +760,8 @@ xhci_root_hub_psc_callback(xhci_t *xhcip)
+ 		xhci_fm_runtime_reset(xhcip);
+ 		return;
+ 	}
++	if (warm)
++		xhci_root_hub_warm_reset_schedule(xhcip);
+ 	if (mask == 0)
+ 		return;
+ 
+@@ -754,6 +874,24 @@ xhci_root_hub_fini(xhci_t *xhcip)
+ 	return (DDI_SUCCESS);
+ }
+ 
++/*
++ * Called on detach (and on a failed attach) before the registers go away: no
++ * warm reset may be scheduled or run after this returns.
++ */
++void
++xhci_root_hub_warm_reset_stop(xhci_t *xhcip)
++{
++	timeout_id_t tid;
++
++	mutex_enter(&xhcip->xhci_lock);
++	xhcip->xhci_warm_stop = B_TRUE;
++	tid = xhcip->xhci_warm_tid;
++	xhcip->xhci_warm_tid = 0;
++	mutex_exit(&xhcip->xhci_lock);
++	if (tid != 0)
++		(void) untimeout(tid);
++}
++
+ static int
+ xhci_root_hub_fill_hub_desc(xhci_t *xhcip)
+ {
+diff --git a/usr/src/uts/common/sys/usb/hcd/xhci/xhci.h b/usr/src/uts/common/sys/usb/hcd/xhci/xhci.h
+index e3c6ee85..eaf76112 100644
+--- a/usr/src/uts/common/sys/usb/hcd/xhci/xhci.h
++++ b/usr/src/uts/common/sys/usb/hcd/xhci/xhci.h
+@@ -215,6 +215,19 @@ extern "C" {
+  */
+ #define	XHCI_TICK_TIMEOUT_US	(MICROSEC)
+ 
++/*
++ * A USB 3 root port whose link failed to train sits in SS.Inactive (or
++ * Compliance Mode, or with Cold Attach Status set) and only a warm port reset
++ * brings it back; see xhci_root_hub_warm_reset().  A disconnect passes through
++ * SS.Inactive too, and the port's own disconnect detect timer (12 ms) takes it
++ * to RxDetect, so we look again after XHCI_WARM_RESET_DELAY_US before acting.
++ * At most XHCI_WARM_RESET_TRIES warm resets per port until the link comes up
++ * or the port finds no partner.
++ */
++#define	XHCI_WARM_RESET_DELAY_US	(100 * (MICROSEC / MILLISEC))
++#define	XHCI_WARM_RESET_TRIES		3
++#define	XHCI_MAX_ROOT_PORTS		255
++
+ /*
+  * Set of bits that we need one of to indicate that this port has something
+  * interesting on it.
+@@ -719,6 +732,12 @@ typedef struct xhci {
+ 	kcondvar_t		xhci_statecv;
+ 	xhci_state_flags_t	xhci_state;
+ 	xhci_usba_t		xhci_usba;
++	/*
++	 * Warm resets of USB 3 root ports, protected by xhci_lock.
++	 */
++	timeout_id_t		xhci_warm_tid;
++	boolean_t		xhci_warm_stop;
++	uint8_t			xhci_warm_tries[XHCI_MAX_ROOT_PORTS + 1];
+ } xhci_t;
+ 
+ /*
+@@ -967,6 +986,7 @@ extern int xhci_root_hub_fini(xhci_t *);
+ extern int xhci_root_hub_ctrl_req(xhci_t *, usba_pipe_handle_data_t *,
+     usb_ctrl_req_t *);
+ extern void xhci_root_hub_psc_callback(xhci_t *);
++extern void xhci_root_hub_warm_reset_stop(xhci_t *);
+ extern int xhci_root_hub_intr_root_enable(xhci_t *, usba_pipe_handle_data_t *,
+     usb_intr_req_t *);
+ extern void xhci_root_hub_intr_root_disable(xhci_t *);
+diff --git a/usr/src/uts/common/sys/usb/hcd/xhci/xhcireg.h b/usr/src/uts/common/sys/usb/hcd/xhci/xhcireg.h
+index e8d2b44a..d97a82a0 100644
+--- a/usr/src/uts/common/sys/usb/hcd/xhci/xhcireg.h
++++ b/usr/src/uts/common/sys/usb/hcd/xhci/xhcireg.h
+@@ -164,6 +164,10 @@ extern "C" {
+ #define	XHCI_PS_PR	0x00000010	/* RW - port reset */
+ #define	XHCI_PS_PLS_GET(x)	(((x) >> 5) & 0xF) /* RW - port link state */
+ #define	XHCI_PS_PLS_SET(x)	(((x) & 0xF) << 5) /* RW - port link state */
++#define	XHCI_PS_PLS_U0		0x0	/* link up */
++#define	XHCI_PS_PLS_RXDETECT	0x5	/* looking for a link partner */
++#define	XHCI_PS_PLS_INACTIVE	0x6	/* SS.Inactive, USB 3 ports only */
++#define	XHCI_PS_PLS_COMPLIANCE	0xA	/* Compliance Mode, USB 3 ports only */
+ #define	XHCI_PS_PP	0x00000200	/* RW - port power */
+ #define	XHCI_PS_SPEED_GET(x)	(((x) >> 10) & 0xF) /* RO - port speed */
+ #define	XHCI_PS_PIC_GET(x)	(((x) >> 14) & 0x3) /* RW - port indicator */
+-- 
+2.56.1
+

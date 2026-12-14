@@ -1,0 +1,769 @@
+From 573842ef54540581206c9b2bf22597d2f9dbc061 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:49:44 +0100
+Subject: [PATCH 2/2] bhyve: virtio-gpu display gets linear copies of textures
+ without modifier
+
+virglrenderer exports a texture with the format modifier the GPU driver
+reports.  For the textures it allocates itself, radeonsi (among others)
+reports none (DRM_FORMAT_MOD_INVALID): the tiling stays in metadata the
+kernel driver keeps with the buffer.  A viewer that does not get that
+metadata samples the tiled buffer as linear, and the picture is garbage.
+
+For such textures the display now gets a copy: a GBM buffer with the
+LINEAR modifier on the renderer GPU, written on every flush by a GPU blit
+in a GL context that shares the renderer objects.  The blit also turns
+the picture top-down, so the copy is sent with VGD_SCANOUT_Y0_TOP.
+EGL, GL and GBM are opened at run time like virglrenderer; without them,
+or without dma-buf import in EGL, the display falls back to shared memory
+as before.  Exports with a real modifier are sent unchanged.
+---
+ usr/src/cmd/bhyve/Makefile.com               |   1 +
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c    |  58 ++-
+ usr/src/cmd/bhyve/common/virtio_gpu_linear.c | 507 +++++++++++++++++++
+ usr/src/cmd/bhyve/common/virtio_gpu_linear.h |  65 +++
+ 4 files changed, 623 insertions(+), 8 deletions(-)
+ create mode 100644 usr/src/cmd/bhyve/common/virtio_gpu_linear.c
+ create mode 100644 usr/src/cmd/bhyve/common/virtio_gpu_linear.h
+
+diff --git a/usr/src/cmd/bhyve/Makefile.com b/usr/src/cmd/bhyve/Makefile.com
+index 6c5f8288..036ef418 100644
+--- a/usr/src/cmd/bhyve/Makefile.com
++++ b/usr/src/cmd/bhyve/Makefile.com
+@@ -76,6 +76,7 @@ COMMON_OBJS = \
+ 	usb_emul.o		\
+ 	usb_mouse.o		\
+ 	virtio.o		\
++	virtio_gpu_linear.o	\
+ 	vmgenc.o		\
+ 	bhyve_sol_glue.o
+ 
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 59874c41..1635a16f 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -152,6 +152,7 @@
+ #include "virtio.h"
+ #include "virtio_gpu.h"
+ #include "virtio_gpu_display.h"
++#include "virtio_gpu_linear.h"
+ 
+ static int pci_vtgpu_debug;
+ #define	DPRINTF(params) if (pci_vtgpu_debug) PRINTLN params
+@@ -337,6 +338,7 @@ struct vtgpu_resource {
+ 	int		vr_map_fd;	/* mapped blob: its buffer, else -1 */
+ 	uint64_t	vr_map_off;	/* mapped blob: in the region */
+ 	uint32_t	vr_vconn;	/* viewer connection that has it */
++	struct vtgpu_lin *vr_lin;	/* linear copy for the viewer */
+ };
+ 
+ struct vtgpu_scanout {
+@@ -394,6 +396,7 @@ struct pci_vtgpu_softc {
+ 	STAILQ_HEAD(, vtgpu_fence) vg_fences;
+ 
+ 	bool			vg_blob;	/* blob=on */
++	bool			vg_lin;		/* linear copies possible */
+ 	uint64_t		vg_hv_size;	/* host-visible region, BAR 4 */
+ 	uint64_t		vg_hv_addr;	/* where it decodes; 0: off */
+ 	uint32_t		vg_capsets[3];	/* by GET_CAPSET_INFO index */
+@@ -885,6 +888,8 @@ vtgpu_resource_destroy(struct pci_vtgpu_softc *sc, struct vtgpu_resource *res)
+ 
+ 	vtgpu_blob_unmap(sc, res);
+ 	vtgpu_disp_buffer_gone(sc, res);
++	vtgpu_lin_destroy(res->vr_lin);
++	res->vr_lin = NULL;
+ 
+ 	for (i = 0; i < sc->vg_heads; i++) {
+ 		if (sc->vg_scanout[i].vs_res == res) {
+@@ -918,6 +923,7 @@ vtgpu_destroy_all(struct pci_vtgpu_softc *sc)
+ 	while ((res = LIST_FIRST(&sc->vg_resources)) != NULL) {
+ 		vtgpu_blob_unmap(sc, res);
+ 		vtgpu_disp_buffer_gone(sc, res);
++		vtgpu_lin_destroy(res->vr_lin);
+ 		LIST_REMOVE(res, vr_link);
+ 		vtgpu_resource_detach(res);
+ 		free(res->vr_data);
+@@ -1442,6 +1448,8 @@ vtgpu_cmd_flush(struct pci_vtgpu_softc *sc, const void *req)
+ 		y0 = (int32_t)f->r.y - (int32_t)so->vs_rect.y;
+ 		/* The viewer reads the GPU buffer itself: no readback. */
+ 		if (so->vs_vkind == VGD_BUF_DMABUF && vtgpu_disp_on(sc)) {
++			if (res->vr_lin != NULL)
++				(void) vtgpu_lin_copy(res->vr_lin);
+ 			vtgpu_disp_frame(sc, i, x0, y0,
+ 			    x0 + (int32_t)f->r.width,
+ 			    y0 + (int32_t)f->r.height);
+@@ -2359,12 +2367,11 @@ vtgpu_disp_dmabuf(struct pci_vtgpu_softc *sc, uint32_t head,
+ 
+ 	if (sc->vg_vr == NULL || res->vr_blob ||
+ 	    (sc->vg_disp_caps & VGD_CAP_DMABUF) == 0 ||
+-	    sc->vg_vr->resource_get_info_ext == NULL ||
+-	    sc->vg_vr->get_fd_for_texture2 == NULL)
++	    sc->vg_vr->resource_get_info_ext == NULL)
+ 		return (false);
+ 	(void) memset(&info, 0, sizeof (info));
+ 	if (sc->vg_vr->resource_get_info_ext((int)res->vr_id, &info) != 0 ||
+-	    !info.has_dmabuf_export || info.base.drm_fourcc == 0)
++	    info.base.drm_fourcc == 0)
+ 		return (false);
+ 	known = (res->vr_vconn == sc->vg_disp_conn);
+ 	planes = (sc->vg_disp_caps & VGD_CAP_DMABUF_PLANES) != 0;
+@@ -2414,11 +2421,40 @@ vtgpu_disp_dmabuf(struct pci_vtgpu_softc *sc, uint32_t head,
+ 			}
+ 			nfds = pl.count;
+ 		}
++	} else if (!info.has_dmabuf_export || info.planes != 1 ||
++	    info.modifiers == VTGPU_DRM_MOD_INVALID ||
++	    sc->vg_vr->get_fd_for_texture2 == NULL) {
++		/*
++		 * No export, or one without a modifier, whose layout the
++		 * viewer cannot know: a linear copy, made on each flush.
++		 */
++		if (!sc->vg_lin || info.base.tex_id == 0)
++			return (false);
++		if (res->vr_lin == NULL) {
++			res->vr_lin = vtgpu_lin_create(info.base.tex_id,
++			    info.base.width, info.base.height,
++			    (info.base.flags &
++			    VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP) != 0);
++			if (res->vr_lin == NULL) {
++				DPRINTF(("vtgpu: resource %u: no linear copy",
++				    res->vr_id));
++				return (false);
++			}
++			known = false;
++		}
++		if (!vtgpu_lin_copy(res->vr_lin))
++			return (false);
++		vs->fourcc = VTGPU_LIN_FOURCC;
++		vs->modifier = VTGPU_LIN_MODIFIER;
++		pl.count = 1;
++		if (!known) {
++			fds[0] = vtgpu_lin_fd(res->vr_lin, &pl.stride[0],
++			    &pl.offset[0]);
++			nfds = 1;
++		}
+ 	} else {
+ 		int fd = -1, stride = 0, offset = 0;
+ 
+-		if (info.planes != 1)
+-			return (false);
+ 		if (!known && sc->vg_vr->get_fd_for_texture2(info.base.tex_id,
+ 		    &fd, &stride, &offset) != 0) {
+ 			DPRINTF(("vtgpu: resource %u: no dma-buf export",
+@@ -2451,13 +2487,16 @@ vtgpu_disp_dmabuf(struct pci_vtgpu_softc *sc, uint32_t head,
+ 	vs->stride = known ? 0 : pl.stride[0];
+ 	vs->offset = known ? 0 : pl.offset[0];
+ 	vs->buffer_id = res->vr_id;
+-	if (info.base.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP)
++	/* A linear copy is always top-down. */
++	if (res->vr_lin != NULL ||
++	    (info.base.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP))
+ 		vs->flags |= VGD_SCANOUT_Y0_TOP;
+ 	if (!known)
+ 		vs->flags |= VGD_SCANOUT_NEW_BUFFER;
+-	DPRINTF(("vtgpu: head %u: dma-buf of resource %u, fourcc 0x%x, "
++	DPRINTF(("vtgpu: head %u: dma-buf of resource %u%s, fourcc 0x%x, "
+ 	    "modifier 0x%" PRIx64 ", %u plane(s), stride %u%s%s", head,
+-	    res->vr_id, vs->fourcc, vs->modifier, pl.count, pl.stride[0],
++	    res->vr_id, res->vr_lin != NULL ? " (linear copy)" : "",
++	    vs->fourcc, vs->modifier, pl.count, pl.stride[0],
+ 	    (vs->flags & VGD_SCANOUT_Y0_TOP) ? ", y0 top" : "",
+ 	    known ? " (known)" : ""));
+ 	if (planes) {
+@@ -3048,6 +3087,9 @@ vtgpu_virgl_load(struct pci_vtgpu_softc *sc)
+ 		goto fail;
+ 	}
+ 	sc->vg_vr = vr;
++	/* For a viewer, textures without a known layout go as copies. */
++	if (sc->vg_disp_path != NULL)
++		sc->vg_lin = vtgpu_lin_init() == 0;
+ 	return (0);
+ fail:
+ 	(void) dlclose(h);
+diff --git a/usr/src/cmd/bhyve/common/virtio_gpu_linear.c b/usr/src/cmd/bhyve/common/virtio_gpu_linear.c
+new file mode 100644
+index 00000000..0671bc4c
+--- /dev/null
++++ b/usr/src/cmd/bhyve/common/virtio_gpu_linear.c
+@@ -0,0 +1,507 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 isoriano1968
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * Linear copies of renderer textures for the local display.
++ *
++ * virglrenderer exports a texture as a dma-buf with the format modifier the
++ * GPU driver reports.  For textures it allocated itself (all of them unless
++ * GBM allocation is enabled) radeonsi, among others, reports none
++ * (DRM_FORMAT_MOD_INVALID): the layout stays in metadata the kernel driver
++ * keeps with the buffer, and an importer that does not get that metadata
++ * reads a tiled buffer as linear.
++ *
++ * For such textures the display gets a copy instead: a GBM buffer with the
++ * LINEAR modifier on the renderer's device, written by a GPU blit in a GL
++ * context that shares the renderer's objects.  The blit also turns the
++ * picture top-down, so the copy always has row 0 at the top.
++ *
++ * EGL, GL and GBM are opened at run time, as virglrenderer is; bhyve does
++ * not link them.  The context of the renderer is saved and restored around
++ * each copy.
++ */
++
++#include <sys/types.h>
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "debug.h"
++#include "virtio_gpu_linear.h"
++
++#define	EGL_LIBRARY	"libEGL.so.1"
++#define	GBM_LIBRARY	"libgbm.so.1"
++#define	RENDER_NODE	"/dev/dri/renderD128"
++
++typedef void *EGLDisplay;
++typedef void *EGLContext;
++typedef void *EGLSurface;
++typedef void *EGLConfig;
++typedef void *EGLImageKHR;
++typedef void *EGLDeviceEXT;
++typedef void *EGLClientBuffer;
++typedef int32_t EGLint;
++typedef unsigned int EGLBoolean;
++typedef unsigned int EGLenum;
++typedef intptr_t EGLAttrib;
++
++#define	EGL_NONE			0x3038
++#define	EGL_EXTENSIONS			0x3055
++#define	EGL_HEIGHT			0x3056
++#define	EGL_WIDTH			0x3057
++#define	EGL_DRAW			0x3059
++#define	EGL_READ			0x305A
++#define	EGL_CONTEXT_CLIENT_TYPE		0x3097
++#define	EGL_CONTEXT_CLIENT_VERSION	0x3098	/* = MAJOR_VERSION */
++#define	EGL_OPENGL_ES_API		0x30A0
++#define	EGL_OPENGL_API			0x30A2
++#define	EGL_CONTEXT_MINOR_VERSION	0x30FB
++#define	EGL_CONTEXT_OPENGL_PROFILE_MASK	0x30FD
++#define	EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT	0x1
++#define	EGL_DEVICE_EXT			0x322C
++#define	EGL_DRM_DEVICE_FILE_EXT		0x3233
++#define	EGL_LINUX_DMA_BUF_EXT		0x3270
++#define	EGL_LINUX_DRM_FOURCC_EXT	0x3271
++#define	EGL_DMA_BUF_PLANE0_FD_EXT	0x3272
++#define	EGL_DMA_BUF_PLANE0_OFFSET_EXT	0x3273
++#define	EGL_DMA_BUF_PLANE0_PITCH_EXT	0x3274
++#define	EGL_DRM_RENDER_NODE_FILE_EXT	0x3377
++#define	EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT	0x3443
++#define	EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT	0x3444
++#define	EGL_NO_CONFIG_KHR		((EGLConfig)0)
++
++typedef unsigned int GLenum;
++typedef unsigned int GLuint;
++typedef int GLint;
++typedef int GLsizei;
++typedef unsigned int GLbitfield;
++
++#define	GL_NO_ERROR			0
++#define	GL_TEXTURE_2D			0x0DE1
++#define	GL_NEAREST			0x2600
++#define	GL_COLOR_BUFFER_BIT		0x4000
++#define	GL_READ_FRAMEBUFFER		0x8CA8
++#define	GL_DRAW_FRAMEBUFFER		0x8CA9
++#define	GL_FRAMEBUFFER_COMPLETE		0x8CD5
++#define	GL_COLOR_ATTACHMENT0		0x8CE0
++#define	GL_RENDERBUFFER			0x8D41
++
++struct gbm_device;
++struct gbm_bo;
++
++#define	GBM_BO_USE_RENDERING		(1 << 2)
++#define	GBM_BO_USE_LINEAR		(1 << 4)
++
++static struct {
++	void		*egl_lib;
++	void		*gbm_lib;
++
++	void		*(*eglGetProcAddress)(const char *);
++	EGLDisplay	(*eglGetCurrentDisplay)(void);
++	EGLContext	(*eglGetCurrentContext)(void);
++	EGLSurface	(*eglGetCurrentSurface)(EGLint);
++	EGLenum		(*eglQueryAPI)(void);
++	EGLBoolean	(*eglBindAPI)(EGLenum);
++	EGLBoolean	(*eglQueryContext)(EGLDisplay, EGLContext, EGLint,
++	    EGLint *);
++	const char	*(*eglQueryString)(EGLDisplay, EGLint);
++	EGLContext	(*eglCreateContext)(EGLDisplay, EGLConfig, EGLContext,
++	    const EGLint *);
++	EGLBoolean	(*eglMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface,
++	    EGLContext);
++	EGLImageKHR	(*eglCreateImageKHR)(EGLDisplay, EGLContext, EGLenum,
++	    EGLClientBuffer, const EGLint *);
++	EGLBoolean	(*eglDestroyImageKHR)(EGLDisplay, EGLImageKHR);
++	EGLBoolean	(*eglQueryDisplayAttribEXT)(EGLDisplay, EGLint,
++	    EGLAttrib *);
++	const char	*(*eglQueryDeviceStringEXT)(EGLDeviceEXT, EGLint);
++
++	void	(*glGenFramebuffers)(GLsizei, GLuint *);
++	void	(*glDeleteFramebuffers)(GLsizei, const GLuint *);
++	void	(*glBindFramebuffer)(GLenum, GLuint);
++	void	(*glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint,
++	    GLint);
++	void	(*glFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
++	GLenum	(*glCheckFramebufferStatus)(GLenum);
++	void	(*glGenRenderbuffers)(GLsizei, GLuint *);
++	void	(*glDeleteRenderbuffers)(GLsizei, const GLuint *);
++	void	(*glBindRenderbuffer)(GLenum, GLuint);
++	void	(*glEGLImageTargetRenderbufferStorageOES)(GLenum, void *);
++	void	(*glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint,
++	    GLint, GLint, GLbitfield, GLenum);
++	void	(*glFlush)(void);
++	void	(*glFinish)(void);
++	GLenum	(*glGetError)(void);
++
++	struct gbm_device *(*gbm_create_device)(int);
++	struct gbm_bo	*(*gbm_bo_create)(struct gbm_device *, uint32_t,
++	    uint32_t, uint32_t, uint32_t);
++	void	(*gbm_bo_destroy)(struct gbm_bo *);
++	int	(*gbm_bo_get_fd)(struct gbm_bo *);
++	uint32_t (*gbm_bo_get_stride)(struct gbm_bo *);
++
++	EGLDisplay	dpy;
++	EGLenum		api;
++	EGLContext	ctx;		/* ours, sharing the renderer's */
++	bool		modifiers;	/* the import takes a modifier */
++	int		drm_fd;
++	struct gbm_device *gbm;
++	bool		ready;
++} L = { .drm_fd = -1 };
++
++struct vtgpu_lin {
++	struct gbm_bo	*bo;
++	EGLImageKHR	img;
++	GLuint		rb;
++	GLuint		fb[2];		/* read: the texture, draw: rb */
++	uint32_t	w, h;
++	bool		flip;
++};
++
++/* What was current on this thread, to give back to the renderer. */
++struct lin_saved {
++	EGLenum		api;
++	EGLDisplay	dpy;
++	EGLContext	ctx;
++	EGLSurface	draw, read;
++};
++
++static bool
++has_ext(const char *list, const char *ext)
++{
++	size_t n = strlen(ext);
++	const char *p = list;
++
++	while (p != NULL && (p = strstr(p, ext)) != NULL) {
++		if ((p == list || p[-1] == ' ') &&
++		    (p[n] == ' ' || p[n] == '\0'))
++			return (true);
++		p += n;
++	}
++	return (false);
++}
++
++static void
++lin_enter(struct lin_saved *s)
++{
++	s->api = L.eglQueryAPI();
++	(void) L.eglBindAPI(L.api);
++	s->dpy = L.eglGetCurrentDisplay();
++	s->ctx = L.eglGetCurrentContext();
++	s->draw = L.eglGetCurrentSurface(EGL_DRAW);
++	s->read = L.eglGetCurrentSurface(EGL_READ);
++	/* What the renderer drew so far reaches the GPU before the copy. */
++	if (s->ctx != NULL)
++		L.glFlush();
++	(void) L.eglMakeCurrent(L.dpy, NULL, NULL, L.ctx);
++}
++
++static void
++lin_leave(const struct lin_saved *s)
++{
++	if (s->ctx != NULL)
++		(void) L.eglMakeCurrent(s->dpy, s->draw, s->read, s->ctx);
++	else
++		(void) L.eglMakeCurrent(L.dpy, NULL, NULL, NULL);
++	(void) L.eglBindAPI(s->api);
++}
++
++int
++vtgpu_lin_init(void)
++{
++	EGLContext share;
++	EGLint type = 0, attr[8], n = 0;
++	const char *dext, *node = NULL;
++
++	/*
++	 * Usually loaded already, with virglrenderer.  Lazy, as there: GBM
++	 * and EGL drivers may carry code for GPUs that are not here.
++	 */
++	if ((L.egl_lib = dlopen(EGL_LIBRARY, RTLD_LAZY | RTLD_LOCAL)) == NULL ||
++	    (L.gbm_lib = dlopen(GBM_LIBRARY, RTLD_LAZY | RTLD_LOCAL)) == NULL) {
++		EPRINTLN("virtio-gpu: linear copies: %s", dlerror());
++		goto fail;
++	}
++#define	DL(lib, f)							\
++	if ((*(void **)&L.f = dlsym(L.lib, #f)) == NULL)		\
++		goto nosym;
++	DL(egl_lib, eglGetProcAddress);
++	DL(egl_lib, eglGetCurrentDisplay);
++	DL(egl_lib, eglGetCurrentContext);
++	DL(egl_lib, eglGetCurrentSurface);
++	DL(egl_lib, eglQueryAPI);
++	DL(egl_lib, eglBindAPI);
++	DL(egl_lib, eglQueryContext);
++	DL(egl_lib, eglQueryString);
++	DL(egl_lib, eglCreateContext);
++	DL(egl_lib, eglMakeCurrent);
++	DL(gbm_lib, gbm_create_device);
++	DL(gbm_lib, gbm_bo_create);
++	DL(gbm_lib, gbm_bo_destroy);
++	DL(gbm_lib, gbm_bo_get_fd);
++	DL(gbm_lib, gbm_bo_get_stride);
++#undef	DL
++#define	GPA(f)								\
++	if ((*(void **)&L.f = L.eglGetProcAddress(#f)) == NULL)		\
++		goto nosym;
++	GPA(eglCreateImageKHR);
++	GPA(eglDestroyImageKHR);
++	GPA(glGenFramebuffers);
++	GPA(glDeleteFramebuffers);
++	GPA(glBindFramebuffer);
++	GPA(glFramebufferTexture2D);
++	GPA(glFramebufferRenderbuffer);
++	GPA(glCheckFramebufferStatus);
++	GPA(glGenRenderbuffers);
++	GPA(glDeleteRenderbuffers);
++	GPA(glBindRenderbuffer);
++	GPA(glEGLImageTargetRenderbufferStorageOES);
++	GPA(glBlitFramebuffer);
++	GPA(glFlush);
++	GPA(glFinish);
++	GPA(glGetError);
++#undef	GPA
++	*(void **)&L.eglQueryDisplayAttribEXT =
++	    L.eglGetProcAddress("eglQueryDisplayAttribEXT");
++	*(void **)&L.eglQueryDeviceStringEXT =
++	    L.eglGetProcAddress("eglQueryDeviceStringEXT");
++
++	/* The renderer's display and context, current after its init. */
++	if (L.eglQueryAPI() != EGL_OPENGL_API &&
++	    L.eglGetCurrentContext() == NULL)
++		(void) L.eglBindAPI(EGL_OPENGL_API);
++	L.dpy = L.eglGetCurrentDisplay();
++	share = L.eglGetCurrentContext();
++	if (L.dpy == NULL || share == NULL ||
++	    !L.eglQueryContext(L.dpy, share, EGL_CONTEXT_CLIENT_TYPE, &type)) {
++		EPRINTLN("virtio-gpu: linear copies: no renderer context");
++		goto fail;
++	}
++	L.api = (EGLenum)type;
++	dext = L.eglQueryString(L.dpy, EGL_EXTENSIONS);
++	if (dext == NULL ||
++	    !has_ext(dext, "EGL_EXT_image_dma_buf_import") ||
++	    !has_ext(dext, "EGL_KHR_surfaceless_context") ||
++	    !has_ext(dext, "EGL_KHR_no_config_context")) {
++		EPRINTLN("virtio-gpu: linear copies: EGL cannot import "
++		    "dma-bufs into a surfaceless context");
++		goto fail;
++	}
++	L.modifiers = has_ext(dext, "EGL_EXT_image_dma_buf_import_modifiers");
++
++	/* The renderer's GPU, for the buffers. */
++	if (L.eglQueryDisplayAttribEXT != NULL &&
++	    L.eglQueryDeviceStringEXT != NULL) {
++		EGLAttrib dev = 0;
++
++		if (L.eglQueryDisplayAttribEXT(L.dpy, EGL_DEVICE_EXT, &dev) &&
++		    dev != 0) {
++			node = L.eglQueryDeviceStringEXT((EGLDeviceEXT)dev,
++			    EGL_DRM_RENDER_NODE_FILE_EXT);
++			if (node == NULL)
++				node = L.eglQueryDeviceStringEXT(
++				    (EGLDeviceEXT)dev, EGL_DRM_DEVICE_FILE_EXT);
++		}
++	}
++	if (node == NULL)
++		node = RENDER_NODE;
++	if ((L.drm_fd = open(node, O_RDWR | O_CLOEXEC)) < 0) {
++		EPRINTLN("virtio-gpu: linear copies: %s: %s", node,
++		    strerror(errno));
++		goto fail;
++	}
++	if ((L.gbm = L.gbm_create_device(L.drm_fd)) == NULL) {
++		EPRINTLN("virtio-gpu: linear copies: no GBM device on %s",
++		    node);
++		goto fail;
++	}
++
++	/* A context of the same API that shares the renderer's objects. */
++	if (L.api == EGL_OPENGL_ES_API) {
++		attr[n++] = EGL_CONTEXT_CLIENT_VERSION;
++		attr[n++] = 3;
++	} else {
++		attr[n++] = EGL_CONTEXT_CLIENT_VERSION;
++		attr[n++] = 3;
++		attr[n++] = EGL_CONTEXT_MINOR_VERSION;
++		attr[n++] = 2;
++		attr[n++] = EGL_CONTEXT_OPENGL_PROFILE_MASK;
++		attr[n++] = EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT;
++	}
++	attr[n] = EGL_NONE;
++	(void) L.eglBindAPI(L.api);
++	L.ctx = L.eglCreateContext(L.dpy, EGL_NO_CONFIG_KHR, share, attr);
++	if (L.ctx == NULL) {
++		EPRINTLN("virtio-gpu: linear copies: no shared GL context");
++		goto fail;
++	}
++	L.ready = true;
++	return (0);
++
++nosym:
++	EPRINTLN("virtio-gpu: linear copies: %s", dlerror() != NULL ?
++	    dlerror() : "a GL or EGL function is missing");
++fail:
++	/* A GBM device, if any, stays: it is small and bhyve goes on. */
++	L.gbm = NULL;
++	if (L.drm_fd >= 0)
++		(void) close(L.drm_fd);
++	L.drm_fd = -1;
++	return (-1);
++}
++
++struct vtgpu_lin *
++vtgpu_lin_create(uint32_t tex_id, uint32_t w, uint32_t h, bool y0_top)
++{
++	struct vtgpu_lin *l;
++	struct lin_saved s;
++	EGLint a[16];
++	int fd, n = 0;
++	bool ok = false;
++
++	if (!L.ready || (l = calloc(1, sizeof (*l))) == NULL)
++		return (NULL);
++	l->w = w;
++	l->h = h;
++	l->flip = !y0_top;
++	l->bo = L.gbm_bo_create(L.gbm, w, h, VTGPU_LIN_FOURCC,
++	    GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
++	if (l->bo == NULL) {
++		free(l);
++		return (NULL);
++	}
++	if ((fd = L.gbm_bo_get_fd(l->bo)) < 0) {
++		L.gbm_bo_destroy(l->bo);
++		free(l);
++		return (NULL);
++	}
++	a[n++] = EGL_WIDTH;
++	a[n++] = (EGLint)w;
++	a[n++] = EGL_HEIGHT;
++	a[n++] = (EGLint)h;
++	a[n++] = EGL_LINUX_DRM_FOURCC_EXT;
++	a[n++] = VTGPU_LIN_FOURCC;
++	a[n++] = EGL_DMA_BUF_PLANE0_FD_EXT;
++	a[n++] = fd;
++	a[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
++	a[n++] = 0;
++	a[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
++	a[n++] = (EGLint)L.gbm_bo_get_stride(l->bo);
++	if (L.modifiers) {
++		a[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
++		a[n++] = (EGLint)(VTGPU_LIN_MODIFIER & 0xffffffff);
++		a[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
++		a[n++] = (EGLint)(VTGPU_LIN_MODIFIER >> 32);
++	}
++	a[n] = EGL_NONE;
++
++	lin_enter(&s);
++	l->img = L.eglCreateImageKHR(L.dpy, NULL, EGL_LINUX_DMA_BUF_EXT, NULL,
++	    a);
++	(void) close(fd);
++	if (l->img != NULL) {
++		L.glGenRenderbuffers(1, &l->rb);
++		L.glBindRenderbuffer(GL_RENDERBUFFER, l->rb);
++		L.glEGLImageTargetRenderbufferStorageOES(GL_RENDERBUFFER,
++		    l->img);
++		L.glGenFramebuffers(2, l->fb);
++		L.glBindFramebuffer(GL_READ_FRAMEBUFFER, l->fb[0]);
++		L.glFramebufferTexture2D(GL_READ_FRAMEBUFFER,
++		    GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_id, 0);
++		L.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l->fb[1]);
++		L.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER,
++		    GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, l->rb);
++		ok = L.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) ==
++		    GL_FRAMEBUFFER_COMPLETE &&
++		    L.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) ==
++		    GL_FRAMEBUFFER_COMPLETE && L.glGetError() == GL_NO_ERROR;
++	}
++	lin_leave(&s);
++	if (!ok) {
++		vtgpu_lin_destroy(l);
++		return (NULL);
++	}
++	return (l);
++}
++
++bool
++vtgpu_lin_copy(struct vtgpu_lin *l)
++{
++	struct lin_saved s;
++	bool ok;
++
++	lin_enter(&s);
++	L.glBindFramebuffer(GL_READ_FRAMEBUFFER, l->fb[0]);
++	L.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l->fb[1]);
++	/* GL's row 0 of the buffer is its first row in memory: the top. */
++	if (l->flip) {
++		L.glBlitFramebuffer(0, 0, (GLint)l->w, (GLint)l->h,
++		    0, (GLint)l->h, (GLint)l->w, 0, GL_COLOR_BUFFER_BIT,
++		    GL_NEAREST);
++	} else {
++		L.glBlitFramebuffer(0, 0, (GLint)l->w, (GLint)l->h,
++		    0, 0, (GLint)l->w, (GLint)l->h, GL_COLOR_BUFFER_BIT,
++		    GL_NEAREST);
++	}
++	/* Done before the viewer reads it. */
++	L.glFinish();
++	ok = L.glGetError() == GL_NO_ERROR;
++	lin_leave(&s);
++	return (ok);
++}
++
++int
++vtgpu_lin_fd(const struct vtgpu_lin *l, uint32_t *stride, uint32_t *offset)
++{
++	*stride = L.gbm_bo_get_stride(l->bo);
++	*offset = 0;
++	return (L.gbm_bo_get_fd(l->bo));
++}
++
++void
++vtgpu_lin_destroy(struct vtgpu_lin *l)
++{
++	struct lin_saved s;
++
++	if (l == NULL)
++		return;
++	lin_enter(&s);
++	if (l->fb[0] != 0)
++		L.glDeleteFramebuffers(2, l->fb);
++	if (l->rb != 0)
++		L.glDeleteRenderbuffers(1, &l->rb);
++	if (l->img != NULL)
++		(void) L.eglDestroyImageKHR(L.dpy, l->img);
++	lin_leave(&s);
++	L.gbm_bo_destroy(l->bo);
++	free(l);
++}
+diff --git a/usr/src/cmd/bhyve/common/virtio_gpu_linear.h b/usr/src/cmd/bhyve/common/virtio_gpu_linear.h
+new file mode 100644
+index 00000000..c98c7d13
+--- /dev/null
++++ b/usr/src/cmd/bhyve/common/virtio_gpu_linear.h
+@@ -0,0 +1,65 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 isoriano1968
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * Linear copies of renderer textures for the local display (virtio-gpu
++ * display=unix:).
++ */
++
++#ifndef _VIRTIO_GPU_LINEAR_H_
++#define	_VIRTIO_GPU_LINEAR_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct vtgpu_lin;
++
++/*
++ * Call once on the thread that initialised virglrenderer, right after
++ * virgl_renderer_init(), while its context is current.  Returns 0 when
++ * linear copies are available.
++ */
++int vtgpu_lin_init(void);
++
++/*
++ * A linear buffer of w x h for texture tex_id (y0_top: the texture's row 0
++ * is the top row).  The copy is top-down XRGB8888 with modifier LINEAR.
++ * Called on the renderer's thread, as are all below.
++ */
++struct vtgpu_lin *vtgpu_lin_create(uint32_t tex_id, uint32_t w, uint32_t h,
++    bool y0_top);
++/* Copy the texture into the buffer again; false on error. */
++bool vtgpu_lin_copy(struct vtgpu_lin *);
++/* A new dma-buf fd of the buffer (the caller closes it), and its layout. */
++int vtgpu_lin_fd(const struct vtgpu_lin *, uint32_t *stride,
++    uint32_t *offset);
++void vtgpu_lin_destroy(struct vtgpu_lin *);
++
++#define	VTGPU_LIN_FOURCC	0x34325258	/* DRM_FORMAT_XRGB8888 */
++#define	VTGPU_LIN_MODIFIER	0ULL		/* DRM_FORMAT_MOD_LINEAR */
++
++#endif /* _VIRTIO_GPU_LINEAR_H_ */
+-- 
+2.56.1
+

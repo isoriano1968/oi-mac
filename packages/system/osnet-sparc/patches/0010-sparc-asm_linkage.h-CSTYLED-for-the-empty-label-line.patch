@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 18:44:01 +0100
+Subject: [PATCH] sparc asm_linkage.h: CSTYLED for the empty label lines of
+ ENTRY2 and ENTRY_NP2, as in intel/sys/asm_linkage.h
+
+(cherry picked from commit 0489588a6ed6ccf718e8acedc0ee74d8940cdf42)
+---
+ usr/src/uts/sparc/sys/asm_linkage.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/usr/src/uts/sparc/sys/asm_linkage.h b/usr/src/uts/sparc/sys/asm_linkage.h
+index 648b8bfe7a..50ae6bffca 100644
+--- a/usr/src/uts/sparc/sys/asm_linkage.h
++++ b/usr/src/uts/sparc/sys/asm_linkage.h
+@@ -173,6 +173,7 @@ x:	RTMCOUNT(x)
+ 	.global	x, y; \
+ 	.type	x, #function; \
+ 	.type	y, #function; \
++/* CSTYLED */ \
+ x:	; \
+ y:	MCOUNT(x)
+ 
+@@ -182,6 +183,7 @@ y:	MCOUNT(x)
+ 	.global	x, y; \
+ 	.type	x, #function; \
+ 	.type	y, #function; \
++/* CSTYLED */ \
+ x:	; \
+ y:
+ 

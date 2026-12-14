@@ -1,0 +1,22 @@
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright 2026 isoriano1968
+#
+
+# OI's x86-only publish transforms (ifeq ($(MACH), i386) in oi-userland
+# components/openindiana/illumos-gate/Makefile at OI_USERLAND_REV, target
+# publish.transforms), after oi-publish.p5m.
+
+# Settings for tagged pointers (the file comes from the overlay).
+<transform set name=pkg.fmri value=pkg://[^/]*/system/kernel@.* -> \
+    emit file path=etc/system.d/reserve_bits_for_tagged_pointers group=sys mode=0644 owner=root preserve=true>

@@ -1,0 +1,3948 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 09:56:42 +0100
+Subject: [PATCH] NNNNN USB Attached SCSI: uas driver, xhci bulk streams, xhci
+ stops on a vanished controller
+
+uas(4D): a SCSA HBA driver for USB Attached SCSI devices (interface
+class 8, subclass 6, protocol 0x62; driver/usb alias
+usbif,class8.6.62, which takes precedence over scsa2usbs
+---
+ usr/src/pkg/manifests/driver-usb.p5m          |    2 +
+ usr/src/uts/common/Makefile.files             |    2 +
+ usr/src/uts/common/Makefile.rules             |    4 +
+ usr/src/uts/common/io/usb/hcd/xhci/xhci.c     |   38 +
+ .../uts/common/io/usb/hcd/xhci/xhci_command.c |   12 +-
+ .../common/io/usb/hcd/xhci/xhci_endpoint.c    |  599 +++++-
+ .../uts/common/io/usb/hcd/xhci/xhci_event.c   |    2 +-
+ usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c |   12 +-
+ .../uts/common/io/usb/hcd/xhci/xhci_intr.c    |    7 +
+ .../uts/common/io/usb/hcd/xhci/xhci_polled.c  |    4 +-
+ .../uts/common/io/usb/hcd/xhci/xhci_usba.c    |  200 +-
+ usr/src/uts/common/io/usb/scsa2usb/scsa2usb.c |   33 +-
+ usr/src/uts/common/io/usb/uas/uas.c           | 1745 +++++++++++++++++
+ usr/src/uts/common/io/usb/usba/usba.c         |   74 +-
+ .../uts/common/io/usb/usba/usbai_pipe_mgmt.c  |   13 +-
+ usr/src/uts/common/io/usb/usba/usbai_req.c    |  236 ++-
+ usr/src/uts/common/sys/usb/hcd/xhci/xhci.h    |   71 +-
+ .../uts/common/sys/usb/scsa2usb/scsa2usb.h    |    8 +
+ usr/src/uts/common/sys/usb/usba/hcdi.h        |   28 +-
+ usr/src/uts/common/sys/usb/usba/usba_types.h  |    6 +
+ .../uts/common/sys/usb/usba/usbai_private.h   |   39 +
+ usr/src/uts/common/sys/usb/usbai.h            |    1 +
+ usr/src/uts/intel/Makefile.intel              |    1 +
+ usr/src/uts/intel/uas/Makefile                |   41 +
+ 24 files changed, 3102 insertions(+), 76 deletions(-)
+ create mode 100644 usr/src/uts/common/io/usb/uas/uas.c
+ create mode 100644 usr/src/uts/intel/uas/Makefile
+
+diff --git a/usr/src/pkg/manifests/driver-usb.p5m b/usr/src/pkg/manifests/driver-usb.p5m
+index 52553f1c..c5cc8640 100644
+--- a/usr/src/pkg/manifests/driver-usb.p5m
++++ b/usr/src/pkg/manifests/driver-usb.p5m
+@@ -51,6 +51,7 @@ file path=kernel/drv/$(ARCH64)/hid group=sys
+ file path=kernel/drv/$(ARCH64)/hubd group=sys
+ file path=kernel/drv/$(ARCH64)/ohci group=sys
+ file path=kernel/drv/$(ARCH64)/scsa2usb group=sys
++file path=kernel/drv/$(ARCH64)/uas group=sys
+ file path=kernel/drv/$(ARCH64)/uhci group=sys
+ file path=kernel/drv/$(ARCH64)/usb_ac group=sys
+ file path=kernel/drv/$(ARCH64)/usb_as group=sys
+@@ -258,6 +259,7 @@ driver name=ohci perms="* 0644 root sys" alias=pciclass,0c0310
+ driver name=scsa2usb \
+     alias=usb584,222 \
+     alias=usbif,class8
++driver name=uas alias=usbif,class8.6.62
+ driver name=uhci perms="* 0644 root sys" alias=pciclass,0c0300
+ driver name=usb_ac perms="* 0600 root sys" alias=usbif,class1.1
+ driver name=usb_as perms="* 0600 root sys" alias=usbif,class1.2
+diff --git a/usr/src/uts/common/Makefile.files b/usr/src/uts/common/Makefile.files
+index 8a2b3a55..0dd4e0e6 100644
+--- a/usr/src/uts/common/Makefile.files
++++ b/usr/src/uts/common/Makefile.files
+@@ -1821,6 +1821,8 @@ USB_IA_OBJS += usb_ia.o
+ 
+ SCSA2USB_OBJS += scsa2usb.o usb_ms_bulkonly.o usb_ms_cbi.o
+ 
++UAS_OBJS += uas.o
++
+ CCID_OBJS += ccid.o atr.o
+ 
+ IPF_OBJS += ip_fil_solaris.o fil.o solaris.o ip_state.o ip_frag.o ip_nat.o \
+diff --git a/usr/src/uts/common/Makefile.rules b/usr/src/uts/common/Makefile.rules
+index 99deee52..e184139d 100644
+--- a/usr/src/uts/common/Makefile.rules
++++ b/usr/src/uts/common/Makefile.rules
+@@ -1370,6 +1370,10 @@ $(OBJS_DIR)/%.o:		$(UTSBASE)/common/io/usb/scsa2usb/%.c
+ 	$(COMPILE.c) -o $@ $<
+ 	$(CTFCONVERT_O)
+ 
++$(OBJS_DIR)/%.o:		$(UTSBASE)/common/io/usb/uas/%.c
++	$(COMPILE.c) -o $@ $<
++	$(CTFCONVERT_O)
++
+ $(OBJS_DIR)/%.o:		$(UTSBASE)/common/io/usb/usb_mid/%.c
+ 	$(COMPILE.c) -o $@ $<
+ 	$(CTFCONVERT_O)
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci.c
+index 350f3036..e91d8a43 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci.c
+@@ -1847,6 +1847,44 @@ out:
+ 	}
+ }
+ 
++/*
++ * A register that reads as all ones means the controller is no longer there:
++ * no valid xHCI register (USBSTS, PORTSC, ...) can have all its bits set,
++ * as each has reserved bits that read as zero. This is how a powered-off or
++ * hot-removed PCIe function answers when no error is reported to FMA (no
++ * AER), as with the xHCI of Intel Thunderbolt controllers. Mark the
++ * controller gone, once, so that the root hub and USBA stop polling it in a
++ * loop. This follows Linux's xhci_hc_died(). Returns B_TRUE if gone.
++ */
++boolean_t
++xhci_reg_gone(xhci_t *xhcip, uint32_t val)
++{
++	boolean_t locked = B_FALSE;
++
++	if (val != PCI_EINVAL32)
++		return (B_FALSE);
++
++	if (mutex_owned(&xhcip->xhci_lock)) {
++		locked = B_TRUE;
++	} else {
++		mutex_enter(&xhcip->xhci_lock);
++	}
++
++	if ((xhcip->xhci_state & XHCI_S_GONE) == 0) {
++		xhcip->xhci_state |= XHCI_S_GONE;
++		ddi_fm_service_impact(xhcip->xhci_dip, DDI_SERVICE_LOST);
++		xhci_error(xhcip, "controller registers read as all ones: the "
++		    "host controller is no longer responding (powered off or "
++		    "removed), stopping service");
++	}
++
++	if (!locked) {
++		mutex_exit(&xhcip->xhci_lock);
++	}
++
++	return (B_TRUE);
++}
++
+ static int
+ xhci_ioctl_portsc(xhci_t *xhcip, intptr_t arg)
+ {
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci_command.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci_command.c
+index df05c7ad..796d119b 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci_command.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci_command.c
+@@ -781,7 +781,7 @@ done:
+ 
+ int
+ xhci_command_set_tr_dequeue(xhci_t *xhcip, xhci_device_t *xd,
+-    xhci_endpoint_t *xep)
++    xhci_endpoint_t *xep, uint_t sid)
+ {
+ 	uint64_t pa;
+ 	int ret, code;
+@@ -794,11 +794,17 @@ xhci_command_set_tr_dequeue(xhci_t *xhcip, xhci_device_t *xd,
+ 
+ 	xhci_command_init(&co);
+ 
+-	xrp = &xep->xep_ring;
++	/*
++	 * For an endpoint with streams the command names the stream and the
++	 * pointer carries the Stream Context Type (xHCI 1.2 / 6.4.3.9).
++	 */
++	xrp = xhci_endpoint_xfer_ring(xep, sid);
+ 	pa = xhci_dma_pa(&xrp->xr_dma) + sizeof (xhci_trb_t) * xrp->xr_tail;
+ 	pa |= xrp->xr_cycle;
++	if (sid != 0)
++		pa |= XHCI_STRCTX_SET_SCT(XHCI_STRCTX_SCT_PRIMARY_RING);
+ 	co.xco_req.trb_addr = LE_64(pa);
+-	co.xco_req.trb_status = LE_32(0);
++	co.xco_req.trb_status = LE_32(XHCI_TRB_SET_STREAM(sid));
+ 	co.xco_req.trb_flags = LE_32(XHCI_CMD_SET_TR_DEQ |
+ 	    XHCI_TRB_SET_SLOT(xd->xd_slot) |
+ 	    XHCI_TRB_SET_EP(xep->xep_num + 1));
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci_endpoint.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci_endpoint.c
+index 80099322..d6970da1 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci_endpoint.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci_endpoint.c
+@@ -80,6 +80,76 @@ xhci_endpoint_pipe_to_epid(usba_pipe_handle_data_t *ph)
+ 	return (ep);
+ }
+ 
++/*
++ * The transfer ring and the list of outstanding transfers for a stream of an
++ * endpoint. Stream 0 means the endpoint's own ring, used when it has no
++ * streams.
++ */
++xhci_ring_t *
++xhci_endpoint_xfer_ring(xhci_endpoint_t *xep, uint_t sid)
++{
++	if (sid == 0) {
++		VERIFY0(xep->xep_nstreams);
++		return (&xep->xep_ring);
++	}
++	VERIFY3U(sid, <=, xep->xep_nstreams);
++	return (&xep->xep_streams[sid].xs_ring);
++}
++
++list_t *
++xhci_endpoint_xfer_list(xhci_endpoint_t *xep, uint_t sid)
++{
++	if (sid == 0) {
++		VERIFY0(xep->xep_nstreams);
++		return (&xep->xep_transfers);
++	}
++	VERIFY3U(sid, <=, xep->xep_nstreams);
++	return (&xep->xep_streams[sid].xs_transfers);
++}
++
++boolean_t
++xhci_endpoint_has_transfers(xhci_endpoint_t *xep)
++{
++	uint_t sid;
++
++	if (!list_is_empty(&xep->xep_transfers))
++		return (B_TRUE);
++	for (sid = 1; sid <= xep->xep_nstreams; sid++) {
++		if (!list_is_empty(&xep->xep_streams[sid].xs_transfers))
++			return (B_TRUE);
++	}
++	return (B_FALSE);
++}
++
++/*
++ * Release the stream rings and the stream context array. The controller must
++ * no longer reference them: the endpoint was reconfigured without streams, or
++ * it was dropped, or its slot was disabled.
++ */
++static void
++xhci_endpoint_streams_release(xhci_endpoint_t *xep, uint_t nstreams)
++{
++	uint_t sid;
++
++	if (xep->xep_streams == NULL)
++		return;
++
++	for (sid = 1; sid <= nstreams; sid++) {
++		xhci_stream_t *xs = &xep->xep_streams[sid];
++
++		VERIFY(list_is_empty(&xs->xs_transfers));
++		list_destroy(&xs->xs_transfers);
++		xhci_ring_free(&xs->xs_ring);
++	}
++	kmem_free(xep->xep_streams, sizeof (xhci_stream_t) * (nstreams + 1));
++	xep->xep_streams = NULL;
++
++	if (xep->xep_sctx_len != 0) {
++		xhci_dma_free(&xep->xep_sctx);
++		xep->xep_sctx_len = 0;
++	}
++}
++
+ void
+ xhci_endpoint_timeout_cancel(xhci_t *xhcip, xhci_endpoint_t *xep)
+ {
+@@ -109,7 +179,7 @@ xhci_endpoint_close(xhci_t *xhcip, xhci_endpoint_t *xep)
+ {
+ 	VERIFY(MUTEX_HELD(&xhcip->xhci_lock));
+ 	VERIFY3U(xep->xep_num, !=, XHCI_DEFAULT_ENDPOINT);
+-	VERIFY(list_is_empty(&xep->xep_transfers));
++	VERIFY(!xhci_endpoint_has_transfers(xep));
+ 
+ 	VERIFY(xep->xep_pipe != NULL);
+ 	xep->xep_pipe = NULL;
+@@ -192,6 +262,8 @@ xhci_endpoint_fini(xhci_device_t *xd, int endpoint)
+ 		VERIFY(!(xep->xep_state & XHCI_ENDPOINT_OPEN));
+ 	}
+ 
++	xhci_endpoint_streams_release(xep, xep->xep_nstreams);
++	xep->xep_nstreams = 0;
+ 	xhci_ring_free(&xep->xep_ring);
+ 	cv_destroy(&xep->xep_state_cv);
+ 	list_destroy(&xep->xep_transfers);
+@@ -542,6 +614,51 @@ xhci_endpoint_avg_trb(xhci_t *xhcip, usb_ep_descr_t *ep, int mps)
+ 	/* LINTED: E_FUNC_NO_RET_VAL */
+ }
+ 
++/*
++ * Write an endpoint input context from its parameters. With sctx_len zero the
++ * endpoint uses its own transfer ring; otherwise it uses the linear Primary
++ * Stream Context Array of sctx_len entries (a power of two, at least 4) in
++ * xep_sctx, see xHCI 1.2 / 6.2.3 (MaxPStreams, LSA, TR Dequeue Pointer).
++ */
++static void
++xhci_endpoint_write_context(xhci_t *xhcip, xhci_endpoint_context_t *ectx,
++    xhci_endpoint_t *xep, const xhci_endpoint_params_t *xepp, uint_t sctx_len)
++{
++	uint64_t deq;
++
++	bzero(ectx, sizeof (xhci_endpoint_context_t));
++
++	ectx->xec_info = LE_32(XHCI_EPCTX_SET_MULT(xepp->xepp_mult) |
++	    XHCI_EPCTX_SET_IVAL(xepp->xepp_ival));
++	if (xhcip->xhci_caps.xcap_flags2 & XCAP2_LEC) {
++		ectx->xec_info |=
++		    LE_32(XHCI_EPCTX_SET_MAX_ESIT_HI(xepp->xepp_max_esit));
++	}
++
++	ectx->xec_info2 = LE_32(XHCI_EPCTX_SET_CERR(xepp->xepp_cerr) |
++	    XHCI_EPCTX_SET_EPTYPE(xepp->xepp_eptype) |
++	    XHCI_EPCTX_SET_MAXB(xepp->xepp_burst) |
++	    XHCI_EPCTX_SET_MPS(xepp->xepp_mps));
++
++	if (sctx_len == 0) {
++		deq = xhci_dma_pa(&xep->xep_ring.xr_dma) + sizeof (xhci_trb_t) *
++		    xep->xep_ring.xr_tail;
++		ectx->xec_dequeue = LE_64(deq | xep->xep_ring.xr_cycle);
++	} else {
++		/*
++		 * The array has 2^(MaxPStreams + 1) entries.
++		 */
++		ectx->xec_info |= LE_32(
++		    XHCI_EPCTX_SET_MAXP_STREAMS(ddi_fls(sctx_len) - 2) |
++		    XHCI_EPCTX_SET_LSA(1));
++		ectx->xec_dequeue = LE_64(xhci_dma_pa(&xep->xep_sctx));
++	}
++
++	ectx->xec_txinfo = LE_32(
++	    XHCI_EPCTX_MAX_ESIT_PAYLOAD(xepp->xepp_max_esit) |
++	    XHCI_EPCTX_AVG_TRB_LEN(xepp->xepp_avgtrb));
++}
++
+ /*
+  * Set up the input context for this endpoint.  If this endpoint is already
+  * open, just confirm that the current parameters and the originally programmed
+@@ -553,7 +670,6 @@ xhci_endpoint_setup_context(xhci_t *xhcip, xhci_device_t *xd,
+ {
+ 	xhci_endpoint_params_t new_xepp;
+ 	xhci_endpoint_context_t *ectx;
+-	uint64_t deq;
+ 	int ret;
+ 
+ 	/*
+@@ -670,27 +786,7 @@ xhci_endpoint_setup_context(xhci_t *xhcip, xhci_device_t *xd,
+ 		return (EINVAL);
+ 	}
+ 
+-	bzero(ectx, sizeof (xhci_endpoint_context_t));
+-
+-	ectx->xec_info = LE_32(XHCI_EPCTX_SET_MULT(new_xepp.xepp_mult) |
+-	    XHCI_EPCTX_SET_IVAL(new_xepp.xepp_ival));
+-	if (xhcip->xhci_caps.xcap_flags2 & XCAP2_LEC) {
+-		ectx->xec_info |=
+-		    LE_32(XHCI_EPCTX_SET_MAX_ESIT_HI(new_xepp.xepp_max_esit));
+-	}
+-
+-	ectx->xec_info2 = LE_32(XHCI_EPCTX_SET_CERR(new_xepp.xepp_cerr) |
+-	    XHCI_EPCTX_SET_EPTYPE(new_xepp.xepp_eptype) |
+-	    XHCI_EPCTX_SET_MAXB(new_xepp.xepp_burst) |
+-	    XHCI_EPCTX_SET_MPS(new_xepp.xepp_mps));
+-
+-	deq = xhci_dma_pa(&xep->xep_ring.xr_dma) + sizeof (xhci_trb_t) *
+-	    xep->xep_ring.xr_tail;
+-	ectx->xec_dequeue = LE_64(deq | xep->xep_ring.xr_cycle);
+-
+-	ectx->xec_txinfo = LE_32(
+-	    XHCI_EPCTX_MAX_ESIT_PAYLOAD(new_xepp.xepp_max_esit) |
+-	    XHCI_EPCTX_AVG_TRB_LEN(new_xepp.xepp_avgtrb));
++	xhci_endpoint_write_context(xhcip, ectx, xep, &new_xepp, 0);
+ 
+ 	if ((ret = xhci_input_context_sync(xhcip, xd, xep)) != 0) {
+ 		return (ret);
+@@ -801,6 +897,14 @@ xhci_endpoint_reopen(xhci_t *xhcip, xhci_device_t *xd, xhci_endpoint_t *xep,
+ 		return (EBUSY);
+ 	}
+ 
++	/*
++	 * A previous close could not take the streams away again; the
++	 * controller still uses them, so the endpoint cannot be reused.
++	 */
++	if (xep->xep_nstreams != 0) {
++		return (EBUSY);
++	}
++
+ 	VERIFY(xep->xep_state & XHCI_ENDPOINT_TEARDOWN);
+ 	xep->xep_state &= ~XHCI_ENDPOINT_TEARDOWN;
+ 
+@@ -935,13 +1039,20 @@ xhci_endpoint_quiesce(xhci_t *xhcip, xhci_device_t *xd, xhci_endpoint_t *xep)
+ 
+ int
+ xhci_endpoint_ring(xhci_t *xhcip, xhci_device_t *xd, xhci_endpoint_t *xep)
++{
++	return (xhci_endpoint_ring_stream(xhcip, xd, xep, 0));
++}
++
++int
++xhci_endpoint_ring_stream(xhci_t *xhcip, xhci_device_t *xd,
++    xhci_endpoint_t *xep, uint_t sid)
+ {
+ 	/*
+ 	 * The doorbell ID's are offset by one from the endpoint numbers that we
+-	 * keep.
++	 * keep. An endpoint with streams is rung for one stream at a time.
+ 	 */
+ 	xhci_put32(xhcip, XHCI_R_DOOR, XHCI_DOORBELL(xd->xd_slot),
+-	    xep->xep_num + 1);
++	    (xep->xep_num + 1) | XHCI_DB_SET_STREAM(sid));
+ 	if (xhci_check_regs_acc(xhcip) != DDI_FM_OK) {
+ 		xhci_error(xhcip, "failed to ring doorbell for slot %d and "
+ 		    "endpoint %u: encountered fatal FM register access error",
+@@ -951,15 +1062,54 @@ xhci_endpoint_ring(xhci_t *xhcip, xhci_device_t *xd, xhci_endpoint_t *xep)
+ 	}
+ 
+ 	DTRACE_PROBE3(xhci__doorbell__ring, xhci_t *, xhcip, uint32_t,
+-	    XHCI_DOORBELL(xd->xd_slot), uint32_t, xep->xep_num + 1);
++	    XHCI_DOORBELL(xd->xd_slot), uint32_t,
++	    (xep->xep_num + 1) | XHCI_DB_SET_STREAM(sid));
+ 
+ 	return (USB_SUCCESS);
+ }
+ 
++/*
++ * Find the timed out transfer, if any, at the head of a stream (or of the
++ * endpoint's ring when it has no streams). Every head that has time left is
++ * counted down by one tick. Returns B_FALSE when nothing is outstanding.
++ */
++static boolean_t
++xhci_endpoint_tick_expired(xhci_endpoint_t *xep, xhci_transfer_t **xtp)
++{
++	uint_t sid, first, last;
++	boolean_t busy = B_FALSE;
++
++	*xtp = NULL;
++	if (xep->xep_nstreams == 0) {
++		first = last = 0;
++	} else {
++		first = 1;
++		last = xep->xep_nstreams;
++	}
++
++	for (sid = first; sid <= last; sid++) {
++		xhci_transfer_t *xt;
++
++		xt = list_head(xhci_endpoint_xfer_list(xep, sid));
++		if (xt == NULL)
++			continue;
++		busy = B_TRUE;
++		if (xt->xt_timeout > 0) {
++			xt->xt_timeout--;
++			continue;
++		}
++		if (*xtp == NULL)
++			*xtp = xt;
++	}
++
++	return (busy);
++}
++
+ static void
+ xhci_endpoint_tick(void *arg)
+ {
+ 	int ret;
++	uint_t sid;
+ 	xhci_transfer_t *xt;
+ 	xhci_endpoint_t *xep = arg;
+ 	xhci_device_t *xd = xep->xep_xd;
+@@ -996,20 +1146,37 @@ xhci_endpoint_tick(void *arg)
+ 	 * we have exceeded the timeout. If we have, then we have some work to
+ 	 * do.
+ 	 */
+-	xt = list_head(&xep->xep_transfers);
+-	if (xt == NULL) {
++	if (!xhci_endpoint_tick_expired(xep, &xt)) {
+ 		xep->xep_timeout = 0;
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return;
+ 	}
+ 
+-	if (xt->xt_timeout > 0) {
+-		xt->xt_timeout--;
++	if (xt == NULL) {
+ 		xep->xep_timeout = timeout(xhci_endpoint_tick, xep,
+ 		    drv_usectohz(XHCI_TICK_TIMEOUT_US));
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return;
+ 	}
++	sid = xt->xt_stream;
++
++	if (sid != 0) {
++		xhci_ring_t *rp = xhci_endpoint_xfer_ring(xep, sid);
++		xhci_endpoint_context_t *ec = xd->xd_endout[xep->xep_num];
++		xhci_stream_context_t *sc;
++
++		XHCI_DMA_SYNC(xd->xd_octx, DDI_DMA_SYNC_FORKERNEL);
++		XHCI_DMA_SYNC(xep->xep_sctx, DDI_DMA_SYNC_FORKERNEL);
++		sc = (xhci_stream_context_t *)xep->xep_sctx.xdb_va;
++		xhci_log(xhcip, "!stream %u of endpoint %u (slot %d, port %d) "
++		    "timed out: endpoint state %u, ring head %u tail %u pa "
++		    "0x%llx, stream context 0x%llx", sid, xep->xep_num,
++		    xd->xd_slot, xd->xd_port,
++		    XHCI_EPCTX_STATE(LE_32(ec->xec_info)),
++		    rp->xr_head, rp->xr_tail,
++		    (u_longlong_t)xhci_dma_pa(&rp->xr_dma),
++		    (u_longlong_t)LE_64(sc[sid].xstc_dequeue));
++	}
+ 
+ 	/*
+ 	 * This item has timed out. We need to stop the ring and take action.
+@@ -1036,8 +1203,8 @@ xhci_endpoint_tick(void *arg)
+ 		return;
+ 	}
+ 
+-	xhci_ring_skip_transfer(&xep->xep_ring, xt);
+-	(void) list_remove_head(&xep->xep_transfers);
++	xhci_ring_skip_transfer(xhci_endpoint_xfer_ring(xep, sid), xt);
++	(void) list_remove_head(xhci_endpoint_xfer_list(xep, sid));
+ 	mutex_exit(&xhcip->xhci_lock);
+ 
+ 	/*
+@@ -1048,11 +1215,21 @@ xhci_endpoint_tick(void *arg)
+ 	 * ring and that will succeed at this point. Based on everything we've
+ 	 * done to set things up, it'd be odd if this did fail.
+ 	 */
+-	ret = xhci_command_set_tr_dequeue(xhcip, xd, xep);
++	ret = xhci_command_set_tr_dequeue(xhcip, xd, xep, sid);
+ 	mutex_enter(&xhcip->xhci_lock);
+ 	xep->xep_state &= ~XHCI_ENDPOINT_QUIESCE;
+ 	if (ret == USB_SUCCESS) {
+ 		xep->xep_state &= ~XHCI_ENDPOINT_TIMED_OUT;
++
++		/*
++		 * Stopping the endpoint stopped all of its streams. Restart
++		 * those that still have transfers queued.
++		 */
++		for (uint_t s = 1; s <= xep->xep_nstreams; s++) {
++			if (!list_is_empty(&xep->xep_streams[s].xs_transfers))
++				(void) xhci_endpoint_ring_stream(xhcip, xd,
++				    xep, s);
++		}
+ 	} else {
+ 		xhci_error(xhcip, "failed to successfully set transfer ring "
+ 		    "dequeue pointer of timed out endpoint %u of "
+@@ -1085,7 +1262,7 @@ xhci_endpoint_schedule(xhci_t *xhcip, xhci_device_t *xd, xhci_endpoint_t *xep,
+     xhci_transfer_t *xt, boolean_t ring)
+ {
+ 	int i;
+-	xhci_ring_t *rp = &xep->xep_ring;
++	xhci_ring_t *rp;
+ 
+ 	ASSERT(MUTEX_HELD(&xhcip->xhci_lock));
+ 	ASSERT(xt->xt_ntrbs > 0);
+@@ -1094,6 +1271,15 @@ xhci_endpoint_schedule(xhci_t *xhcip, xhci_device_t *xd, xhci_endpoint_t *xep,
+ 	if ((xep->xep_state & XHCI_ENDPOINT_DONT_SCHEDULE) != 0)
+ 		return (USB_FAILURE);
+ 
++	/*
++	 * An endpoint with streams takes transfers only for a stream, one
++	 * without only for its own ring.
++	 */
++	if ((xep->xep_nstreams == 0) != (xt->xt_stream == 0) ||
++	    xt->xt_stream > xep->xep_nstreams)
++		return (USB_INVALID_REQUEST);
++	rp = xhci_endpoint_xfer_ring(xep, xt->xt_stream);
++
+ 	if (xhci_ring_trb_space(rp, xt->xt_ntrbs) == B_FALSE)
+ 		return (USB_NO_RESOURCES);
+ 
+@@ -1106,7 +1292,7 @@ xhci_endpoint_schedule(xhci_t *xhcip, xhci_device_t *xd, xhci_endpoint_t *xep,
+ 
+ 	XHCI_DMA_SYNC(rp->xr_dma, DDI_DMA_SYNC_FORDEV);
+ 	xhci_ring_trb_produce(rp, xt->xt_ntrbs);
+-	list_insert_tail(&xep->xep_transfers, xt);
++	list_insert_tail(xhci_endpoint_xfer_list(xep, xt->xt_stream), xt);
+ 
+ 	XHCI_DMA_SYNC(rp->xr_dma, DDI_DMA_SYNC_FORDEV);
+ 	if (xhci_check_dma_handle(xhcip, &rp->xr_dma) != DDI_FM_OK) {
+@@ -1129,7 +1315,52 @@ xhci_endpoint_schedule(xhci_t *xhcip, xhci_device_t *xd, xhci_endpoint_t *xep,
+ 	if (ring == B_FALSE)
+ 		return (USB_SUCCESS);
+ 
+-	return (xhci_endpoint_ring(xhcip, xd, xep));
++	return (xhci_endpoint_ring_stream(xhcip, xd, xep, xt->xt_stream));
++}
++
++/*
++ * A transfer event of an endpoint with streams does not name the stream.
++ * Within a stream transfers complete in order, so the event belongs to the
++ * transfer at the head of one of the streams: for event data its address is
++ * the transfer itself, otherwise it is the PA of one of its TRBs.
++ */
++static xhci_transfer_t *
++xhci_endpoint_determine_stream_transfer(xhci_endpoint_t *xep, xhci_trb_t *trb,
++    uint_t *offp)
++{
++	uint_t sid, i;
++	uint64_t addr = LE_64(trb->trb_addr);
++	boolean_t ed = XHCI_TRB_GET_ED(LE_32(trb->trb_flags)) != 0;
++
++	for (sid = 1; sid <= xep->xep_nstreams; sid++) {
++		xhci_stream_t *xs = &xep->xep_streams[sid];
++		xhci_transfer_t *xt = list_head(&xs->xs_transfers);
++
++		if (xt == NULL)
++			continue;
++
++		if (ed) {
++			if (addr != (uintptr_t)xt)
++				continue;
++			*offp = xt->xt_ntrbs - 1;
++			return (xt);
++		}
++
++		for (i = 0; i < xt->xt_ntrbs; i++) {
++			if (xt->xt_trbs_pa[i] == addr)
++				break;
++		}
++		if (i == xt->xt_ntrbs)
++			continue;
++		if (xhci_ring_trb_valid_range(&xs->xs_ring, addr,
++		    xt->xt_ntrbs) == -1)
++			continue;
++
++		*offp = i;
++		return (xt);
++	}
++
++	return (NULL);
+ }
+ 
+ xhci_transfer_t *
+@@ -1146,6 +1377,9 @@ xhci_endpoint_determine_transfer(xhci_t *xhcip, xhci_endpoint_t *xep,
+ 	ASSERT(trb != NULL);
+ 	ASSERT(MUTEX_HELD(&xhcip->xhci_lock));
+ 
++	if (xep->xep_nstreams != 0)
++		return (xhci_endpoint_determine_stream_transfer(xep, trb, offp));
++
+ 	if ((xt = list_head(&xep->xep_transfers)) == NULL)
+ 		return (NULL);
+ 
+@@ -1504,8 +1738,9 @@ out:
+ 	 * Don't use the address from the TRB here. When we're dealing with
+ 	 * event data that will be entirely wrong.
+ 	 */
+-	VERIFY(xhci_ring_trb_consumed(&xep->xep_ring, xt->xt_trbs_pa[off]));
+-	rem = list_remove_head(&xep->xep_transfers);
++	VERIFY(xhci_ring_trb_consumed(xhci_endpoint_xfer_ring(xep, xt->xt_stream),
++	    xt->xt_trbs_pa[off]));
++	rem = list_remove_head(xhci_endpoint_xfer_list(xep, xt->xt_stream));
+ 	VERIFY3P(rem, ==, xt);
+ 	mutex_exit(&xhcip->xhci_lock);
+ 
+@@ -1760,7 +1995,8 @@ xhci_endpoint_transfer_callback(xhci_t *xhcip, xhci_trb_t *trb)
+ 	if (transfer_done == B_TRUE) {
+ 		xhci_transfer_t *alt;
+ 
+-		alt = list_remove_head(&xep->xep_transfers);
++		alt = list_remove_head(xhci_endpoint_xfer_list(xep,
++		    xt->xt_stream));
+ 		VERIFY3P(alt, ==, xt);
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		if (xt->xt_usba_req == NULL) {
+@@ -1807,3 +2043,288 @@ xhci_endpoint_transfer_callback(xhci_t *xhcip, xhci_trb_t *trb)
+ 
+ 	return (ret);
+ }
++
++/*
++ * Reconfigure an endpoint with a Configure Endpoint command that drops and
++ * adds it again (xHCI 1.2 / 4.6.6), now with the given stream context array
++ * length (0: no streams, its own ring). The caller makes sure that nothing is
++ * scheduled on the endpoint and holds no locks.
++ */
++static int
++xhci_endpoint_reconfigure(xhci_t *xhcip, xhci_device_t *xd,
++    xhci_endpoint_t *xep, uint_t sctx_len)
++{
++	int ret;
++	uint_t dci = xep->xep_num + 1;
++
++	mutex_enter(&xd->xd_imtx);
++	xhci_endpoint_write_context(xhcip, xd->xd_endin[xep->xep_num], xep,
++	    &xep->xep_params, sctx_len);
++	xd->xd_input->xic_drop_flags = LE_32(XHCI_INCTX_MASK_DCI(dci));
++	xd->xd_input->xic_add_flags = LE_32(XHCI_INCTX_MASK_DCI(0) |
++	    XHCI_INCTX_MASK_DCI(dci));
++
++	if (xhci_input_context_sync(xhcip, xd, xep) != 0) {
++		mutex_exit(&xd->xd_imtx);
++		return (USB_HC_HARDWARE_ERROR);
++	}
++
++	ret = xhci_command_configure_endpoint(xhcip, xd);
++	mutex_exit(&xd->xd_imtx);
++
++	return (ret);
++}
++
++/*
++ * Give an open, idle bulk endpoint of a SuperSpeed device the streams 1 to n,
++ * n being at most want and what both the device (endpoint companion
++ * descriptor) and the controller (HCCPARAMS1 MaxPSASize) support. A UAS
++ * driver does this right after selecting the UAS alternate setting, before
++ * any transfer, so the sequence numbers of host and device both start at
++ * zero.
++ */
++int
++xhci_endpoint_alloc_streams(xhci_t *xhcip, xhci_device_t *xd,
++    xhci_endpoint_t *xep, uint_t want, uint_t *gotp)
++{
++	usba_pipe_handle_data_t *ph;
++	uint_t dev_max, hc_max, n, len, sid, e;
++	ddi_dma_attr_t attr;
++	ddi_device_acc_attr_t acc;
++	xhci_stream_t *streams;
++	xhci_stream_context_t *sctx;
++	int ret;
++
++	*gotp = 0;
++	if (want == 0)
++		return (USB_INVALID_ARGS);
++
++	mutex_enter(&xhcip->xhci_lock);
++	ph = xep->xep_pipe;
++	if (ph == NULL || !(xep->xep_state & XHCI_ENDPOINT_OPEN) ||
++	    xep->xep_type != USB_EP_ATTR_BULK ||
++	    xep->xep_nstreams != 0 || xep->xep_streams != NULL ||
++	    xhci_endpoint_has_transfers(xep) ||
++	    (xep->xep_state & XHCI_ENDPOINT_SERIALIZE) != 0) {
++		mutex_exit(&xhcip->xhci_lock);
++		return (USB_FAILURE);
++	}
++
++	if (xd->xd_usbdev->usb_port_status < USBA_SUPER_SPEED_DEV ||
++	    (ph->p_xep.uex_flags & USB_EP_XFLAGS_SS_COMP) == 0 ||
++	    (e = ph->p_xep.uex_ep_ss.bmAttributes & 0x1f) == 0 ||
++	    xhcip->xhci_caps.xcap_max_psa == 0) {
++		mutex_exit(&xhcip->xhci_lock);
++		return (USB_NOT_SUPPORTED);
++	}
++
++	dev_max = 1U << e;
++	hc_max = (1U << (xhcip->xhci_caps.xcap_max_psa + 1)) - 1;
++	n = MIN(want, MIN(dev_max, MIN(hc_max, XHCI_STREAMS_MAX - 1)));
++	for (len = XHCI_STREAMS_MIN_ARRAY; len < n + 1; len <<= 1)
++		;
++
++	/*
++	 * Keep everything else off the endpoint while we work on it.
++	 */
++	xep->xep_state |= XHCI_ENDPOINT_QUIESCE;
++	mutex_exit(&xhcip->xhci_lock);
++
++	streams = kmem_zalloc(sizeof (xhci_stream_t) * (n + 1), KM_SLEEP);
++	xep->xep_streams = streams;
++
++	xhci_dma_acc_attr(xhcip, &acc);
++	xhci_dma_dma_attr(xhcip, &attr);
++	if (xhci_dma_alloc(xhcip, &xep->xep_sctx, &attr, &acc, B_TRUE,
++	    sizeof (xhci_stream_context_t) * len, B_TRUE) == B_FALSE) {
++		ret = USB_NO_RESOURCES;
++		goto fail;
++	}
++	xep->xep_sctx_len = len;
++	sctx = (xhci_stream_context_t *)xep->xep_sctx.xdb_va;
++
++	for (sid = 1; sid <= n; sid++) {
++		xhci_stream_t *xs = &streams[sid];
++		uint64_t deq;
++
++		list_create(&xs->xs_transfers, sizeof (xhci_transfer_t),
++		    offsetof(xhci_transfer_t, xt_link));
++		if (xhci_ring_alloc(xhcip, &xs->xs_ring) != 0) {
++			ret = USB_NO_RESOURCES;
++			goto fail_rings;
++		}
++		if (xhci_ring_reset(xhcip, &xs->xs_ring) != 0) {
++			ret = USB_HC_HARDWARE_ERROR;
++			goto fail_rings;
++		}
++
++		deq = xhci_dma_pa(&xs->xs_ring.xr_dma) + sizeof (xhci_trb_t) *
++		    xs->xs_ring.xr_tail;
++		deq |= XHCI_STRCTX_SET_SCT(XHCI_STRCTX_SCT_PRIMARY_RING);
++		deq |= xs->xs_ring.xr_cycle;
++		sctx[sid].xstc_dequeue = LE_64(deq);
++	}
++
++	XHCI_DMA_SYNC(xep->xep_sctx, DDI_DMA_SYNC_FORDEV);
++	if (xhci_check_dma_handle(xhcip, &xep->xep_sctx) != DDI_FM_OK) {
++		ret = USB_HC_HARDWARE_ERROR;
++		sid = n + 1;
++		goto fail_rings;
++	}
++
++	if ((ret = xhci_endpoint_reconfigure(xhcip, xd, xep, len)) !=
++	    USB_SUCCESS) {
++		xhci_log(xhcip, "!failed to configure %u streams on endpoint "
++		    "%u of device on slot %d and port %d: %d", n, xep->xep_num,
++		    xd->xd_slot, xd->xd_port, ret);
++		sid = n + 1;
++		goto fail_rings;
++	}
++
++	mutex_enter(&xhcip->xhci_lock);
++	xep->xep_nstreams = n;
++	xep->xep_state &= ~XHCI_ENDPOINT_QUIESCE;
++	cv_broadcast(&xep->xep_state_cv);
++	mutex_exit(&xhcip->xhci_lock);
++
++	*gotp = n;
++	return (USB_SUCCESS);
++
++fail_rings:
++	/*
++	 * Streams 1 to sid - 1 are complete, sid may be partly set up.
++	 */
++	if (sid <= n) {
++		xhci_ring_free(&streams[sid].xs_ring);
++		list_destroy(&streams[sid].xs_transfers);
++	}
++	while (--sid > 0) {
++		xhci_ring_free(&streams[sid].xs_ring);
++		list_destroy(&streams[sid].xs_transfers);
++	}
++	xhci_dma_free(&xep->xep_sctx);
++	xep->xep_sctx_len = 0;
++fail:
++	kmem_free(streams, sizeof (xhci_stream_t) * (n + 1));
++	mutex_enter(&xhcip->xhci_lock);
++	xep->xep_streams = NULL;
++	xep->xep_state &= ~XHCI_ENDPOINT_QUIESCE;
++	cv_broadcast(&xep->xep_state_cv);
++	mutex_exit(&xhcip->xhci_lock);
++	return (ret);
++}
++
++/*
++ * Take the streams away from an endpoint again, so that it uses its own ring.
++ * The caller makes sure nothing is scheduled on it (the endpoint is quiesced
++ * or flushed) and holds no locks. If the controller refuses, the streams stay
++ * as they are: it may still use their memory.
++ */
++int
++xhci_endpoint_free_streams(xhci_t *xhcip, xhci_device_t *xd,
++    xhci_endpoint_t *xep)
++{
++	uint_t n;
++	int ret;
++
++	mutex_enter(&xhcip->xhci_lock);
++	n = xep->xep_nstreams;
++	if (n == 0) {
++		mutex_exit(&xhcip->xhci_lock);
++		return (USB_SUCCESS);
++	}
++	if (xhci_endpoint_has_transfers(xep)) {
++		mutex_exit(&xhcip->xhci_lock);
++		return (USB_FAILURE);
++	}
++	mutex_exit(&xhcip->xhci_lock);
++
++	if ((ret = xhci_endpoint_reconfigure(xhcip, xd, xep, 0)) !=
++	    USB_SUCCESS) {
++		xhci_error(xhcip, "failed to remove the streams of endpoint %u "
++		    "of device on slot %d and port %d: %d", xep->xep_num,
++		    xd->xd_slot, xd->xd_port, ret);
++		return (ret);
++	}
++
++	mutex_enter(&xhcip->xhci_lock);
++	xep->xep_nstreams = 0;
++	xhci_endpoint_streams_release(xep, n);
++	mutex_exit(&xhcip->xhci_lock);
++
++	return (USB_SUCCESS);
++}
++
++/*
++ * Take back the transfers queued on one stream of an endpoint, leaving the
++ * other streams alone: stop the endpoint, move that stream's dequeue pointer
++ * past them, and start the streams that still have work. The transfers are
++ * returned with USB_CR_FLUSHED. A UAS device that ends a command without its
++ * data phase leaves such a transfer behind.
++ */
++int
++xhci_endpoint_cancel_stream(xhci_t *xhcip, xhci_device_t *xd,
++    xhci_endpoint_t *xep, uint_t sid)
++{
++	list_t done;
++	xhci_transfer_t *xt;
++	int ret;
++
++	mutex_enter(&xhcip->xhci_lock);
++	if (sid == 0 || sid > xep->xep_nstreams) {
++		mutex_exit(&xhcip->xhci_lock);
++		return (USB_INVALID_ARGS);
++	}
++
++	xhci_endpoint_serialize(xhcip, xep);
++	if (list_is_empty(&xep->xep_streams[sid].xs_transfers)) {
++		mutex_exit(&xhcip->xhci_lock);
++		return (USB_SUCCESS);
++	}
++
++	xep->xep_state |= XHCI_ENDPOINT_QUIESCE;
++	if ((ret = xhci_endpoint_quiesce(xhcip, xd, xep)) != USB_SUCCESS) {
++		xep->xep_state &= ~XHCI_ENDPOINT_QUIESCE;
++		cv_broadcast(&xep->xep_state_cv);
++		mutex_exit(&xhcip->xhci_lock);
++		xhci_error(xhcip, "!failed to stop endpoint %u of device on slot "
++		    "%d and port %d to cancel stream %u: %d", xep->xep_num,
++		    xd->xd_slot, xd->xd_port, sid, ret);
++		return (ret);
++	}
++
++	list_create(&done, sizeof (xhci_transfer_t),
++	    offsetof(xhci_transfer_t, xt_link));
++	xhci_ring_skip(&xep->xep_streams[sid].xs_ring);
++	while ((xt = list_remove_head(&xep->xep_streams[sid].xs_transfers)) !=
++	    NULL)
++		list_insert_tail(&done, xt);
++	mutex_exit(&xhcip->xhci_lock);
++
++	ret = xhci_command_set_tr_dequeue(xhcip, xd, xep, sid);
++
++	mutex_enter(&xhcip->xhci_lock);
++	xep->xep_state &= ~XHCI_ENDPOINT_QUIESCE;
++	if (ret == USB_SUCCESS) {
++		/* stopping the endpoint stopped all of its streams */
++		for (uint_t s = 1; s <= xep->xep_nstreams; s++) {
++			if (!list_is_empty(&xep->xep_streams[s].xs_transfers))
++				(void) xhci_endpoint_ring_stream(xhcip, xd,
++				    xep, s);
++		}
++	} else {
++		xhci_error(xhcip, "failed to set the dequeue pointer of stream "
++		    "%u of endpoint %u of device on slot %d and port %d: %d",
++		    sid, xep->xep_num, xd->xd_slot, xd->xd_port, ret);
++	}
++	cv_broadcast(&xep->xep_state_cv);
++	mutex_exit(&xhcip->xhci_lock);
++
++	while ((xt = list_remove_head(&done)) != NULL) {
++		usba_hcdi_cb(xep->xep_pipe, xt->xt_usba_req, USB_CR_FLUSHED);
++		xhci_transfer_free(xhcip, xt);
++	}
++	list_destroy(&done);
++
++	return (ret);
++}
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci_event.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci_event.c
+index a99d285f..a83da898 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci_event.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci_event.c
+@@ -194,7 +194,7 @@ xhci_event_process(xhci_t *xhcip)
+ 	 * too far down the path.
+ 	 */
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (B_FALSE);
+ 	}
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c
+index 4e6dbede..ba3a8f56 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci_hub.c
+@@ -262,6 +262,8 @@ xhci_root_hub_handle_port_clear_feature(xhci_t *xhcip, usb_ctrl_req_t *ucrp)
+ 		xhci_fm_runtime_reset(xhcip);
+ 		return (USB_CR_HC_HARDWARE_ERR);
+ 	}
++	if (xhci_reg_gone(xhcip, reg))
++		return (USB_CR_HC_HARDWARE_ERR);
+ 
+ 	/*
+ 	 * The port status and command register has many bits that we must
+@@ -344,6 +346,8 @@ xhci_root_hub_handle_port_set_feature(xhci_t *xhcip, usb_ctrl_req_t *ucrp)
+ 		xhci_fm_runtime_reset(xhcip);
+ 		return (USB_CR_HC_HARDWARE_ERR);
+ 	}
++	if (xhci_reg_gone(xhcip, reg))
++		return (USB_CR_HC_HARDWARE_ERR);
+ 
+ 	/*
+ 	 * The port status and command register has many bits that we must
+@@ -469,6 +473,8 @@ xhci_root_hub_handle_port_get_status(xhci_t *xhcip, usb_ctrl_req_t *ucrp)
+ 		xhci_fm_runtime_reset(xhcip);
+ 		return (USB_CR_HC_HARDWARE_ERR);
+ 	}
++	if (xhci_reg_gone(xhcip, reg))
++		return (USB_CR_HC_HARDWARE_ERR);
+ 
+ 	ps = cs = 0;
+ 	if (reg & XHCI_PS_CCS)
+@@ -624,6 +630,8 @@ xhci_root_hub_psc_callback(xhci_t *xhcip)
+ 		uint32_t reg;
+ 
+ 		reg = xhci_get32(xhcip, XHCI_R_OPER, XHCI_PORTSC(i));
++		if (xhci_reg_gone(xhcip, reg))
++			return;
+ 		if ((reg & XHCI_HUB_INTR_CHANGE_MASK) != 0)
+ 			mask |= 1UL << i;
+ 	}
+@@ -713,7 +721,7 @@ xhci_root_hub_intr_root_enable(xhci_t *xhcip, usba_pipe_handle_data_t *ph,
+ 	ASSERT((uirp->intr_attributes & USB_ATTRS_ONE_XFER) == 0);
+ 
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (USB_HC_HARDWARE_ERROR);
+ 	}
+@@ -787,6 +795,8 @@ xhci_root_hub_fill_hub_desc(xhci_t *xhcip)
+ 			    DDI_SERVICE_LOST);
+ 			return (EIO);
+ 		}
++		if (xhci_reg_gone(xhcip, reg))
++			return (EIO);
+ 
+ 		if (reg & XHCI_PS_DR)
+ 			hdp->DeviceRemovable[i / 8] |= 1U << (i % 8);
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci_intr.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci_intr.c
+index d3aa0beb..1f625cc5 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci_intr.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci_intr.c
+@@ -143,6 +143,13 @@ xhci_intr(caddr_t arg1, caddr_t arg2)
+ 		return (DDI_INTR_CLAIMED);
+ 	}
+ 
++	/*
++	 * A controller that is gone (see xhci_reg_gone()) cannot have raised
++	 * this interrupt; leave a shared line to its other users.
++	 */
++	if (xhci_reg_gone(xhcip, status))
++		return (DDI_INTR_UNCLAIMED);
++
+ 	/*
+ 	 * Before we read the interrupt management register, check to see if we
+ 	 * have a fatal bit set. At which point, it's time to reset the world
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci_polled.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci_polled.c
+index db6a561c..d4785562 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci_polled.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci_polled.c
+@@ -200,7 +200,7 @@ xhci_polled_event_process(xhci_polled_t *xhci_polledp, uint_t *num_characters)
+ 	int ret;
+ 	uint64_t addr;
+ 
+-	if (xhcip->xhci_state & XHCI_S_ERROR)
++	if (xhcip->xhci_state & XHCI_S_DEAD)
+ 		return (USB_HC_HARDWARE_ERROR);
+ 
+ 	VERIFY(xhcip->xhci_event.xev_segs != NULL);
+@@ -238,7 +238,7 @@ xhci_polled_event_process(xhci_polled_t *xhci_polledp, uint_t *num_characters)
+ 			processed = xhci_event_process_trb(xhcip, trb);
+ 			mutex_enter(&xhcip->xhci_lock);
+ 
+-			if (!processed && xhcip->xhci_state & XHCI_S_ERROR)
++			if (!processed && xhcip->xhci_state & XHCI_S_DEAD)
+ 				return (USB_HC_HARDWARE_ERROR);
+ 			continue;
+ 		}
+diff --git a/usr/src/uts/common/io/usb/hcd/xhci/xhci_usba.c b/usr/src/uts/common/io/usb/hcd/xhci/xhci_usba.c
+index 5a3de25b..5a103b69 100644
+--- a/usr/src/uts/common/io/usb/hcd/xhci/xhci_usba.c
++++ b/usr/src/uts/common/io/usb/hcd/xhci/xhci_usba.c
+@@ -66,7 +66,7 @@ xhci_hcdi_pipe_open(usba_pipe_handle_data_t *ph, usb_flags_t usb_flags)
+ 	uint_t epid;
+ 
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (USB_HC_HARDWARE_ERROR);
+ 	}
+@@ -199,8 +199,8 @@ xhci_hcdi_pipe_open(usba_pipe_handle_data_t *ph, usb_flags_t usb_flags)
+ 		 * (Running but Inactive).
+ 		 */
+ 		mutex_exit(&xhcip->xhci_lock);
+-		if ((ret = xhci_command_set_tr_dequeue(xhcip, xd, xep)) != 0 ||
+-		    (ret = xhci_endpoint_ring(xhcip, xd, xep)) != 0) {
++		if ((ret = xhci_command_set_tr_dequeue(xhcip, xd, xep, 0)) !=
++		    0 || (ret = xhci_endpoint_ring(xhcip, xd, xep)) != 0) {
+ 			mutex_enter(&xhcip->xhci_lock);
+ 			xep->xep_state &= ~XHCI_ENDPOINT_QUIESCE;
+ 			xhci_endpoint_close(xhcip, xep);
+@@ -357,9 +357,24 @@ static void
+ xhci_hcdi_pipe_flush(xhci_t *xhcip, xhci_endpoint_t *xep, int intr_code)
+ {
+ 	xhci_transfer_t *xt;
++	uint_t sid;
+ 
+ 	ASSERT(MUTEX_HELD(&xhcip->xhci_lock));
+ 
++	/*
++	 * Streams only exist on bulk endpoints, so their transfers always
++	 * carry a request.
++	 */
++	for (sid = 1; sid <= xep->xep_nstreams; sid++) {
++		list_t *l = &xep->xep_streams[sid].xs_transfers;
++
++		while ((xt = list_remove_head(l)) != NULL) {
++			usba_hcdi_cb(xep->xep_pipe, xt->xt_usba_req,
++			    USB_CR_FLUSHED);
++			xhci_transfer_free(xhcip, xt);
++		}
++	}
++
+ 	while ((xt = list_remove_head(&xep->xep_transfers)) != NULL) {
+ 		if (xhci_endpoint_is_periodic_in(xep) == B_FALSE ||
+ 		    XHCI_IS_ONESHOT_XFER(xt)) {
+@@ -408,7 +423,7 @@ xhci_hcdi_pipe_poll_fini(usba_pipe_handle_data_t *ph, boolean_t is_close)
+ 	usb_opaque_t urp;
+ 
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (USB_HC_HARDWARE_ERROR);
+ 	}
+@@ -477,7 +492,7 @@ xhci_hcdi_pipe_poll_fini(usba_pipe_handle_data_t *ph, boolean_t is_close)
+ 	xhci_ring_skip(&xep->xep_ring);
+ 	mutex_exit(&xhcip->xhci_lock);
+ 
+-	if ((ret = xhci_command_set_tr_dequeue(xhcip, xd, xep)) !=
++	if ((ret = xhci_command_set_tr_dequeue(xhcip, xd, xep, 0)) !=
+ 	    USB_SUCCESS) {
+ 		xhci_error(xhcip, "!failed to reset endpoint ring on slot %d, "
+ 		    "port %d, endpoint: %d, failed with %d.",
+@@ -598,8 +613,28 @@ xhci_hcdi_pipe_close(usba_pipe_handle_data_t *ph, usb_flags_t usb_flags)
+ 		xhci_hcdi_periodic_free(xhcip, xp);
+ 	}
+ 
++	/*
++	 * A bulk endpoint stays configured after close; give it its own ring
++	 * back so that a later open finds it as usual. If the controller
++	 * refuses, the endpoint keeps its streams and cannot be reopened.
++	 */
++	if (xep->xep_nstreams != 0) {
++		mutex_exit(&xhcip->xhci_lock);
++		(void) xhci_endpoint_free_streams(xhcip, xd, xep);
++		mutex_enter(&xhcip->xhci_lock);
++	}
++
+ 	xhci_endpoint_close(xhcip, xep);
+ 
++	/*
++	 * The endpoint is stopped and has nothing queued. Drop QUIESCE: a
++	 * closed endpoint is marked by TEARDOWN alone, and a QUIESCE left
++	 * behind made a later reopen wait forever in pipe reset and made
++	 * re-addressing the device (usb_reset_device()) refuse it as busy.
++	 */
++	xep->xep_state &= ~XHCI_ENDPOINT_QUIESCE;
++	cv_broadcast(&xep->xep_state_cv);
++
+ 	/*
+ 	 * The endpoint is now totally detached and inactive.  We leave bulk
+ 	 * and control endpoints configured (see endpoint management comments
+@@ -662,7 +697,7 @@ xhci_hcdi_pipe_reset(usba_pipe_handle_data_t *ph, usb_flags_t usb_flags)
+ 	int ret;
+ 
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (USB_HC_HARDWARE_ERROR);
+ 	}
+@@ -705,11 +740,28 @@ xhci_hcdi_pipe_reset(usba_pipe_handle_data_t *ph, usb_flags_t usb_flags)
+ 		return (ret);
+ 	}
+ 
+-	xhci_ring_skip(&xep->xep_ring);
++	if (xep->xep_nstreams == 0) {
++		xhci_ring_skip(&xep->xep_ring);
++	} else {
++		for (uint_t sid = 1; sid <= xep->xep_nstreams; sid++)
++			xhci_ring_skip(&xep->xep_streams[sid].xs_ring);
++	}
+ 
+ 	mutex_exit(&xhcip->xhci_lock);
+-	if ((ret = xhci_command_set_tr_dequeue(xhcip, xd, xep)) !=
+-	    USB_SUCCESS) {
++	if (xep->xep_nstreams == 0) {
++		ret = xhci_command_set_tr_dequeue(xhcip, xd, xep, 0);
++	} else {
++		/*
++		 * Each stream has its own dequeue pointer. The stream rings
++		 * are not touched while QUIESCE is set.
++		 */
++		ret = USB_SUCCESS;
++		for (uint_t sid = 1; sid <= xep->xep_nstreams &&
++		    ret == USB_SUCCESS; sid++) {
++			ret = xhci_command_set_tr_dequeue(xhcip, xd, xep, sid);
++		}
++	}
++	if (ret != USB_SUCCESS) {
+ 		xhci_error(xhcip, "!failed to reset endpoint ring on slot %d, "
+ 		    "port %d, endpoint: %d, failed setting ring dequeue with "
+ 		    "%d.", xd->xd_slot, xd->xd_port, epid, ret);
+@@ -791,7 +843,7 @@ xhci_hcdi_pipe_ctrl_xfer(usba_pipe_handle_data_t *ph, usb_ctrl_req_t *ucrp,
+ 	xhci_t *xhcip = xhci_hcdi_get_xhcip(ph);
+ 
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (USB_HC_HARDWARE_ERROR);
+ 	}
+@@ -945,19 +997,20 @@ xhci_hcdi_bulk_transfer_size(usba_device_t *ud, size_t *sizep)
+  * hoping there is enough space.
+  */
+ static int
+-xhci_hcdi_pipe_bulk_xfer(usba_pipe_handle_data_t *ph, usb_bulk_req_t *ubrp,
+-    usb_flags_t usb_flags)
++xhci_hcdi_bulk_xfer_common(usba_pipe_handle_data_t *ph, usb_bulk_req_t *ubrp,
++    uint_t sid, usb_flags_t usb_flags)
+ {
+ 	uint_t epid;
+ 	xhci_device_t *xd;
+ 	xhci_endpoint_t *xep;
+ 	xhci_transfer_t *xt;
+ 	boolean_t datain;
++	int ret;
+ 
+ 	xhci_t *xhcip = xhci_hcdi_get_xhcip(ph);
+ 
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (USB_HC_HARDWARE_ERROR);
+ 	}
+@@ -990,6 +1043,7 @@ xhci_hcdi_pipe_bulk_xfer(usba_pipe_handle_data_t *ph, usb_bulk_req_t *ubrp,
+ 		return (USB_NO_RESOURCES);
+ 	}
+ 	xt->xt_usba_req = (usb_opaque_t)ubrp;
++	xt->xt_stream = sid;
+ 	xt->xt_timeout = ubrp->bulk_timeout;
+ 	if (xt->xt_timeout == 0) {
+ 		xt->xt_timeout = HCDI_DEFAULT_TIMEOUT;
+@@ -1013,16 +1067,117 @@ xhci_hcdi_pipe_bulk_xfer(usba_pipe_handle_data_t *ph, usb_bulk_req_t *ubrp,
+ 
+ 	xhci_transfer_trb_fill_data(xep, xt, 0, datain);
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhci_endpoint_schedule(xhcip, xd, xep, xt, B_TRUE) != 0) {
++	if ((ret = xhci_endpoint_schedule(xhcip, xd, xep, xt, B_TRUE)) != 0) {
+ 		xhci_transfer_free(xhcip, xt);
+ 		mutex_exit(&xhcip->xhci_lock);
+-		return (USB_NO_RESOURCES);
++		return (ret == USB_INVALID_REQUEST ? ret : USB_NO_RESOURCES);
++	}
++	mutex_exit(&xhcip->xhci_lock);
++
++	return (USB_SUCCESS);
++}
++
++static int
++xhci_hcdi_pipe_bulk_xfer(usba_pipe_handle_data_t *ph, usb_bulk_req_t *ubrp,
++    usb_flags_t usb_flags)
++{
++	return (xhci_hcdi_bulk_xfer_common(ph, ubrp, 0, usb_flags));
++}
++
++static int
++xhci_hcdi_pipe_bulk_xfer_stream(usba_pipe_handle_data_t *ph,
++    usb_bulk_req_t *ubrp, uint_t sid, usb_flags_t usb_flags)
++{
++	if (sid == 0)
++		return (USB_INVALID_ARGS);
++	return (xhci_hcdi_bulk_xfer_common(ph, ubrp, sid, usb_flags));
++}
++
++/*
++ * Look up the device and the open endpoint of a non-root-hub pipe.
++ */
++static int
++xhci_hcdi_pipe_endpoint(xhci_t *xhcip, usba_pipe_handle_data_t *ph,
++    xhci_device_t **xdp, xhci_endpoint_t **xepp)
++{
++	xhci_device_t *xd;
++	xhci_endpoint_t *xep;
++
++	mutex_enter(&xhcip->xhci_lock);
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
++		mutex_exit(&xhcip->xhci_lock);
++		return (USB_HC_HARDWARE_ERROR);
++	}
++
++	if (ph->p_usba_device->usb_addr == ROOT_HUB_ADDR) {
++		mutex_exit(&xhcip->xhci_lock);
++		return (USB_NOT_SUPPORTED);
++	}
++
++	xd = usba_hcdi_get_device_private(ph->p_usba_device);
++	xep = xd->xd_endpoints[xhci_endpoint_pipe_to_epid(ph)];
++	if (xep == NULL || xep->xep_pipe != ph) {
++		mutex_exit(&xhcip->xhci_lock);
++		return (USB_INVALID_PIPE);
+ 	}
+ 	mutex_exit(&xhcip->xhci_lock);
+ 
++	*xdp = xd;
++	*xepp = xep;
+ 	return (USB_SUCCESS);
+ }
+ 
++/* ARGSUSED */
++static int
++xhci_hcdi_pipe_alloc_streams(usba_pipe_handle_data_t *ph, uint_t nstreams,
++    uint_t *nallocp, usb_flags_t usb_flags)
++{
++	xhci_t *xhcip = xhci_hcdi_get_xhcip(ph);
++	xhci_device_t *xd;
++	xhci_endpoint_t *xep;
++	int ret;
++
++	if ((ret = xhci_hcdi_pipe_endpoint(xhcip, ph, &xd, &xep)) !=
++	    USB_SUCCESS)
++		return (ret);
++
++	return (xhci_endpoint_alloc_streams(xhcip, xd, xep, nstreams,
++	    nallocp));
++}
++
++/* ARGSUSED */
++static int
++xhci_hcdi_pipe_free_streams(usba_pipe_handle_data_t *ph, usb_flags_t usb_flags)
++{
++	xhci_t *xhcip = xhci_hcdi_get_xhcip(ph);
++	xhci_device_t *xd;
++	xhci_endpoint_t *xep;
++	int ret;
++
++	if ((ret = xhci_hcdi_pipe_endpoint(xhcip, ph, &xd, &xep)) !=
++	    USB_SUCCESS)
++		return (ret);
++
++	return (xhci_endpoint_free_streams(xhcip, xd, xep));
++}
++
++/* ARGSUSED */
++static int
++xhci_hcdi_pipe_cancel_stream(usba_pipe_handle_data_t *ph, uint_t sid,
++    usb_flags_t usb_flags)
++{
++	xhci_t *xhcip = xhci_hcdi_get_xhcip(ph);
++	xhci_device_t *xd;
++	xhci_endpoint_t *xep;
++	int ret;
++
++	if ((ret = xhci_hcdi_pipe_endpoint(xhcip, ph, &xd, &xep)) !=
++	    USB_SUCCESS)
++		return (ret);
++
++	return (xhci_endpoint_cancel_stream(xhcip, xd, xep, sid));
++}
++
+ static void
+ xhci_hcdi_isoc_transfer_fill(xhci_device_t *xd, xhci_endpoint_t *xep,
+     xhci_transfer_t *xt, usb_isoc_req_t *usrp)
+@@ -1099,7 +1254,7 @@ xhci_hcdi_periodic_init(xhci_t *xhcip, usba_pipe_handle_data_t *ph,
+ 	xhci_periodic_pipe_t *xpp;
+ 
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (USB_HC_HARDWARE_ERROR);
+ 	}
+@@ -1233,7 +1388,7 @@ xhci_hcdi_intr_oneshot(xhci_t *xhcip, usba_pipe_handle_data_t *ph,
+ 	mblk_t *mp = NULL;
+ 
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (USB_HC_HARDWARE_ERROR);
+ 	}
+@@ -1408,7 +1563,7 @@ xhci_hcdi_isoc_oneshot(xhci_t *xhcip, usba_pipe_handle_data_t *ph,
+ 	}
+ 
+ 	mutex_enter(&xhcip->xhci_lock);
+-	if (xhcip->xhci_state & XHCI_S_ERROR) {
++	if (xhcip->xhci_state & XHCI_S_DEAD) {
+ 		mutex_exit(&xhcip->xhci_lock);
+ 		return (USB_HC_HARDWARE_ERROR);
+ 	}
+@@ -1889,7 +2044,7 @@ xhci_hcdi_device_readdress(xhci_t *xhcip, xhci_device_t *xd)
+ 		xep = xd->xd_endpoints[i];
+ 		if (xep == NULL)
+ 			continue;
+-		if (!list_is_empty(&xep->xep_transfers) ||
++		if (xhci_endpoint_has_transfers(xep) ||
+ 		    (xep->xep_state & (XHCI_ENDPOINT_PERIODIC |
+ 		    XHCI_ENDPOINT_QUIESCE | XHCI_ENDPOINT_TIMED_OUT)) != 0 ||
+ 		    (i == XHCI_DEFAULT_ENDPOINT && xep->xep_pipe != NULL)) {
+@@ -2093,7 +2248,7 @@ xhci_hcd_init(xhci_t *xhcip)
+ 	ops = usba_alloc_hcdi_ops();
+ 	VERIFY(ops != NULL);
+ 
+-	ops->usba_hcdi_ops_version = HCDI_OPS_VERSION;
++	ops->usba_hcdi_ops_version = HCDI_OPS_VERSION_3;
+ 	ops->usba_hcdi_dip = xhcip->xhci_dip;
+ 
+ 	ops->usba_hcdi_pm_support = xhci_hcdi_pm_support;
+@@ -2131,6 +2286,11 @@ xhci_hcd_init(xhci_t *xhcip)
+ 	ops->usba_hcdi_device_address = xhci_hcdi_device_address;
+ 	ops->usba_hcdi_hub_update = xhci_hcdi_hub_update;
+ 
++	ops->usba_hcdi_pipe_alloc_streams = xhci_hcdi_pipe_alloc_streams;
++	ops->usba_hcdi_pipe_free_streams = xhci_hcdi_pipe_free_streams;
++	ops->usba_hcdi_pipe_bulk_xfer_stream = xhci_hcdi_pipe_bulk_xfer_stream;
++	ops->usba_hcdi_pipe_cancel_stream = xhci_hcdi_pipe_cancel_stream;
++
+ 	hreg.usba_hcdi_register_version = HCDI_REGISTER_VERSION;
+ 	hreg.usba_hcdi_register_dip = xhcip->xhci_dip;
+ 	hreg.usba_hcdi_register_ops = ops;
+diff --git a/usr/src/uts/common/io/usb/scsa2usb/scsa2usb.c b/usr/src/uts/common/io/usb/scsa2usb/scsa2usb.c
+index a19c1ac1..9ef74cc9 100644
+--- a/usr/src/uts/common/io/usb/scsa2usb/scsa2usb.c
++++ b/usr/src/uts/common/io/usb/scsa2usb/scsa2usb.c
+@@ -68,6 +68,7 @@
+ #include <sys/usb/usba/usba_ugen.h>
+ 
+ #include <sys/usb/usba/usba_private.h>
++#include <sys/usb/usba/usba_types.h>
+ #include <sys/usb/usba/usba_ugend.h>
+ #include <sys/usb/clients/mass_storage/usb_bulkonly.h>
+ #include <sys/usb/scsa2usb/scsa2usb.h>
+@@ -446,6 +447,15 @@ uint_t	scsa2usb_long_timeout	= 50 * SCSA2USB_BULK_PIPE_TIMEOUT;
+  */
+ uint_t	scsa2usb_max_bulk_xfer_size = SCSA2USB_MAX_BULK_XFER_SIZE;
+ 
++/*
++ * The same limit for devices connected at SuperSpeed or faster. The devices
++ * that hang on big transfers are USB 1.1 and USB 2 devices; USB 3 bridges
++ * handle large transfers, and other systems use 512 KB to 1 MB per command
++ * for them. Set this lower (e.g. to 0x10000, the general limit) for a USB 3
++ * device that does not cope.
++ */
++uint_t	scsa2usb_max_ss_bulk_xfer_size = SCSA2USB_MAX_SS_BULK_XFER_SIZE;
++
+ 
+ #ifdef	SCSA2USB_BULK_ONLY_TEST
+ /*
+@@ -4508,6 +4518,27 @@ scsa2usb_complete_arq_pkt(scsa2usb_state_t *scsa2usbp,
+ /*
+  * Miscellaneous functions for any command/transport
+  */
++/*
++ * scsa2usb_bulk_xfer_limit:
++ *	The largest data transfer per command we allow for this device: the
++ *	SuperSpeed limit for devices connected at SuperSpeed or faster, the
++ *	general one for all others.
++ */
++static size_t
++scsa2usb_bulk_xfer_limit(scsa2usb_state_t *scsa2usbp)
++{
++	usba_device_t *usba_device =
++	    usba_get_usba_device(scsa2usbp->scsa2usb_dip);
++
++	if (usba_device != NULL &&
++	    usba_device->usb_port_status >= USBA_SUPER_SPEED_DEV) {
++		return (scsa2usb_max_ss_bulk_xfer_size);
++	}
++
++	return (scsa2usb_max_bulk_xfer_size);
++}
++
++
+ /*
+  * scsa2usb_open_usb_pipes:
+  *	set up a pipe policy
+@@ -4622,7 +4653,7 @@ scsa2usb_open_usb_pipes(scsa2usb_state_t *scsa2usbp)
+ 		/* limit the xfer size */
+ 		scsa2usbp->scsa2usb_max_bulk_xfer_size = min(
+ 		    scsa2usbp->scsa2usb_max_bulk_xfer_size,
+-		    scsa2usb_max_bulk_xfer_size);
++		    scsa2usb_bulk_xfer_limit(scsa2usbp));
+ 
+ 		USB_DPRINTF_L4(DPRINT_MASK_SCSA, scsa2usbp->scsa2usb_log_handle,
+ 		    "scsa2usb_open_usb_pipes: max bulk transfer size = %lx",
+diff --git a/usr/src/uts/common/io/usb/uas/uas.c b/usr/src/uts/common/io/usb/uas/uas.c
+new file mode 100644
+index 00000000..0d00367e
+--- /dev/null
++++ b/usr/src/uts/common/io/usb/uas/uas.c
+@@ -0,0 +1,1745 @@
++/*
++ * This file and its contents are supplied under the terms of the
++ * Common Development and Distribution License ("CDDL"), version 1.0.
++ * You may only use this file in accordance with the terms of version
++ * 1.0 of the CDDL.
++ *
++ * A full copy of the text of the CDDL should have accompanied this
++ * source.  A copy of the CDDL is also available via the Internet at
++ * http://www.illumos.org/license/CDDL.
++ */
++
++/*
++ * Copyright 2026 isoriano1968
++ */
++
++/*
++ * uas - USB Attached SCSI (T10 UAS-2) host driver.
++ *
++ * A UAS interface is a mass storage interface (class 8, subclass 6) whose
++ * alternate setting with protocol 0x62 has four bulk pipes, each named by a
++ * Pipe Usage descriptor that follows its endpoint descriptor:
++ *
++ *	1  command	OUT, Command and Task Management IUs
++ *	2  status	IN,  Sense and Response IUs
++ *	3  data-in	IN
++ *	4  data-out	OUT
++ *
++ * On SuperSpeed the status and data pipes use bulk streams: the stream ID of
++ * a transfer is the tag of the command it belongs to. So for each command we
++ * queue a status read and, if the command moves data, a data transfer on
++ * stream <tag>, and then send the Command IU. The device sends the data and
++ * the Sense IU on that stream whenever it gets to the command; up to one
++ * command per stream is outstanding at a time. The USBA binds this driver
++ * only to SuperSpeed devices on host controllers with streams (see
++ * usba_if_offers_uas()); the USB 2 variant without streams is not supported.
++ *
++ * Data goes straight between the request's mblk and the buf: the mblk is a
++ * desballoc() of the mapped-in buf, so the HCD copies to and from it.
++ *
++ * Errors:
++ *
++ *  - When the status of a command arrives but its data transfer does not
++ *    complete (the device ended the command before the data phase, e.g. a
++ *    CHECK CONDITION for a command it does not support), that one stream of
++ *    the data pipe is cancelled and the command completes with its status.
++ *    The other commands keep running.
++ *  - Any other transport error resets the device (USB_RESET_LVL_DEFAULT),
++ *    selects the UAS setting again and reopens the pipes. The outstanding
++ *    commands complete with CMD_RESET and the target driver retries them.
++ *
++ * Only LUN 0 is supported.
++ */
++
++#include <sys/types.h>
++#include <sys/conf.h>
++#include <sys/ddi.h>
++#include <sys/sunddi.h>
++#include <sys/sunndi.h>
++#include <sys/modctl.h>
++#include <sys/kmem.h>
++#include <sys/stream.h>
++#include <sys/strsun.h>
++#include <sys/byteorder.h>
++#include <sys/taskq.h>
++#include <sys/proc.h>
++#include <sys/user.h>
++#include <sys/scsi/scsi.h>
++#include <sys/usb/usba/usbai_version.h>
++#include <sys/usb/usba.h>
++#include <sys/usb/usba/usbai_private.h>
++#include <sys/usb/usba/usba_impl.h>
++
++/*
++ * Information unit IDs, UAS-2 6.2.1.
++ */
++#define	UAS_IU_COMMAND		0x01
++#define	UAS_IU_SENSE		0x03
++#define	UAS_IU_RESPONSE		0x04
++#define	UAS_IU_TASK_MGMT	0x05
++#define	UAS_IU_READ_READY	0x06
++#define	UAS_IU_WRITE_READY	0x07
++
++/*
++ * Command IU, UAS-2 6.2.2, with a CDB of up to 16 bytes.
++ */
++#define	UAS_CMD_IU_LEN		32
++#define	UAS_CDB_MAX		16
++#define	UAS_TASK_SIMPLE		0
++#define	UAS_TASK_HEAD		1
++#define	UAS_TASK_ORDERED	2
++
++/*
++ * Sense IU, UAS-2 6.2.5: 16 bytes of header, then the sense data.
++ */
++#define	UAS_SENSE_IU_HDR	16
++#define	UAS_SENSE_MAX		252
++#define	UAS_STATUS_LEN		(UAS_SENSE_IU_HDR + UAS_SENSE_MAX)
++
++/*
++ * Pipe Usage descriptor, UAS-2 5.3.3.
++ */
++#define	UAS_DESC_PIPE_USAGE	0x24
++#define	UAS_PIPE_COMMAND	1
++#define	UAS_PIPE_STATUS		2
++#define	UAS_PIPE_DATA_IN	3
++#define	UAS_PIPE_DATA_OUT	4
++#define	UAS_NPIPES		4
++
++/*
++ * Streams we ask for; the device and the host controller may give fewer.
++ */
++#define	UAS_MAX_TAGS		64
++
++/*
++ * How long a command whose status has arrived may wait for its data
++ * transfer to complete before we consider it never started.
++ */
++#define	UAS_DATA_GRACE_US	50000
++
++typedef enum uas_state {
++	UAS_S_ONLINE	= 0,
++	UAS_S_RECOVER,		/* device reset in progress */
++	UAS_S_GONE,		/* disconnected */
++	UAS_S_FAILED		/* recovery failed */
++} uas_state_t;
++
++struct uas;
++
++typedef struct uas_cmd {
++	struct uas		*uc_uas;
++	struct scsi_pkt		*uc_pkt;
++	struct buf		*uc_bp;
++	size_t			uc_off;		/* offset of this part */
++	boolean_t		uc_partial;	/* PKT_DMA_PARTIAL */
++	int			uc_statuslen;
++	uint_t			uc_tag;		/* 0: not outstanding */
++	uint64_t		uc_gen;
++	uint_t			uc_parts;	/* USB requests outstanding */
++	boolean_t		uc_data_busy;	/* data request outstanding */
++	boolean_t		uc_status_done;
++	boolean_t		uc_cmd_done;	/* Command IU sent */
++	hrtime_t		uc_start;
++	boolean_t		uc_failed;	/* transport error */
++	boolean_t		uc_cancel;	/* data pipe reset for us */
++	boolean_t		uc_done;	/* for FLAG_NOINTR */
++	boolean_t		uc_data_in;
++	size_t			uc_xfer;	/* data length of this part */
++	size_t			uc_actual;	/* data moved */
++	uint8_t			uc_iu[UAS_STATUS_LEN];
++	size_t			uc_iu_len;
++	kcondvar_t		uc_cv;
++} uas_cmd_t;
++
++typedef struct uas {
++	dev_info_t		*uas_dip;
++	kmutex_t		uas_mutex;
++	kcondvar_t		uas_cv;
++	kmutex_t		uas_plock;	/* pipe open, close, reset */
++	uas_state_t		uas_state;
++	usb_client_dev_data_t	*uas_dev_data;
++	uint_t			uas_ifno;
++	uint_t			uas_alt;
++	usb_ep_xdescr_t		uas_ep[UAS_NPIPES + 1];
++	usb_pipe_handle_t	uas_ph[UAS_NPIPES + 1];
++	boolean_t		uas_pipes_open;
++	uint_t			uas_ntags;
++	size_t			uas_max_xfer;
++	uas_cmd_t		*uas_tags[UAS_MAX_TAGS + 1];
++	boolean_t		uas_tag_held[UAS_MAX_TAGS + 1]; /* cancelling */
++	uint_t			uas_ncmds;
++	uint64_t		uas_gen;
++	boolean_t		uas_recover_queued;
++	boolean_t		uas_cancel_queued;
++	taskq_t			*uas_tq;
++	scsi_hba_tran_t		*uas_tran;
++	boolean_t		uas_hba_attached;
++	boolean_t		uas_hotplug;
++	dev_info_t		*uas_child;
++} uas_t;
++
++static void *uas_statep;
++
++/*
++ * Logging to syslog (not the console): 0 none, 1 transport errors, cancelled
++ * data phases and resets, 2 also every command.
++ */
++int uas_debug = 1;
++
++/*
++ * Most commands outstanding at once (streams asked for), 1 to UAS_MAX_TAGS.
++ * Read at attach and after a reset.
++ */
++uint_t uas_max_tags = UAS_MAX_TAGS;
++
++#define	UAS_DBG(uas, lvl, ...)	do {				\
++	if (uas_debug >= (lvl))						\
++		dev_err((uas)->uas_dip, CE_NOTE, "!" __VA_ARGS__);	\
++	_NOTE(CONSTCOND) } while (0)
++
++/* free routine of the desballoc'ed data mblks: the buf owns the memory */
++static void
++uas_mblk_free(caddr_t arg)
++{
++}
++
++static frtn_t uas_frtn = { uas_mblk_free, NULL };
++
++static void uas_recover_start(uas_t *);
++
++/*
++ * For READ and WRITE (6, 10, 12, 16): the number of blocks the CDB moves.
++ * B_FALSE for every other command.
++ */
++static boolean_t
++uas_rw_blocks(const uint8_t *cdb, uint_t cdblen, uint64_t *nblks)
++{
++	switch (cdb[0]) {
++	case SCMD_READ:
++	case SCMD_WRITE:
++		if (cdblen < CDB_GROUP0)
++			return (B_FALSE);
++		*nblks = (cdb[4] == 0) ? 256 : cdb[4];
++		return (B_TRUE);
++	case SCMD_READ_G1:
++	case SCMD_WRITE_G1:
++		if (cdblen < CDB_GROUP1)
++			return (B_FALSE);
++		*nblks = ((uint64_t)cdb[7] << 8) | cdb[8];
++		return (B_TRUE);
++	case SCMD_READ_G5:
++	case SCMD_WRITE_G5:
++		if (cdblen < CDB_GROUP5)
++			return (B_FALSE);
++		*nblks = ((uint64_t)cdb[6] << 24) | ((uint64_t)cdb[7] << 16) |
++		    ((uint64_t)cdb[8] << 8) | cdb[9];
++		return (B_TRUE);
++	case SCMD_READ_G4:
++	case SCMD_WRITE_G4:
++		if (cdblen < CDB_GROUP4)
++			return (B_FALSE);
++		*nblks = ((uint64_t)cdb[10] << 24) | ((uint64_t)cdb[11] << 16) |
++		    ((uint64_t)cdb[12] << 8) | cdb[13];
++		return (B_TRUE);
++	default:
++		return (B_FALSE);
++	}
++}
++
++static void
++uas_log_cdb(uas_t *uas, const char *what, struct scsi_pkt *pkt)
++{
++	uint8_t c[UAS_CDB_MAX];
++
++	bzero(c, sizeof (c));
++	bcopy(pkt->pkt_cdbp, c, MIN(pkt->pkt_cdblen, UAS_CDB_MAX));
++	UAS_DBG(uas, 1, "%s: cdb %02x %02x %02x %02x %02x %02x %02x %02x "
++	    "%02x %02x %02x %02x %02x %02x %02x %02x (%d bytes), time %d s, "
++	    "flags 0x%x, by %s", what, c[0], c[1], c[2], c[3], c[4], c[5],
++	    c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15],
++	    pkt->pkt_cdblen, pkt->pkt_time, pkt->pkt_flags,
++	    curproc->p_user.u_comm);
++}
++
++/*
++ * ---------------------------------------------------------------------------
++ * Pipes
++ * ---------------------------------------------------------------------------
++ */
++
++/*
++ * Find the UAS alternate setting and its four endpoints.
++ */
++static int
++uas_find_pipes(uas_t *uas)
++{
++	usb_if_data_t *ifd;
++	uint_t alt, i, j;
++	usb_cfg_data_t *cfg = uas->uas_dev_data->dev_curr_cfg;
++
++	uas->uas_ifno = uas->uas_dev_data->dev_curr_if;
++	if (cfg == NULL || uas->uas_ifno >= cfg->cfg_n_if)
++		return (DDI_FAILURE);
++	ifd = &cfg->cfg_if[uas->uas_ifno];
++
++	for (alt = 0; alt < ifd->if_n_alt; alt++) {
++		usb_alt_if_data_t *ad = &ifd->if_alt[alt];
++		usb_if_descr_t *id = &ad->altif_descr;
++		boolean_t found[UAS_NPIPES + 1] = { B_FALSE };
++		uint_t nfound = 0;
++
++		if (id->bInterfaceClass != USB_CLASS_MASS_STORAGE ||
++		    id->bInterfaceSubClass != USB_SUBCLS_MS_SCSI ||
++		    id->bInterfaceProtocol != USB_PROTO_MS_UAS)
++			continue;
++
++		for (i = 0; i < ad->altif_n_ep; i++) {
++			usb_ep_data_t *ep = &ad->altif_ep[i];
++			uint_t pipe = 0;
++
++			if ((ep->ep_descr.bmAttributes & USB_EP_ATTR_MASK) !=
++			    USB_EP_ATTR_BULK)
++				continue;
++
++			for (j = 0; j < ep->ep_n_cvs; j++) {
++				uchar_t *b = ep->ep_cvs[j].cvs_buf;
++
++				if (ep->ep_cvs[j].cvs_buf_len >= 4 &&
++				    b[0] >= 4 && b[1] == UAS_DESC_PIPE_USAGE) {
++					pipe = b[2];
++					break;
++				}
++			}
++			if (pipe < UAS_PIPE_COMMAND ||
++			    pipe > UAS_PIPE_DATA_OUT || found[pipe])
++				continue;
++
++			if (usb_ep_xdescr_fill(USB_EP_XDESCR_CURRENT_VERSION,
++			    uas->uas_dip, ep, &uas->uas_ep[pipe]) !=
++			    USB_SUCCESS)
++				continue;
++			found[pipe] = B_TRUE;
++			nfound++;
++		}
++
++		if (nfound == UAS_NPIPES) {
++			usb_ep_xdescr_t *x = uas->uas_ep;
++
++			uas->uas_alt = id->bAlternateSetting;
++			UAS_DBG(uas, 1, "setting %u: command ep 0x%02x, status "
++			    "0x%02x, data-in 0x%02x, data-out 0x%02x",
++			    uas->uas_alt,
++			    x[UAS_PIPE_COMMAND].uex_ep.bEndpointAddress,
++			    x[UAS_PIPE_STATUS].uex_ep.bEndpointAddress,
++			    x[UAS_PIPE_DATA_IN].uex_ep.bEndpointAddress,
++			    x[UAS_PIPE_DATA_OUT].uex_ep.bEndpointAddress);
++			return (DDI_SUCCESS);
++		}
++	}
++
++	dev_err(uas->uas_dip, CE_WARN, "no UAS alternate setting with four "
++	    "pipes found");
++	return (DDI_FAILURE);
++}
++
++static void
++uas_close_pipes(uas_t *uas)
++{
++	uint_t p;
++
++	mutex_enter(&uas->uas_plock);
++	for (p = UAS_PIPE_COMMAND; p <= UAS_PIPE_DATA_OUT; p++) {
++		if (uas->uas_ph[p] != NULL) {
++			usb_pipe_close(uas->uas_dip, uas->uas_ph[p],
++			    USB_FLAGS_SLEEP, NULL, NULL);
++			uas->uas_ph[p] = NULL;
++		}
++	}
++	mutex_enter(&uas->uas_mutex);
++	uas->uas_pipes_open = B_FALSE;
++	mutex_exit(&uas->uas_mutex);
++	mutex_exit(&uas->uas_plock);
++}
++
++/*
++ * Select the UAS setting, open the four pipes and give the status and data
++ * pipes their streams.
++ */
++static int
++uas_open_pipes_locked(uas_t *uas)
++{
++	usb_pipe_policy_t policy;
++	uint_t p, n, ntags;
++	size_t max;
++	int rval;
++
++	ASSERT(MUTEX_HELD(&uas->uas_plock));
++
++	if ((rval = usb_set_alt_if(uas->uas_dip, uas->uas_ifno, uas->uas_alt,
++	    USB_FLAGS_SLEEP, NULL, NULL)) != USB_SUCCESS) {
++		dev_err(uas->uas_dip, CE_WARN, "cannot select UAS setting %u: "
++		    "%d", uas->uas_alt, rval);
++		return (DDI_FAILURE);
++	}
++
++	bzero(&policy, sizeof (policy));
++	policy.pp_max_async_reqs = 1;
++
++	for (p = UAS_PIPE_COMMAND; p <= UAS_PIPE_DATA_OUT; p++) {
++		if ((rval = usb_pipe_xopen(uas->uas_dip, &uas->uas_ep[p],
++		    &policy, USB_FLAGS_SLEEP, &uas->uas_ph[p])) !=
++		    USB_SUCCESS) {
++			dev_err(uas->uas_dip, CE_WARN, "cannot open UAS pipe "
++			    "%u: %d", p, rval);
++			goto fail;
++		}
++	}
++
++	ntags = MAX(1, MIN(uas_max_tags, UAS_MAX_TAGS));
++	for (p = UAS_PIPE_STATUS; p <= UAS_PIPE_DATA_OUT; p++) {
++		if ((rval = usb_pipe_alloc_streams(uas->uas_ph[p],
++		    ntags, &n, USB_FLAGS_SLEEP)) != USB_SUCCESS) {
++			dev_err(uas->uas_dip, CE_WARN, "cannot allocate "
++			    "streams on UAS pipe %u: %d", p, rval);
++			goto fail;
++		}
++		UAS_DBG(uas, 1, "pipe %u: %u streams", p, n);
++		ntags = MIN(ntags, n);
++	}
++
++	if (usb_pipe_get_max_bulk_transfer_size(uas->uas_dip, &max) !=
++	    USB_SUCCESS || max == 0)
++		max = 64 * 1024;
++
++	mutex_enter(&uas->uas_mutex);
++	uas->uas_ntags = ntags;
++	uas->uas_max_xfer = max;
++	uas->uas_pipes_open = B_TRUE;
++	mutex_exit(&uas->uas_mutex);
++
++	return (DDI_SUCCESS);
++
++fail:
++	for (p = UAS_PIPE_COMMAND; p <= UAS_PIPE_DATA_OUT; p++) {
++		if (uas->uas_ph[p] != NULL) {
++			usb_pipe_close(uas->uas_dip, uas->uas_ph[p],
++			    USB_FLAGS_SLEEP, NULL, NULL);
++			uas->uas_ph[p] = NULL;
++		}
++	}
++	return (DDI_FAILURE);
++}
++
++static int
++uas_open_pipes(uas_t *uas)
++{
++	int rval;
++
++	mutex_enter(&uas->uas_plock);
++	rval = uas_open_pipes_locked(uas);
++	mutex_exit(&uas->uas_plock);
++	return (rval);
++}
++
++/*
++ * ---------------------------------------------------------------------------
++ * Commands
++ * ---------------------------------------------------------------------------
++ */
++
++static void
++uas_fill_command_iu(uas_cmd_t *cmd, uchar_t *iu)
++{
++	struct scsi_pkt *pkt = cmd->uc_pkt;
++	uint_t lun = pkt->pkt_address.a_lun;
++	uint8_t attr;
++
++	if (pkt->pkt_flags & (FLAG_HTAG | FLAG_HEAD))
++		attr = UAS_TASK_HEAD;
++	else if (pkt->pkt_flags & FLAG_OTAG)
++		attr = UAS_TASK_ORDERED;
++	else
++		attr = UAS_TASK_SIMPLE;
++
++	bzero(iu, UAS_CMD_IU_LEN);
++	iu[0] = UAS_IU_COMMAND;
++	iu[2] = (cmd->uc_tag >> 8) & 0xff;
++	iu[3] = cmd->uc_tag & 0xff;
++	iu[4] = attr;
++	/* LUN, single level peripheral addressing (SAM-5 4.7.6) */
++	iu[9] = lun & 0xff;
++	bcopy(pkt->pkt_cdbp, &iu[16], MIN(pkt->pkt_cdblen, UAS_CDB_MAX));
++}
++
++/*
++ * Fill in the SCSI result of a command whose status has arrived.
++ */
++static void
++uas_cmd_result(uas_cmd_t *cmd)
++{
++	struct scsi_pkt *pkt = cmd->uc_pkt;
++	uint8_t *iu = cmd->uc_iu;
++	uint8_t status;
++	uint_t slen;
++
++	pkt->pkt_reason = CMD_CMPLT;
++	pkt->pkt_state = STATE_GOT_BUS | STATE_GOT_TARGET | STATE_SENT_CMD |
++	    STATE_GOT_STATUS;
++	if (cmd->uc_xfer != 0) {
++		pkt->pkt_resid = cmd->uc_xfer - cmd->uc_actual;
++		if (cmd->uc_actual != 0)
++			pkt->pkt_state |= STATE_XFERRED_DATA;
++	} else {
++		pkt->pkt_resid = 0;
++	}
++
++	status = iu[6];
++	*(pkt->pkt_scbp) = status;
++
++	slen = (iu[14] << 8) | iu[15];
++	slen = MIN(slen, cmd->uc_iu_len - UAS_SENSE_IU_HDR);
++	if ((status & STATUS_MASK) == STATUS_CHECK && slen != 0 &&
++	    cmd->uc_statuslen >= sizeof (struct scsi_arq_status)) {
++		struct scsi_arq_status *arq =
++		    (struct scsi_arq_status *)pkt->pkt_scbp;
++		uint_t space = cmd->uc_statuslen -
++		    offsetof(struct scsi_arq_status, sts_sensedata);
++		uint_t want = (space >= MAX_SENSE_LENGTH) ?
++		    MAX_SENSE_LENGTH : SENSE_LENGTH;
++		uint_t n = MIN(slen, MIN(space, want));
++
++		bzero(&arq->sts_rqpkt_status, sizeof (arq->sts_rqpkt_status));
++		arq->sts_rqpkt_reason = CMD_CMPLT;
++		arq->sts_rqpkt_state = STATE_GOT_BUS | STATE_GOT_TARGET |
++		    STATE_SENT_CMD | STATE_XFERRED_DATA | STATE_GOT_STATUS;
++		arq->sts_rqpkt_statistics = 0;
++		arq->sts_rqpkt_resid = want - n;
++		bcopy(&iu[UAS_SENSE_IU_HDR], &arq->sts_sensedata, n);
++		pkt->pkt_state |= STATE_ARQ_DONE;
++	}
++}
++
++/*
++ * All USB requests of a command are back: release the tag and complete the
++ * packet. Called and returns with uas_mutex held; drops it to complete.
++ */
++static void
++uas_cmd_finish(uas_cmd_t *cmd)
++{
++	uas_t *uas = cmd->uc_uas;
++	struct scsi_pkt *pkt = cmd->uc_pkt;
++
++	ASSERT(MUTEX_HELD(&uas->uas_mutex));
++	ASSERT3U(cmd->uc_parts, ==, 0);
++
++	if (cmd->uc_failed || !cmd->uc_status_done) {
++		pkt->pkt_resid = cmd->uc_xfer;
++		pkt->pkt_state = 0;
++		if (uas->uas_state == UAS_S_GONE ||
++		    uas->uas_state == UAS_S_FAILED) {
++			pkt->pkt_reason = CMD_DEV_GONE;
++		} else {
++			pkt->pkt_reason = CMD_RESET;
++			pkt->pkt_statistics |= STAT_DEV_RESET;
++		}
++	} else if (cmd->uc_iu[0] != UAS_IU_SENSE) {
++		/* a Response IU for a command: the device refused the IU */
++		pkt->pkt_reason = CMD_TRAN_ERR;
++		pkt->pkt_resid = cmd->uc_xfer;
++		pkt->pkt_state = STATE_GOT_BUS | STATE_GOT_TARGET;
++	} else {
++		uas_cmd_result(cmd);
++	}
++
++	UAS_DBG(uas, 2, "tag %u op 0x%02x len %lu %s: reason %d status 0x%02x "
++	    "moved %lu", cmd->uc_tag, pkt->pkt_cdbp[0], (ulong_t)cmd->uc_xfer,
++	    cmd->uc_data_in ? "in" : "out", pkt->pkt_reason, *(pkt->pkt_scbp),
++	    (ulong_t)cmd->uc_actual);
++
++	VERIFY3P(uas->uas_tags[cmd->uc_tag], ==, cmd);
++	uas->uas_tags[cmd->uc_tag] = NULL;
++	cmd->uc_tag = 0;
++	uas->uas_ncmds--;
++	cv_broadcast(&uas->uas_cv);
++
++	if (pkt->pkt_flags & FLAG_NOINTR) {
++		cmd->uc_done = B_TRUE;
++		cv_broadcast(&cmd->uc_cv);
++		return;
++	}
++
++	mutex_exit(&uas->uas_mutex);
++	scsi_hba_pkt_comp(pkt);
++	mutex_enter(&uas->uas_mutex);
++}
++
++/*
++ * n requests of a command are done (or were never sent).
++ */
++static void
++uas_cmd_parts_done(uas_cmd_t *cmd, uint_t n)
++{
++	ASSERT(MUTEX_HELD(&cmd->uc_uas->uas_mutex));
++	VERIFY3U(cmd->uc_parts, >=, n);
++	cmd->uc_parts -= n;
++	if (cmd->uc_parts == 0)
++		uas_cmd_finish(cmd);
++}
++
++static void
++uas_cmd_part_done(uas_cmd_t *cmd)
++{
++	uas_cmd_parts_done(cmd, 1);
++}
++
++/*
++ * A transfer of a command failed. Flushes we caused ourselves are expected;
++ * anything else needs a device reset.
++ */
++static void
++uas_cmd_xfer_failed(uas_cmd_t *cmd, usb_cr_t cr, const char *part)
++{
++	uas_t *uas = cmd->uc_uas;
++	boolean_t data = (strcmp(part, "data") == 0);
++
++	ASSERT(MUTEX_HELD(&uas->uas_mutex));
++
++	if (data && cmd->uc_cancel &&
++	    (cr == USB_CR_FLUSHED || cr == USB_CR_PIPE_RESET))
++		return;
++
++	/* the pipes were closed for a reset or an unplug: no news */
++	if (uas->uas_state == UAS_S_ONLINE) {
++		UAS_DBG(uas, 1, "tag %u op 0x%02x len %lu %s: %s transfer "
++		    "failed, cr %d", cmd->uc_tag, cmd->uc_pkt->pkt_cdbp[0],
++		    (ulong_t)cmd->uc_xfer, cmd->uc_data_in ? "in" : "out",
++		    part, cr);
++	}
++
++	cmd->uc_failed = B_TRUE;
++	if (uas->uas_state == UAS_S_ONLINE)
++		uas_recover_start(uas);
++}
++
++static void
++uas_command_cb(usb_pipe_handle_t ph, usb_bulk_req_t *req)
++{
++	uas_cmd_t *cmd = (uas_cmd_t *)req->bulk_client_private;
++	uas_t *uas = cmd->uc_uas;
++	usb_cr_t cr = req->bulk_completion_reason;
++
++	usb_free_bulk_req(req);
++
++	mutex_enter(&uas->uas_mutex);
++	if (cr == USB_CR_OK)
++		cmd->uc_cmd_done = B_TRUE;
++	else
++		uas_cmd_xfer_failed(cmd, cr, "command");
++	uas_cmd_part_done(cmd);
++	mutex_exit(&uas->uas_mutex);
++}
++
++static void
++uas_data_cb(usb_pipe_handle_t ph, usb_bulk_req_t *req)
++{
++	uas_cmd_t *cmd = (uas_cmd_t *)req->bulk_client_private;
++	uas_t *uas = cmd->uc_uas;
++	usb_cr_t cr = req->bulk_completion_reason;
++	size_t actual;
++
++	if (cmd->uc_data_in)
++		actual = (req->bulk_data != NULL) ? MBLKL(req->bulk_data) : 0;
++	else
++		actual = (cr == USB_CR_OK) ? req->bulk_len : 0;
++
++	usb_free_bulk_req(req);
++
++	mutex_enter(&uas->uas_mutex);
++	cmd->uc_data_busy = B_FALSE;
++	if (cr == USB_CR_OK)
++		cmd->uc_actual = MIN(actual, cmd->uc_xfer);
++	else
++		uas_cmd_xfer_failed(cmd, cr, "data");
++	uas_cmd_part_done(cmd);
++	mutex_exit(&uas->uas_mutex);
++}
++
++static void uas_cancel_task(void *);
++
++static void
++uas_status_cb(usb_pipe_handle_t ph, usb_bulk_req_t *req)
++{
++	uas_cmd_t *cmd = (uas_cmd_t *)req->bulk_client_private;
++	uas_t *uas = cmd->uc_uas;
++	usb_cr_t cr = req->bulk_completion_reason;
++	mblk_t *mp = req->bulk_data;
++	size_t len = (mp != NULL) ? MBLKL(mp) : 0;
++	boolean_t ok = B_FALSE;
++	uint8_t hdr[4] = { 0 };
++
++	if (mp != NULL)
++		bcopy(mp->b_rptr, hdr, MIN(len, sizeof (hdr)));
++
++	if (cr == USB_CR_OK && len >= 4) {
++		uint_t tag = (mp->b_rptr[2] << 8) | mp->b_rptr[3];
++		uint8_t id = mp->b_rptr[0];
++
++		if (tag == cmd->uc_tag &&
++		    ((id == UAS_IU_SENSE && len >= UAS_SENSE_IU_HDR) ||
++		    (id == UAS_IU_RESPONSE && len >= 8))) {
++			len = MIN(len, sizeof (cmd->uc_iu));
++			bcopy(mp->b_rptr, cmd->uc_iu, len);
++			cmd->uc_iu_len = len;
++			ok = B_TRUE;
++		}
++	}
++	usb_free_bulk_req(req);
++
++	mutex_enter(&uas->uas_mutex);
++	if (ok) {
++		cmd->uc_status_done = B_TRUE;
++		/*
++		 * If the device ended the command without its data phase,
++		 * the data transfer stays queued on the stream. Give it a
++		 * moment (its completion may just be on another thread),
++		 * then cancel it.
++		 */
++		if (cmd->uc_iu[0] == UAS_IU_RESPONSE) {
++			UAS_DBG(uas, 1, "tag %u op 0x%02x: response IU, code "
++			    "0x%02x", cmd->uc_tag, cmd->uc_pkt->pkt_cdbp[0],
++			    cmd->uc_iu[7]);
++		}
++		if (cmd->uc_data_busy && !uas->uas_cancel_queued &&
++		    uas->uas_state == UAS_S_ONLINE) {
++			uas->uas_cancel_queued = B_TRUE;
++			if (taskq_dispatch(uas->uas_tq, uas_cancel_task, uas,
++			    TQ_NOSLEEP) == TASKQID_INVALID) {
++				uas->uas_cancel_queued = B_FALSE;
++				uas_recover_start(uas);
++			}
++		}
++	} else {
++		if (cr == USB_CR_OK && uas->uas_state == UAS_S_ONLINE) {
++			UAS_DBG(uas, 1, "tag %u: bad status IU, %lu bytes: "
++			    "%02x %02x %02x %02x", cmd->uc_tag, (ulong_t)len,
++			    hdr[0], hdr[1], hdr[2], hdr[3]);
++		}
++		uas_cmd_xfer_failed(cmd, (cr != USB_CR_OK) ? cr :
++		    USB_CR_UNSPECIFIED_ERR, "status");
++	}
++	uas_cmd_part_done(cmd);
++	mutex_exit(&uas->uas_mutex);
++}
++
++/*
++ * Cancel the data transfers of commands whose status arrived a while ago,
++ * one stream at a time. The tag stays held until the cancel is done, so that
++ * a new command cannot get the stream in between.
++ */
++static void
++uas_cancel_task(void *arg)
++{
++	uas_t *uas = arg;
++	uint_t t;
++
++	delay(drv_usectohz(UAS_DATA_GRACE_US));
++
++	mutex_enter(&uas->uas_mutex);
++	uas->uas_cancel_queued = B_FALSE;
++
++	for (t = 1; t <= uas->uas_ntags; t++) {
++		uas_cmd_t *cmd = uas->uas_tags[t];
++		usb_pipe_handle_t ph;
++		boolean_t in;
++		int rval;
++
++		if (uas->uas_state != UAS_S_ONLINE)
++			break;
++		if (cmd == NULL || !cmd->uc_status_done || !cmd->uc_data_busy ||
++		    cmd->uc_cancel)
++			continue;
++
++		in = cmd->uc_data_in;
++		cmd->uc_cancel = B_TRUE;
++		uas->uas_tag_held[t] = B_TRUE;
++		UAS_DBG(uas, 1, "tag %u op 0x%02x len %lu %s: status 0x%02x "
++		    "sense %02x/%02x/%02x without data, cancelling the data "
++		    "transfer", t, cmd->uc_pkt->pkt_cdbp[0],
++		    (ulong_t)cmd->uc_xfer, in ? "in" : "out", cmd->uc_iu[6],
++		    cmd->uc_iu_len > UAS_SENSE_IU_HDR + 2 ?
++		    cmd->uc_iu[UAS_SENSE_IU_HDR + 2] & 0xf : 0,
++		    cmd->uc_iu_len > UAS_SENSE_IU_HDR + 12 ?
++		    cmd->uc_iu[UAS_SENSE_IU_HDR + 12] : 0,
++		    cmd->uc_iu_len > UAS_SENSE_IU_HDR + 13 ?
++		    cmd->uc_iu[UAS_SENSE_IU_HDR + 13] : 0);
++		mutex_exit(&uas->uas_mutex);
++
++		mutex_enter(&uas->uas_plock);
++		ph = uas->uas_ph[in ? UAS_PIPE_DATA_IN : UAS_PIPE_DATA_OUT];
++		rval = (ph != NULL) ? usb_pipe_cancel_stream(ph, t,
++		    USB_FLAGS_SLEEP) : USB_SUCCESS;
++		mutex_exit(&uas->uas_plock);
++
++		mutex_enter(&uas->uas_mutex);
++		uas->uas_tag_held[t] = B_FALSE;
++		UAS_DBG(uas, 1, "tag %u: data transfer cancel returned %d", t,
++		    rval);
++		if (rval != USB_SUCCESS) {
++			UAS_DBG(uas, 1, "tag %u: cancelling the data transfer "
++			    "failed: %d", t, rval);
++			uas_recover_start(uas);
++		}
++	}
++	mutex_exit(&uas->uas_mutex);
++}
++
++static usb_bulk_req_t *
++uas_alloc_req(uas_t *uas, uas_cmd_t *cmd, size_t len,
++    void (*cb)(usb_pipe_handle_t, usb_bulk_req_t *), uint_t timeout)
++{
++	usb_bulk_req_t *req;
++
++	if ((req = usb_alloc_bulk_req(uas->uas_dip, len, USB_FLAGS_NOSLEEP)) ==
++	    NULL)
++		return (NULL);
++	req->bulk_len = len;
++	req->bulk_timeout = timeout;
++	req->bulk_client_private = (usb_opaque_t)cmd;
++	req->bulk_cb = cb;
++	req->bulk_exc_cb = cb;
++	return (req);
++}
++
++/*
++ * Queue the USB requests of a command: status, data, then the Command IU.
++ * Called with uas_mutex held, the tag already reserved.
++ */
++static int
++uas_cmd_send(uas_t *uas, uas_cmd_t *cmd)
++{
++	struct scsi_pkt *pkt = cmd->uc_pkt;
++	usb_bulk_req_t *sreq, *dreq = NULL, *creq;
++	uint_t timeout = (pkt->pkt_time > 0) ? pkt->pkt_time : 60;
++	usb_pipe_handle_t sph = uas->uas_ph[UAS_PIPE_STATUS];
++	usb_pipe_handle_t dph = uas->uas_ph[cmd->uc_data_in ?
++	    UAS_PIPE_DATA_IN : UAS_PIPE_DATA_OUT];
++	usb_pipe_handle_t cph = uas->uas_ph[UAS_PIPE_COMMAND];
++	int rval;
++
++	ASSERT(MUTEX_HELD(&uas->uas_mutex));
++
++	sreq = uas_alloc_req(uas, cmd, UAS_STATUS_LEN, uas_status_cb, timeout);
++	creq = uas_alloc_req(uas, cmd, UAS_CMD_IU_LEN, uas_command_cb,
++	    timeout);
++	if (cmd->uc_xfer != 0) {
++		mblk_t *mp;
++
++		dreq = uas_alloc_req(uas, cmd, 0, uas_data_cb, timeout);
++		mp = desballoc((uchar_t *)cmd->uc_bp->b_un.b_addr +
++		    cmd->uc_off, cmd->uc_xfer, BPRI_HI, &uas_frtn);
++		if (dreq != NULL && mp != NULL) {
++			if (!cmd->uc_data_in)
++				mp->b_wptr += cmd->uc_xfer;
++			dreq->bulk_data = mp;
++			dreq->bulk_len = cmd->uc_xfer;
++			if (cmd->uc_data_in)
++				dreq->bulk_attributes = USB_ATTRS_SHORT_XFER_OK;
++		} else {
++			if (mp != NULL)
++				freeb(mp);
++			if (dreq != NULL)
++				usb_free_bulk_req(dreq);
++			dreq = NULL;
++			goto nomem;
++		}
++	}
++	if (sreq == NULL || creq == NULL)
++		goto nomem;
++
++	sreq->bulk_attributes = USB_ATTRS_SHORT_XFER_OK;
++	uas_fill_command_iu(cmd, creq->bulk_data->b_wptr);
++	creq->bulk_data->b_wptr += UAS_CMD_IU_LEN;
++
++	cmd->uc_parts = (dreq != NULL) ? 3 : 2;
++	cmd->uc_data_busy = (dreq != NULL);
++
++	/*
++	 * The callbacks take uas_mutex, so drop it while submitting. The tag
++	 * keeps the command ours; uc_parts keeps it from completing early.
++	 */
++	mutex_exit(&uas->uas_mutex);
++
++	if ((rval = usb_pipe_bulk_xfer_stream(sph, sreq, cmd->uc_tag,
++	    USB_FLAGS_NOSLEEP)) != USB_SUCCESS) {
++		/* nothing is queued yet: hand the command back */
++		usb_free_bulk_req(sreq);
++		usb_free_bulk_req(creq);
++		if (dreq != NULL)
++			usb_free_bulk_req(dreq);
++		mutex_enter(&uas->uas_mutex);
++		cmd->uc_parts = 0;
++		cmd->uc_data_busy = B_FALSE;
++		return (rval);
++	}
++
++	if (dreq != NULL && (rval = usb_pipe_bulk_xfer_stream(dph, dreq,
++	    cmd->uc_tag, USB_FLAGS_NOSLEEP)) != USB_SUCCESS) {
++		usb_free_bulk_req(dreq);
++		usb_free_bulk_req(creq);
++		mutex_enter(&uas->uas_mutex);
++		cmd->uc_data_busy = B_FALSE;
++		/* the status read is queued: only a reset gets it back */
++		uas_cmd_xfer_failed(cmd, usba_rval2cr(rval), "data submit");
++		uas_cmd_parts_done(cmd, 2);
++		return (USB_SUCCESS);
++	}
++
++	if ((rval = usb_pipe_bulk_xfer(cph, creq, USB_FLAGS_NOSLEEP)) !=
++	    USB_SUCCESS) {
++		usb_free_bulk_req(creq);
++		mutex_enter(&uas->uas_mutex);
++		uas_cmd_xfer_failed(cmd, usba_rval2cr(rval), "command submit");
++		uas_cmd_part_done(cmd);
++		return (USB_SUCCESS);
++	}
++
++	mutex_enter(&uas->uas_mutex);
++	return (USB_SUCCESS);
++
++nomem:
++	if (sreq != NULL)
++		usb_free_bulk_req(sreq);
++	if (creq != NULL)
++		usb_free_bulk_req(creq);
++	if (dreq != NULL)
++		usb_free_bulk_req(dreq);
++	return (USB_NO_RESOURCES);
++}
++
++/*
++ * ---------------------------------------------------------------------------
++ * Recovery
++ * ---------------------------------------------------------------------------
++ */
++
++static void
++uas_recover_task(void *arg)
++{
++	uas_t *uas = arg;
++	int rval;
++
++	dev_err(uas->uas_dip, CE_NOTE, "!resetting the device after a "
++	    "transport error");
++
++	/* closing the pipes flushes every outstanding request */
++	uas_close_pipes(uas);
++
++	mutex_enter(&uas->uas_mutex);
++	while (uas->uas_ncmds != 0)
++		cv_wait(&uas->uas_cv, &uas->uas_mutex);
++	if (uas->uas_state != UAS_S_RECOVER) {
++		uas->uas_recover_queued = B_FALSE;
++		mutex_exit(&uas->uas_mutex);
++		return;
++	}
++	mutex_exit(&uas->uas_mutex);
++
++	rval = usb_reset_device(uas->uas_dip, USB_RESET_LVL_DEFAULT);
++	if (rval != USB_SUCCESS && rval != USB_INVALID_PERM) {
++		dev_err(uas->uas_dip, CE_WARN, "device reset failed: %d",
++		    rval);
++	}
++
++	rval = uas_open_pipes(uas);
++
++	mutex_enter(&uas->uas_mutex);
++	uas->uas_recover_queued = B_FALSE;
++	if (uas->uas_state == UAS_S_RECOVER) {
++		if (rval == DDI_SUCCESS) {
++			UAS_DBG(uas, 1, "device back after the reset, %u tags",
++			    uas->uas_ntags);
++			uas->uas_state = UAS_S_ONLINE;
++		} else {
++			uas->uas_state = UAS_S_FAILED;
++			dev_err(uas->uas_dip, CE_WARN, "device did not come "
++			    "back after a reset");
++		}
++	}
++	cv_broadcast(&uas->uas_cv);
++	mutex_exit(&uas->uas_mutex);
++}
++
++/*
++ * Called with uas_mutex held.
++ */
++static void
++uas_recover_start(uas_t *uas)
++{
++	ASSERT(MUTEX_HELD(&uas->uas_mutex));
++
++	if (uas->uas_state != UAS_S_ONLINE || uas->uas_recover_queued)
++		return;
++
++	if (uas_debug >= 1) {
++		hrtime_t now = gethrtime();
++		uint_t t;
++
++		for (t = 1; t <= uas->uas_ntags; t++) {
++			uas_cmd_t *c = uas->uas_tags[t];
++
++			if (c == NULL)
++				continue;
++			uas_log_cdb(uas, "outstanding", c->uc_pkt);
++			UAS_DBG(uas, 1, "outstanding tag %u op 0x%02x len %lu "
++			    "%s: command %s, status %s, data %s%s, %lld ms",
++			    t, c->uc_pkt->pkt_cdbp[0], (ulong_t)c->uc_xfer,
++			    c->uc_data_in ? "in" : "out",
++			    c->uc_cmd_done ? "sent" : "pending",
++			    c->uc_status_done ? "done" : "pending",
++			    c->uc_xfer == 0 ? "none" :
++			    c->uc_data_busy ? "pending" : "done",
++			    c->uc_cancel ? " (cancelled)" : "",
++			    (longlong_t)((now - c->uc_start) / MICROSEC));
++		}
++	}
++
++	uas->uas_state = UAS_S_RECOVER;
++	uas->uas_recover_queued = B_TRUE;
++	if (taskq_dispatch(uas->uas_tq, uas_recover_task, uas, TQ_NOSLEEP) ==
++	    TASKQID_INVALID) {
++		uas->uas_recover_queued = B_FALSE;
++		uas->uas_state = UAS_S_FAILED;
++		dev_err(uas->uas_dip, CE_WARN, "cannot start device reset");
++	}
++}
++
++/*
++ * ---------------------------------------------------------------------------
++ * SCSA
++ * ---------------------------------------------------------------------------
++ */
++
++static uas_t *
++uas_from_ap(struct scsi_address *ap)
++{
++	return ((uas_t *)ap->a_hba_tran->tran_hba_private);
++}
++
++static int
++uas_tran_start(struct scsi_address *ap, struct scsi_pkt *pkt)
++{
++	uas_t *uas = uas_from_ap(ap);
++	uas_cmd_t *cmd = pkt->pkt_ha_private;
++	uint_t t;
++	int rval;
++
++	pkt->pkt_reason = CMD_CMPLT;
++	pkt->pkt_state = 0;
++	pkt->pkt_statistics = 0;
++	pkt->pkt_resid = 0;
++	*(pkt->pkt_scbp) = 0;
++
++	if (pkt->pkt_cdblen > UAS_CDB_MAX || ap->a_lun != 0)
++		return (TRAN_BADPKT);
++
++	/*
++	 * A READ or WRITE whose CDB moves blocks but that comes without a
++	 * data buffer would leave the device waiting for a data phase that
++	 * never starts, and stall every other command behind it until a
++	 * reset. Refuse it here. A transfer length of 0 is legal (nothing is
++	 * moved) and goes to the device; it is logged, as the JMS583 test
++	 * device hung on one such WRITE(10).
++	 */
++	{
++		uint64_t nblks;
++
++		if (uas_rw_blocks(pkt->pkt_cdbp, pkt->pkt_cdblen, &nblks)) {
++			if (nblks != 0 && cmd->uc_xfer == 0) {
++				uas_log_cdb(uas, "READ/WRITE without data "
++				    "buffer refused", pkt);
++				return (TRAN_BADPKT);
++			}
++			if (nblks == 0)
++				uas_log_cdb(uas, "READ/WRITE of 0 blocks", pkt);
++		}
++	}
++
++	mutex_enter(&uas->uas_mutex);
++	switch (uas->uas_state) {
++	case UAS_S_ONLINE:
++		break;
++	case UAS_S_RECOVER:
++		mutex_exit(&uas->uas_mutex);
++		return (TRAN_BUSY);
++	default:
++		mutex_exit(&uas->uas_mutex);
++		return (TRAN_FATAL_ERROR);
++	}
++
++	if (cmd->uc_xfer > uas->uas_max_xfer) {
++		mutex_exit(&uas->uas_mutex);
++		return (TRAN_BADPKT);
++	}
++
++	for (t = 1; t <= uas->uas_ntags; t++) {
++		if (uas->uas_tags[t] == NULL && !uas->uas_tag_held[t])
++			break;
++	}
++	if (t > uas->uas_ntags) {
++		mutex_exit(&uas->uas_mutex);
++		return (TRAN_BUSY);
++	}
++
++	cmd->uc_tag = t;
++	cmd->uc_gen = ++uas->uas_gen;
++	cmd->uc_status_done = B_FALSE;
++	cmd->uc_cmd_done = B_FALSE;
++	cmd->uc_start = gethrtime();
++	cmd->uc_failed = B_FALSE;
++	cmd->uc_cancel = B_FALSE;
++	cmd->uc_done = B_FALSE;
++	cmd->uc_actual = 0;
++	cmd->uc_iu_len = 0;
++	uas->uas_tags[t] = cmd;
++	uas->uas_ncmds++;
++
++	if ((rval = uas_cmd_send(uas, cmd)) != USB_SUCCESS) {
++		uas->uas_tags[t] = NULL;
++		cmd->uc_tag = 0;
++		uas->uas_ncmds--;
++		cv_broadcast(&uas->uas_cv);
++		mutex_exit(&uas->uas_mutex);
++		return (rval == USB_NO_RESOURCES ? TRAN_BUSY :
++		    TRAN_FATAL_ERROR);
++	}
++
++	/*
++	 * Polled commands (probe, dump) wait here and are not called back.
++	 */
++	if (pkt->pkt_flags & FLAG_NOINTR) {
++		clock_t limit = ddi_get_lbolt() + drv_usectohz(
++		    (clock_t)((pkt->pkt_time > 0 ? pkt->pkt_time : 60) + 10) *
++		    MICROSEC);
++
++		while (!cmd->uc_done) {
++			if (cv_timedwait(&cmd->uc_cv, &uas->uas_mutex,
++			    limit) == -1) {
++				uas_recover_start(uas);
++				while (!cmd->uc_done)
++					cv_wait(&cmd->uc_cv, &uas->uas_mutex);
++			}
++		}
++	}
++	mutex_exit(&uas->uas_mutex);
++
++	return (TRAN_ACCEPT);
++}
++
++/*
++ * Neither a single command nor all of them can be taken back from the device
++ * one by one; both mean a device reset.
++ */
++/* ARGSUSED */
++static int
++uas_tran_abort(struct scsi_address *ap, struct scsi_pkt *pkt)
++{
++	uas_t *uas = uas_from_ap(ap);
++
++	mutex_enter(&uas->uas_mutex);
++	uas_recover_start(uas);
++	mutex_exit(&uas->uas_mutex);
++	return (1);
++}
++
++/* ARGSUSED */
++static int
++uas_tran_reset(struct scsi_address *ap, int level)
++{
++	uas_t *uas = uas_from_ap(ap);
++	int ok;
++
++	mutex_enter(&uas->uas_mutex);
++	uas_recover_start(uas);
++	while (uas->uas_state == UAS_S_RECOVER)
++		cv_wait(&uas->uas_cv, &uas->uas_mutex);
++	ok = (uas->uas_state == UAS_S_ONLINE);
++	mutex_exit(&uas->uas_mutex);
++	return (ok);
++}
++
++static int
++uas_tran_getcap(struct scsi_address *ap, char *cap, int whom)
++{
++	uas_t *uas = uas_from_ap(ap);
++	int rval = -1;
++
++	if (cap == NULL || whom == 0)
++		return (-1);
++
++	switch (scsi_hba_lookup_capstr(cap)) {
++	case SCSI_CAP_DMA_MAX:
++		mutex_enter(&uas->uas_mutex);
++		rval = (int)uas->uas_max_xfer;
++		mutex_exit(&uas->uas_mutex);
++		break;
++	case SCSI_CAP_ARQ:
++	case SCSI_CAP_TAGGED_QING:
++	case SCSI_CAP_UNTAGGED_QING:
++		rval = 1;
++		break;
++	case SCSI_CAP_SCSI_VERSION:
++		rval = SCSI_VERSION_3;
++		break;
++	case SCSI_CAP_INTERCONNECT_TYPE:
++		rval = INTERCONNECT_USB;
++		break;
++	case SCSI_CAP_CDB_LEN:
++		rval = UAS_CDB_MAX;
++		break;
++	default:
++		break;
++	}
++
++	return (rval);
++}
++
++static int
++uas_tran_setcap(struct scsi_address *ap, char *cap, int value, int whom)
++{
++	if (cap == NULL || whom == 0)
++		return (-1);
++
++	switch (scsi_hba_lookup_capstr(cap)) {
++	case SCSI_CAP_ARQ:
++	case SCSI_CAP_TAGGED_QING:
++	case SCSI_CAP_UNTAGGED_QING:
++		return (value != 0 ? 1 : 0);
++	case SCSI_CAP_DMA_MAX:
++	case SCSI_CAP_SCSI_VERSION:
++	case SCSI_CAP_INTERCONNECT_TYPE:
++	case SCSI_CAP_CDB_LEN:
++		return (0);
++	default:
++		return (-1);
++	}
++}
++
++static struct scsi_pkt *
++uas_tran_init_pkt(struct scsi_address *ap, struct scsi_pkt *pkt,
++    struct buf *bp, int cmdlen, int statuslen, int tgtlen, int flags,
++    int (*callback)(caddr_t), caddr_t arg)
++{
++	uas_t *uas = uas_from_ap(ap);
++	uas_cmd_t *cmd;
++	boolean_t new = B_FALSE;
++	size_t off;
++
++	if (pkt == NULL) {
++		if (cmdlen > UAS_CDB_MAX)
++			return (NULL);
++		pkt = scsi_hba_pkt_alloc(uas->uas_dip, ap, cmdlen, statuslen,
++		    tgtlen, sizeof (uas_cmd_t), callback, arg);
++		if (pkt == NULL)
++			return (NULL);
++		cmd = pkt->pkt_ha_private;
++		cmd->uc_uas = uas;
++		cmd->uc_pkt = pkt;
++		cmd->uc_statuslen = statuslen;
++		cv_init(&cmd->uc_cv, NULL, CV_DRIVER, NULL);
++		new = B_TRUE;
++	}
++	cmd = pkt->pkt_ha_private;
++
++	if (bp == NULL || bp->b_bcount == 0) {
++		if (new || bp != NULL) {
++			cmd->uc_bp = NULL;
++			cmd->uc_off = 0;
++			cmd->uc_xfer = 0;
++			cmd->uc_data_in = B_FALSE;
++			cmd->uc_partial = B_FALSE;
++		}
++		pkt->pkt_resid = 0;
++		return (pkt);
++	}
++
++	if (!new && cmd->uc_bp == bp) {
++		/*
++		 * The same buf again: move to its next part (PKT_DMA_PARTIAL,
++		 * sd_setup_next_rw_pkt). Past the end, start over.
++		 */
++		off = cmd->uc_off + cmd->uc_xfer;
++		if (off >= bp->b_bcount)
++			off = 0;
++	} else {
++		off = 0;
++		cmd->uc_partial = (flags & PKT_DMA_PARTIAL) != 0;
++
++		/*
++		 * One USB transfer moves at most uas_max_xfer bytes (dma-max).
++		 * Larger bufs come in parts if the target driver allows it.
++		 */
++		if (bp->b_bcount > uas->uas_max_xfer && !cmd->uc_partial) {
++			if (new) {
++				cv_destroy(&cmd->uc_cv);
++				scsi_hba_pkt_free(ap, pkt);
++			}
++			return (NULL);
++		}
++
++		/*
++		 * sd may call this from a completion or a timeout, where we
++		 * must not sleep for kernel address space.
++		 */
++		if (bp_mapin_common(bp, (callback == SLEEP_FUNC) ?
++		    VM_SLEEP : VM_NOSLEEP) == NULL) {
++			if (new) {
++				cv_destroy(&cmd->uc_cv);
++				scsi_hba_pkt_free(ap, pkt);
++			}
++			return (NULL);
++		}
++	}
++
++	cmd->uc_bp = bp;
++	cmd->uc_off = off;
++	cmd->uc_xfer = MIN(bp->b_bcount - off, uas->uas_max_xfer);
++	cmd->uc_data_in = (bp->b_flags & B_READ) != 0;
++
++	/* what is left after this part, for sd to send next */
++	pkt->pkt_resid = bp->b_bcount - off - cmd->uc_xfer;
++
++	return (pkt);
++}
++
++static void
++uas_tran_destroy_pkt(struct scsi_address *ap, struct scsi_pkt *pkt)
++{
++	uas_cmd_t *cmd = pkt->pkt_ha_private;
++
++	VERIFY0(cmd->uc_tag);
++	cv_destroy(&cmd->uc_cv);
++	scsi_hba_pkt_free(ap, pkt);
++}
++
++/*
++ * The HCD moves the data between the buf and its own DMA memory, so there
++ * are no DMA resources here to free or sync. SCSA calls both without a NULL
++ * check. sd frees the "DMA resources" of a command that it will start again
++ * from the beginning of its buf: forget the part we were at.
++ */
++/* ARGSUSED */
++static void
++uas_tran_dmafree(struct scsi_address *ap, struct scsi_pkt *pkt)
++{
++	uas_cmd_t *cmd = pkt->pkt_ha_private;
++
++	cmd->uc_bp = NULL;
++	cmd->uc_off = 0;
++	cmd->uc_xfer = 0;
++}
++
++/* ARGSUSED */
++static void
++uas_tran_sync_pkt(struct scsi_address *ap, struct scsi_pkt *pkt)
++{
++}
++
++/* ARGSUSED */
++static int
++uas_tran_tgt_init(dev_info_t *hba_dip, dev_info_t *tgt_dip,
++    scsi_hba_tran_t *tran, struct scsi_device *sd)
++{
++	uas_t *uas = tran->tran_hba_private;
++
++	if (!ddi_prop_exists(DDI_DEV_T_ANY, tgt_dip, DDI_PROP_DONTPASS, "usb"))
++		return (DDI_FAILURE);
++	if (ddi_prop_get_int(DDI_DEV_T_ANY, tgt_dip, DDI_PROP_DONTPASS, "lun",
++	    -1) != 0)
++		return (DDI_FAILURE);
++
++	usba_set_usba_device(tgt_dip, usba_get_usba_device(uas->uas_dip));
++	return (DDI_SUCCESS);
++}
++
++static int
++uas_tran_tgt_probe(struct scsi_device *sd, int (*waitfunc)(void))
++{
++	int rval = scsi_hba_probe(sd, waitfunc);
++	struct scsi_inquiry *inq = sd->sd_inq;
++	uchar_t dtype;
++
++	if (rval != SCSIPROBE_EXISTS || inq == NULL)
++		return (rval);
++
++	/*
++	 * As scsa2usb does: every USB disk is removable media, so that it
++	 * can come and go like one.
++	 */
++	inq->inq_rmb = 1;
++
++	/*
++	 * sd watches every hotpluggable disk with scsi_watch, and for a
++	 * direct-access or RBC device that claims SPC or later (version > 2)
++	 * scsi_watch polls with a zero-length WRITE(10) instead of TEST UNIT
++	 * READY, to see reservation conflicts.  USB bridges are not built for
++	 * that: the JMicron JMS583 never completes a zero-length WRITE(10),
++	 * so every poll ends in a command timeout and a device reset.  USB
++	 * disks are not shared, and Linux and the other systems never send
++	 * such a command, so report version 2 and get the TEST UNIT READY
++	 * poll, as scsa2usb does for the same reason.
++	 */
++	dtype = inq->inq_dtype & DTYPE_MASK;
++	if ((dtype == DTYPE_DIRECT || dtype == DTYPE_RBC) &&
++	    inq->inq_ansi > SCSI_VERSION_2) {
++		UAS_DBG(uas_from_ap(&sd->sd_address), 1,
++		    "INQUIRY version %d reported as 2", inq->inq_ansi);
++		inq->inq_ansi = SCSI_VERSION_2;
++	}
++
++	return (rval);
++}
++
++/*
++ * One disk child for LUN 0, as scsa2usb makes them.
++ */
++static void
++uas_create_child(uas_t *uas)
++{
++	dev_info_t *cdip;
++	char *compat[] = { "sd" };
++
++	if (uas->uas_child != NULL)
++		return;
++
++	/*
++	 * Besides the usual properties of a USB disk (as scsa2usb makes
++	 * them), "sd_max_xfer_size": sd takes 256 KiB per command unless told
++	 * more, and uas moves uas_max_xfer (dma-max) in one USB transfer.
++	 */
++	ndi_devi_alloc_sleep(uas->uas_dip, "disk", (pnode_t)DEVI_SID_NODEID,
++	    &cdip);
++	if (ndi_prop_update_int(DDI_DEV_T_NONE, cdip, "target", 0) !=
++	    DDI_PROP_SUCCESS ||
++	    ndi_prop_update_int(DDI_DEV_T_NONE, cdip, "lun", 0) !=
++	    DDI_PROP_SUCCESS ||
++	    ndi_prop_create_boolean(DDI_DEV_T_NONE, cdip, "hotpluggable") !=
++	    DDI_PROP_SUCCESS ||
++	    ndi_prop_update_int(DDI_DEV_T_NONE, cdip, "pm-capable", 1) !=
++	    DDI_PROP_SUCCESS ||
++	    ndi_prop_update_string_array(DDI_DEV_T_NONE, cdip, "compatible",
++	    compat, 1) != DDI_PROP_SUCCESS ||
++	    ndi_prop_create_boolean(DDI_DEV_T_NONE, cdip, "usb") !=
++	    DDI_PROP_SUCCESS ||
++	    ndi_prop_update_int(DDI_DEV_T_NONE, cdip, "sd_max_xfer_size",
++	    (int)uas->uas_max_xfer) != DDI_PROP_SUCCESS) {
++		ddi_prop_remove_all(cdip);
++		(void) ndi_devi_free(cdip);
++		return;
++	}
++
++	(void) ddi_initchild(uas->uas_dip, cdip);
++	usba_set_usba_device(cdip, usba_get_usba_device(uas->uas_dip));
++	uas->uas_child = cdip;
++}
++
++static int
++uas_bus_config(dev_info_t *dip, uint_t flag, ddi_bus_config_op_t op,
++    void *arg, dev_info_t **child)
++{
++	uas_t *uas = ddi_get_soft_state(uas_statep, ddi_get_instance(dip));
++	int rval;
++
++	ndi_devi_enter(dip);
++	if (ddi_get_child(dip) == NULL) {
++		uas->uas_child = NULL;
++		uas_create_child(uas);
++	}
++	rval = ndi_busop_bus_config(dip, flag, op, arg, child, 0);
++	ndi_devi_exit(dip);
++
++	return (rval);
++}
++
++static int
++uas_bus_unconfig(dev_info_t *dip, uint_t flag, ddi_bus_config_op_t op,
++    void *arg)
++{
++	uas_t *uas = ddi_get_soft_state(uas_statep, ddi_get_instance(dip));
++	int rval;
++
++	if (op == BUS_UNCONFIG_ALL)
++		flag &= ~(NDI_DEVI_REMOVE | NDI_UNCONFIG);
++
++	ndi_devi_enter(dip);
++	rval = ndi_busop_bus_unconfig(dip, flag, op, arg);
++	if (op == BUS_UNCONFIG_ALL && rval == NDI_SUCCESS &&
++	    (flag & NDI_AUTODETACH) == 0) {
++		flag |= NDI_DEVI_REMOVE;
++		rval = ndi_busop_bus_unconfig(dip, flag, op, arg);
++		if (rval == NDI_SUCCESS)
++			uas->uas_child = NULL;
++	}
++	ndi_devi_exit(dip);
++
++	return (rval);
++}
++
++/*
++ * ---------------------------------------------------------------------------
++ * Hotplug
++ * ---------------------------------------------------------------------------
++ */
++
++static int
++uas_disconnect_cb(dev_info_t *dip)
++{
++	uas_t *uas = ddi_get_soft_state(uas_statep, ddi_get_instance(dip));
++
++	mutex_enter(&uas->uas_mutex);
++	uas->uas_state = UAS_S_GONE;
++	mutex_exit(&uas->uas_mutex);
++
++	/* fails every outstanding command with CMD_DEV_GONE */
++	uas_close_pipes(uas);
++
++	return (USB_SUCCESS);
++}
++
++static int
++uas_reconnect_cb(dev_info_t *dip)
++{
++	uas_t *uas = ddi_get_soft_state(uas_statep, ddi_get_instance(dip));
++
++	if (usb_check_same_device(dip, NULL, USB_LOG_L2, -1,
++	    USB_CHK_ALL, NULL) != USB_SUCCESS)
++		return (USB_SUCCESS);
++
++	mutex_enter(&uas->uas_mutex);
++	if (uas->uas_state != UAS_S_GONE) {
++		mutex_exit(&uas->uas_mutex);
++		return (USB_SUCCESS);
++	}
++	uas->uas_state = UAS_S_RECOVER;
++	mutex_exit(&uas->uas_mutex);
++
++	if (uas_open_pipes(uas) == DDI_SUCCESS) {
++		mutex_enter(&uas->uas_mutex);
++		if (uas->uas_state == UAS_S_RECOVER)
++			uas->uas_state = UAS_S_ONLINE;
++		cv_broadcast(&uas->uas_cv);
++		mutex_exit(&uas->uas_mutex);
++	} else {
++		mutex_enter(&uas->uas_mutex);
++		uas->uas_state = UAS_S_FAILED;
++		cv_broadcast(&uas->uas_cv);
++		mutex_exit(&uas->uas_mutex);
++	}
++
++	return (USB_SUCCESS);
++}
++
++/*
++ * ---------------------------------------------------------------------------
++ * attach / detach
++ * ---------------------------------------------------------------------------
++ */
++
++static void
++uas_cleanup(uas_t *uas)
++{
++	dev_info_t *dip = uas->uas_dip;
++
++	if (uas->uas_hotplug)
++		usb_unregister_hotplug_cbs(dip);
++	if (uas->uas_pipes_open)
++		uas_close_pipes(uas);
++	if (uas->uas_tq != NULL)
++		taskq_destroy(uas->uas_tq);
++	if (uas->uas_hba_attached)
++		(void) scsi_hba_detach(dip);
++	if (uas->uas_tran != NULL)
++		scsi_hba_tran_free(uas->uas_tran);
++	if (uas->uas_dev_data != NULL)
++		usb_client_detach(dip, uas->uas_dev_data);
++	mutex_destroy(&uas->uas_plock);
++	mutex_destroy(&uas->uas_mutex);
++	cv_destroy(&uas->uas_cv);
++	ddi_soft_state_free(uas_statep, ddi_get_instance(dip));
++}
++
++static int
++uas_attach(dev_info_t *dip, ddi_attach_cmd_t cmd)
++{
++	int inst = ddi_get_instance(dip);
++	uas_t *uas;
++	scsi_hba_tran_t *tran;
++	char tqname[32];
++
++	if (cmd != DDI_ATTACH)
++		return (DDI_FAILURE);
++
++	if (ddi_soft_state_zalloc(uas_statep, inst) != DDI_SUCCESS)
++		return (DDI_FAILURE);
++	uas = ddi_get_soft_state(uas_statep, inst);
++	uas->uas_dip = dip;
++	mutex_init(&uas->uas_mutex, NULL, MUTEX_DRIVER, NULL);
++	mutex_init(&uas->uas_plock, NULL, MUTEX_DRIVER, NULL);
++	cv_init(&uas->uas_cv, NULL, CV_DRIVER, NULL);
++
++	if (usb_client_attach(dip, USBDRV_VERSION, 0) != USB_SUCCESS) {
++		dev_err(dip, CE_WARN, "usb_client_attach failed");
++		mutex_destroy(&uas->uas_plock);
++		mutex_destroy(&uas->uas_mutex);
++		cv_destroy(&uas->uas_cv);
++		ddi_soft_state_free(uas_statep, inst);
++		return (DDI_FAILURE);
++	}
++	if (usb_get_dev_data(dip, &uas->uas_dev_data, USB_PARSE_LVL_IF, 0) !=
++	    USB_SUCCESS) {
++		dev_err(dip, CE_WARN, "usb_get_dev_data failed");
++		uas->uas_dev_data = NULL;
++		usb_client_detach(dip, NULL);
++		mutex_destroy(&uas->uas_plock);
++		mutex_destroy(&uas->uas_mutex);
++		cv_destroy(&uas->uas_cv);
++		ddi_soft_state_free(uas_statep, inst);
++		return (DDI_FAILURE);
++	}
++
++	if (uas_find_pipes(uas) != DDI_SUCCESS)
++		goto fail;
++
++	(void) snprintf(tqname, sizeof (tqname), "uas%d_tq", inst);
++	uas->uas_tq = taskq_create(tqname, 1, minclsyspri, 1, 4,
++	    TASKQ_PREPOPULATE);
++
++	if (uas_open_pipes(uas) != DDI_SUCCESS)
++		goto fail;
++
++	tran = scsi_hba_tran_alloc(dip, SCSI_HBA_CANSLEEP);
++	uas->uas_tran = tran;
++	tran->tran_hba_private = uas;
++	tran->tran_tgt_init = uas_tran_tgt_init;
++	tran->tran_tgt_probe = uas_tran_tgt_probe;
++	tran->tran_start = uas_tran_start;
++	tran->tran_abort = uas_tran_abort;
++	tran->tran_reset = uas_tran_reset;
++	tran->tran_getcap = uas_tran_getcap;
++	tran->tran_setcap = uas_tran_setcap;
++	tran->tran_init_pkt = uas_tran_init_pkt;
++	tran->tran_destroy_pkt = uas_tran_destroy_pkt;
++	tran->tran_dmafree = uas_tran_dmafree;
++	tran->tran_sync_pkt = uas_tran_sync_pkt;
++	tran->tran_bus_config = uas_bus_config;
++	tran->tran_bus_unconfig = uas_bus_unconfig;
++
++	if (scsi_hba_attach_setup(dip, usba_get_hc_dma_attr(dip), tran, 0) !=
++	    DDI_SUCCESS) {
++		dev_err(dip, CE_WARN, "scsi_hba_attach_setup failed");
++		goto fail;
++	}
++	uas->uas_hba_attached = B_TRUE;
++
++	if (usb_register_hotplug_cbs(dip, uas_disconnect_cb,
++	    uas_reconnect_cb) != USB_SUCCESS) {
++		dev_err(dip, CE_WARN, "cannot register hotplug callbacks");
++		goto fail;
++	}
++	uas->uas_hotplug = B_TRUE;
++
++	dev_err(dip, CE_CONT, "?USB Attached SCSI, setting %u, %u tags, "
++	    "%lu KB per transfer\n", uas->uas_alt, uas->uas_ntags,
++	    (ulong_t)(uas->uas_max_xfer / 1024));
++
++	ddi_report_dev(dip);
++	return (DDI_SUCCESS);
++
++fail:
++	uas_cleanup(uas);
++	return (DDI_FAILURE);
++}
++
++static int
++uas_detach(dev_info_t *dip, ddi_detach_cmd_t cmd)
++{
++	uas_t *uas = ddi_get_soft_state(uas_statep, ddi_get_instance(dip));
++
++	if (cmd != DDI_DETACH || uas == NULL)
++		return (DDI_FAILURE);
++
++	mutex_enter(&uas->uas_mutex);
++	if (uas->uas_ncmds != 0 || uas->uas_recover_queued) {
++		mutex_exit(&uas->uas_mutex);
++		return (DDI_FAILURE);
++	}
++	uas->uas_state = UAS_S_GONE;
++	mutex_exit(&uas->uas_mutex);
++
++	uas_cleanup(uas);
++	return (DDI_SUCCESS);
++}
++
++static struct dev_ops uas_ops = {
++	.devo_rev =		DEVO_REV,
++	.devo_refcnt =		0,
++	.devo_getinfo =		ddi_no_info,
++	.devo_identify =	nulldev,
++	.devo_probe =		nulldev,
++	.devo_attach =		uas_attach,
++	.devo_detach =		uas_detach,
++	.devo_reset =		nodev,
++	.devo_cb_ops =		NULL,
++	.devo_bus_ops =		NULL,
++	.devo_power =		NULL,
++	.devo_quiesce =		ddi_quiesce_not_needed
++};
++
++static struct modldrv uas_modldrv = {
++	&mod_driverops,
++	"USB Attached SCSI",
++	&uas_ops
++};
++
++static struct modlinkage uas_modlinkage = {
++	MODREV_1, { &uas_modldrv, NULL }
++};
++
++int
++_init(void)
++{
++	int rval;
++
++	if ((rval = ddi_soft_state_init(&uas_statep, sizeof (uas_t), 1)) != 0)
++		return (rval);
++
++	if ((rval = scsi_hba_init(&uas_modlinkage)) != 0) {
++		ddi_soft_state_fini(&uas_statep);
++		return (rval);
++	}
++
++	if ((rval = mod_install(&uas_modlinkage)) != 0) {
++		scsi_hba_fini(&uas_modlinkage);
++		ddi_soft_state_fini(&uas_statep);
++	}
++
++	return (rval);
++}
++
++int
++_fini(void)
++{
++	int rval;
++
++	if ((rval = mod_remove(&uas_modlinkage)) == 0) {
++		scsi_hba_fini(&uas_modlinkage);
++		ddi_soft_state_fini(&uas_statep);
++	}
++
++	return (rval);
++}
++
++int
++_info(struct modinfo *modinfop)
++{
++	return (mod_info(&uas_modlinkage, modinfop));
++}
+diff --git a/usr/src/uts/common/io/usb/usba/usba.c b/usr/src/uts/common/io/usb/usba/usba.c
+index ba03ff33..cdce09dd 100644
+--- a/usr/src/uts/common/io/usb/usba/usba.c
++++ b/usr/src/uts/common/io/usb/usba/usba.c
+@@ -73,14 +73,21 @@ uint_t usba_ddivs_usbc_xaddress;
+ 
+ uint_t usba_ugen_force_binding;
+ 
++/*
++ * Set usba:usba_uas_disable = 1 in /etc/system to leave every USB Attached
++ * SCSI device to the Bulk-Only driver, scsa2usb.
++ */
++int usba_uas_disable = 0;
++
+ /*
+  * compatible name handling
+  */
+ /*
+- * allowing for 15 compat names, plus one force bind name and
+- * one possible specified client driver name
++ * allowing for 15 compat names, plus one force bind name,
++ * one possible specified client driver name and the
++ * USB Attached SCSI name (see usba_if_offers_uas())
+  */
+-#define	USBA_MAX_COMPAT_NAMES		17
++#define	USBA_MAX_COMPAT_NAMES		18
+ #define	USBA_MAX_COMPAT_NAME_LEN	64
+ 
+ /* double linked list for usba_devices */
+@@ -1765,6 +1772,49 @@ usba_get_ugen_binding(dev_info_t *dip)
+ }
+ 
+ 
++/*
++ * A mass storage interface that offers USB Attached SCSI in one of its
++ * alternate settings gets the extra compatible name "usbif,class8.6.62",
++ * ahead of the generic class names scsa2usb binds to, so that the uas driver
++ * takes it. Only on SuperSpeed and with a host controller that has bulk
++ * streams: UAS needs them there, and uas does not do the USB 2 variant
++ * without streams. A device or vendor specific alias for scsa2usb still
++ * comes first and keeps a device on Bulk-Only.
++ */
++static boolean_t
++usba_if_offers_uas(usba_device_t *ud, uchar_t *cfg, size_t cfglen,
++    uint_t intf, usb_if_descr_t *alt0)
++{
++	usb_if_descr_t d;
++	usba_hcdi_ops_t *ops = ud->usb_hcdi_ops;
++	uint_t alt;
++
++	if (usba_uas_disable != 0 || cfg == NULL ||
++	    alt0->bInterfaceClass != USB_CLASS_MASS_STORAGE ||
++	    alt0->bInterfaceSubClass != USB_SUBCLS_MS_SCSI ||
++	    alt0->bInterfaceProtocol == USB_PROTO_MS_UAS)
++		return (B_FALSE);
++
++	if (ud->usb_port_status < USBA_SUPER_SPEED_DEV || ops == NULL ||
++	    ops->usba_hcdi_ops_version < HCDI_OPS_VERSION_3 ||
++	    ops->usba_hcdi_pipe_alloc_streams == NULL ||
++	    ops->usba_hcdi_pipe_bulk_xfer_stream == NULL ||
++	    ops->usba_hcdi_pipe_cancel_stream == NULL)
++		return (B_FALSE);
++
++	for (alt = 1; alt < 256; alt++) {
++		if (usb_parse_if_descr(cfg, cfglen, intf, alt, &d,
++		    USB_IF_DESCR_SIZE) != USB_IF_DESCR_SIZE)
++			break;
++		if (d.bInterfaceClass == USB_CLASS_MASS_STORAGE &&
++		    d.bInterfaceSubClass == USB_SUBCLS_MS_SCSI &&
++		    d.bInterfaceProtocol == USB_PROTO_MS_UAS)
++			return (B_TRUE);
++	}
++
++	return (B_FALSE);
++}
++
+ /*
+  * driver binding support at device level
+  */
+@@ -2018,6 +2068,15 @@ usba_ready_device_node(dev_info_t *child_dip)
+ 			    usb_dev_descr->idVendor,
+ 			    if_descr.bInterfaceClass);
+ 
++			/* 11a. usbif,class8.6.62 if it offers UAS */
++			if (usba_if_offers_uas(usba_device, usb_config,
++			    usb_config_length, 0, &if_descr)) {
++				(void) sprintf(usba_name[n++],
++				    "usbif,class%x.%x.%x",
++				    USB_CLASS_MASS_STORAGE,
++				    USB_SUBCLS_MS_SCSI, USB_PROTO_MS_UAS);
++			}
++
+ 			/* 12. usbif,classIC.ISC.IPROTO */
+ 			(void) sprintf(usba_name[n++],
+ 			    "usbif,class%x.%x.%x",
+@@ -2718,6 +2777,15 @@ usba_ready_interface_node(dev_info_t *dip, uint_t intf)
+ 		    usb_dev_descr->idVendor,
+ 		    if_descr.bInterfaceClass);
+ 
++		/* 5a) usbif,class8.6.62 if it offers UAS */
++		if (usba_if_offers_uas(child_ud, usb_cfg, usb_cfg_length,
++		    intf, &if_descr)) {
++			(void) sprintf(usba_name[n++],
++			    "usbif,class%x.%x.%x",
++			    USB_CLASS_MASS_STORAGE,
++			    USB_SUBCLS_MS_SCSI, USB_PROTO_MS_UAS);
++		}
++
+ 		/* 6) usbif,classIC.ISC.IPROTO */
+ 		(void) sprintf(usba_name[n++],
+ 		    "usbif,class%x.%x.%x",
+diff --git a/usr/src/uts/common/io/usb/usba/usbai_pipe_mgmt.c b/usr/src/uts/common/io/usb/usba/usbai_pipe_mgmt.c
+index 455774b1..2178b55d 100644
+--- a/usr/src/uts/common/io/usb/usba/usbai_pipe_mgmt.c
++++ b/usr/src/uts/common/io/usb/usba/usbai_pipe_mgmt.c
+@@ -1723,9 +1723,18 @@ usba_persistent_pipe_open(usba_device_t *usba_device)
+ 				mutex_exit(&ph_impl->usba_ph_mutex);
+ 				mutex_exit(&usba_device->usb_mutex);
+ 
++				/*
++				 * The default pipe is opened as such (NULL
++				 * descriptor). Its saved descriptor carries
++				 * the device's bMaxPacketSize0, so it no
++				 * longer matches usba_default_ep_descr, and
++				 * usb_pipe_open() refuses it as an endpoint
++				 * without SuperSpeed data on USB 3 devices:
++				 * usb_reset_device() then always failed.
++				 */
+ 				rval = usb_pipe_open(ph_impl->usba_ph_dip,
+-				    &ph_impl->usba_ph_ep,
+-				    &ph_impl->usba_ph_policy,
++				    (i == 0) ? NULL : &ph_impl->usba_ph_ep,
++				    (i == 0) ? NULL : &ph_impl->usba_ph_policy,
+ 				    USB_FLAGS_SLEEP | USBA_FLAGS_PRIVILEGED,
+ 				    &pipe_handle);
+ 
+diff --git a/usr/src/uts/common/io/usb/usba/usbai_req.c b/usr/src/uts/common/io/usb/usba/usbai_req.c
+index 3a991852..e5273d3d 100644
+--- a/usr/src/uts/common/io/usb/usba/usbai_req.c
++++ b/usr/src/uts/common/io/usb/usba/usbai_req.c
+@@ -762,9 +762,16 @@ usba_req_normal_cb(usba_req_wrapper_t *req_wrp)
+ 	switch (req_wrp->wr_ph_data->p_ep.bmAttributes &
+ 	    USB_EP_ATTR_MASK) {
+ 	case USB_EP_ATTR_CONTROL:
+-	case USB_EP_ATTR_BULK:
+ 		usba_pipe_new_state(ph_data, USB_PIPE_STATE_IDLE);
+ 		break;
++	case USB_EP_ATTR_BULK:
++		/*
++		 * Requests on a pipe with streams are outstanding together;
++		 * this one is counted in p_req_count until the end below.
++		 */
++		if (ph_data->p_nstreams == 0 || ph_data->p_req_count <= 1)
++			usba_pipe_new_state(ph_data, USB_PIPE_STATE_IDLE);
++		break;
+ 	case USB_EP_ATTR_INTR:
+ 		if ((direction == USB_EP_DIR_IN) &&
+ 		    (USBA_WRP2INTR_REQ(req_wrp)->intr_attributes &
+@@ -1538,6 +1545,15 @@ usb_pipe_bulk_xfer(usb_pipe_handle_t	pipe_handle,
+ 	mutex_enter(&ph_data->p_mutex);
+ 	usba_device = ph_data->p_usba_device;
+ 
++	/* a pipe with streams takes transfers only for a stream */
++	if (ph_data->p_nstreams != 0) {
++		mutex_exit(&ph_data->p_mutex);
++
++		usba_release_ph_data(ph_data->p_ph_impl);
++
++		return (USB_INVALID_REQUEST);
++	}
++
+ 	if ((rval = usba_check_req(ph_data, (usb_opaque_t)req, usb_flags,
+ 	    USB_EP_ATTR_BULK)) != USB_SUCCESS) {
+ 		mutex_exit(&ph_data->p_mutex);
+@@ -1620,6 +1636,224 @@ usb_pipe_bulk_xfer(usb_pipe_handle_t	pipe_handle,
+ }
+ 
+ 
++/*
++ * USB 3 bulk streams, see usbai_private.h.
++ */
++static usba_hcdi_ops_t *
++usba_stream_ops(usba_pipe_handle_data_t *ph_data)
++{
++	usba_hcdi_ops_t *ops = ph_data->p_usba_device->usb_hcdi_ops;
++
++	if (ops->usba_hcdi_ops_version < HCDI_OPS_VERSION_3 ||
++	    ops->usba_hcdi_pipe_alloc_streams == NULL ||
++	    ops->usba_hcdi_pipe_free_streams == NULL ||
++	    ops->usba_hcdi_pipe_bulk_xfer_stream == NULL ||
++	    ops->usba_hcdi_pipe_cancel_stream == NULL)
++		return (NULL);
++
++	return (ops);
++}
++
++int
++usb_pipe_alloc_streams(usb_pipe_handle_t pipe_handle, uint_t nstreams,
++    uint_t *nallocp, usb_flags_t usb_flags)
++{
++	int			rval;
++	uint_t			n = 0;
++	usba_hcdi_ops_t		*ops;
++	usba_pipe_handle_data_t	*ph_data = usba_hold_ph_data(pipe_handle);
++
++	if (nallocp != NULL)
++		*nallocp = 0;
++
++	if (ph_data == NULL)
++		return (USB_INVALID_PIPE);
++
++	if (nallocp == NULL || nstreams == 0 ||
++	    (ph_data->p_ep.bmAttributes & USB_EP_ATTR_MASK) !=
++	    USB_EP_ATTR_BULK) {
++		usba_release_ph_data(ph_data->p_ph_impl);
++		return (USB_INVALID_ARGS);
++	}
++
++	if ((ops = usba_stream_ops(ph_data)) == NULL) {
++		usba_release_ph_data(ph_data->p_ph_impl);
++		return (USB_NOT_SUPPORTED);
++	}
++
++	mutex_enter(&ph_data->p_mutex);
++	if (ph_data->p_nstreams != 0 || ph_data->p_req_count != 0 ||
++	    usba_get_ph_state(ph_data) != USB_PIPE_STATE_IDLE) {
++		mutex_exit(&ph_data->p_mutex);
++		usba_release_ph_data(ph_data->p_ph_impl);
++		return (USB_FAILURE);
++	}
++	mutex_exit(&ph_data->p_mutex);
++
++	rval = ops->usba_hcdi_pipe_alloc_streams(ph_data, nstreams, &n,
++	    usb_flags);
++	if (rval == USB_SUCCESS) {
++		mutex_enter(&ph_data->p_mutex);
++		ph_data->p_nstreams = n;
++		mutex_exit(&ph_data->p_mutex);
++		*nallocp = n;
++	}
++
++	USB_DPRINTF_L3(DPRINT_MASK_USBAI, usbai_log_handle,
++	    "usb_pipe_alloc_streams: ep 0x%x want %u got %u rval %d",
++	    ph_data->p_ep.bEndpointAddress, nstreams, n, rval);
++
++	usba_release_ph_data(ph_data->p_ph_impl);
++
++	return (rval);
++}
++
++int
++usb_pipe_free_streams(usb_pipe_handle_t pipe_handle, usb_flags_t usb_flags)
++{
++	int			rval;
++	usba_hcdi_ops_t		*ops;
++	usba_pipe_handle_data_t	*ph_data = usba_hold_ph_data(pipe_handle);
++
++	if (ph_data == NULL)
++		return (USB_INVALID_PIPE);
++
++	mutex_enter(&ph_data->p_mutex);
++	if (ph_data->p_nstreams == 0) {
++		mutex_exit(&ph_data->p_mutex);
++		usba_release_ph_data(ph_data->p_ph_impl);
++		return (USB_SUCCESS);
++	}
++	if (ph_data->p_req_count != 0) {
++		mutex_exit(&ph_data->p_mutex);
++		usba_release_ph_data(ph_data->p_ph_impl);
++		return (USB_FAILURE);
++	}
++	mutex_exit(&ph_data->p_mutex);
++
++	ops = usba_stream_ops(ph_data);
++	VERIFY(ops != NULL);
++	rval = ops->usba_hcdi_pipe_free_streams(ph_data, usb_flags);
++	if (rval == USB_SUCCESS) {
++		mutex_enter(&ph_data->p_mutex);
++		ph_data->p_nstreams = 0;
++		mutex_exit(&ph_data->p_mutex);
++	}
++
++	usba_release_ph_data(ph_data->p_ph_impl);
++
++	return (rval);
++}
++
++/*
++ * Return the transfers queued on one stream with USB_CR_FLUSHED; the other
++ * streams of the pipe keep running. Waits for the host controller, so it
++ * needs USB_FLAGS_SLEEP and must not be called from a transfer callback.
++ */
++int
++usb_pipe_cancel_stream(usb_pipe_handle_t pipe_handle, uint_t stream,
++    usb_flags_t usb_flags)
++{
++	int			rval;
++	usba_hcdi_ops_t		*ops;
++	usba_pipe_handle_data_t	*ph_data;
++
++	if ((usb_flags & USB_FLAGS_SLEEP) == 0 || servicing_interrupt())
++		return (USB_INVALID_CONTEXT);
++
++	if ((ph_data = usba_hold_ph_data(pipe_handle)) == NULL)
++		return (USB_INVALID_PIPE);
++
++	mutex_enter(&ph_data->p_mutex);
++	if (stream == 0 || stream > ph_data->p_nstreams) {
++		mutex_exit(&ph_data->p_mutex);
++		usba_release_ph_data(ph_data->p_ph_impl);
++		return (USB_INVALID_ARGS);
++	}
++	mutex_exit(&ph_data->p_mutex);
++
++	ops = usba_stream_ops(ph_data);
++	VERIFY(ops != NULL);
++	rval = ops->usba_hcdi_pipe_cancel_stream(ph_data, stream, usb_flags);
++
++	usba_release_ph_data(ph_data->p_ph_impl);
++
++	return (rval);
++}
++
++/*
++ * Unlike usb_pipe_bulk_xfer() this never queues in the USBA and never waits:
++ * each request goes to the HCD at once, so that requests for different
++ * streams are outstanding together. The pipe is ACTIVE while any is.
++ */
++int
++usb_pipe_bulk_xfer_stream(usb_pipe_handle_t pipe_handle, usb_bulk_req_t *req,
++    uint_t stream, usb_flags_t usb_flags)
++{
++	int			rval;
++	usba_hcdi_ops_t		*ops;
++	usb_pipe_state_t	pipe_state;
++	usba_pipe_handle_data_t	*ph_data = usba_hold_ph_data(pipe_handle);
++
++	if (ph_data == NULL)
++		return (USB_INVALID_PIPE);
++
++	if (usb_flags & USB_FLAGS_SLEEP) {
++		usba_release_ph_data(ph_data->p_ph_impl);
++		return (USB_INVALID_ARGS);
++	}
++
++	mutex_enter(&ph_data->p_mutex);
++	if (stream == 0 || stream > ph_data->p_nstreams) {
++		mutex_exit(&ph_data->p_mutex);
++		usba_release_ph_data(ph_data->p_ph_impl);
++		return (USB_INVALID_ARGS);
++	}
++
++	if ((rval = usba_check_req(ph_data, (usb_opaque_t)req, usb_flags,
++	    USB_EP_ATTR_BULK)) != USB_SUCCESS) {
++		mutex_exit(&ph_data->p_mutex);
++		usba_release_ph_data(ph_data->p_ph_impl);
++		return (rval);
++	}
++
++	pipe_state = usba_get_ph_state(ph_data);
++	if (pipe_state != USB_PIPE_STATE_IDLE &&
++	    pipe_state != USB_PIPE_STATE_ACTIVE) {
++		mutex_exit(&ph_data->p_mutex);
++		usba_release_ph_data(ph_data->p_ph_impl);
++		if (req->bulk_completion_reason == USB_CR_OK)
++			req->bulk_completion_reason = USB_CR_PIPE_RESET;
++		return (USB_PIPE_ERROR);
++	}
++
++	ph_data->p_req_count++;
++	usba_pipe_new_state(ph_data, USB_PIPE_STATE_ACTIVE);
++	mutex_exit(&ph_data->p_mutex);
++
++	ops = usba_stream_ops(ph_data);
++	VERIFY(ops != NULL);
++	rval = ops->usba_hcdi_pipe_bulk_xfer_stream(ph_data, req, stream,
++	    usb_flags);
++
++	if (rval != USB_SUCCESS) {
++		if (req->bulk_completion_reason == USB_CR_OK)
++			req->bulk_completion_reason = usba_rval2cr(rval);
++		mutex_enter(&ph_data->p_mutex);
++		ph_data->p_req_count--;
++		ASSERT(ph_data->p_req_count >= 0);
++		if (ph_data->p_req_count == 0 &&
++		    usba_get_ph_state(ph_data) == USB_PIPE_STATE_ACTIVE)
++			usba_pipe_new_state(ph_data, USB_PIPE_STATE_IDLE);
++		mutex_exit(&ph_data->p_mutex);
++	}
++
++	usba_release_ph_data(ph_data->p_ph_impl);
++
++	return (rval);
++}
++
++
+ /*
+  * usb_pipe_bulk_transfer_size:
+  *	- request HCD to return bulk max transfer data size
+diff --git a/usr/src/uts/common/sys/usb/hcd/xhci/xhci.h b/usr/src/uts/common/sys/usb/hcd/xhci/xhci.h
+index 9918023b..e3c6ee85 100644
+--- a/usr/src/uts/common/sys/usb/hcd/xhci/xhci.h
++++ b/usr/src/uts/common/sys/usb/hcd/xhci/xhci.h
+@@ -336,6 +336,7 @@ typedef struct xhci_transfer {
+ 	uint_t			xt_timeout;
+ 	usb_cr_t		xt_cr;
+ 	boolean_t		xt_data_tohost;
++	uint_t			xt_stream;	/* 0 unless the ep has streams */
+ 	xhci_trb_t		*xt_trbs;
+ 	uint64_t		*xt_trbs_pa;
+ 	usb_isoc_pkt_descr_t	*xt_isoc;
+@@ -553,6 +554,47 @@ typedef struct xhci_endpoint_params {
+ 	uint_t			xepp_cerr;
+ } xhci_endpoint_params_t;
+ 
++/*
++ * USB 3 bulk streams (xHCI 1.2 / 4.12). An endpoint with streams has a linear
++ * Primary Stream Context Array in place of its single transfer ring. Entry 0
++ * is reserved; entries 1 to xep_nstreams each point to the transfer ring of
++ * that stream. Transfers complete in order within one stream, but in any order
++ * across streams. While an endpoint has streams, xep_ring and xep_transfers
++ * stay unused and every transfer carries its stream ID in xt_stream.
++ */
++#pragma pack(1)
++typedef struct xhci_stream_context {
++	uint64_t	xstc_dequeue;	/* ring PA | SCT | DCS */
++	uint32_t	xstc_edtla;	/* Stopped EDTLA */
++	uint32_t	xstc_reserved;
++} xhci_stream_context_t;
++#pragma pack()
++
++/*
++ * Stream Context Type 1: a primary transfer ring (xHCI 1.2 / 6.2.4.1).
++ */
++#define	XHCI_STRCTX_SCT_PRIMARY_RING	1
++#define	XHCI_STRCTX_SET_SCT(x)		(((x) & 0x7) << 1)
++
++/*
++ * The smallest primary stream array is 4 entries (MaxPStreams 1). We keep the
++ * largest one modest: a UAS device uses one stream per outstanding command.
++ */
++#define	XHCI_STREAMS_MIN_ARRAY	4
++#define	XHCI_STREAMS_MAX	256
++
++/*
++ * The Stream ID goes in the upper 16 bits of an endpoint doorbell and of a
++ * Set TR Dequeue Pointer command (xHCI 1.2 / 5.6, 6.4.3.9).
++ */
++#define	XHCI_DB_SET_STREAM(x)		(((x) & 0xffff) << 16)
++#define	XHCI_TRB_SET_STREAM(x)		(((x) & 0xffff) << 16)
++
++typedef struct xhci_stream {
++	xhci_ring_t		xs_ring;
++	list_t			xs_transfers;
++} xhci_stream_t;
++
+ typedef struct xhci_endpoint {
+ 	struct xhci		*xep_xhci;
+ 	struct xhci_device	*xep_xd;
+@@ -565,6 +607,10 @@ typedef struct xhci_endpoint {
+ 	usba_pipe_handle_data_t	*xep_pipe;
+ 	xhci_ring_t		xep_ring;
+ 	xhci_endpoint_params_t	xep_params;
++	uint_t			xep_nstreams;	/* 0: no streams */
++	xhci_stream_t		*xep_streams;	/* [0] unused */
++	uint_t			xep_sctx_len;	/* stream context entries */
++	xhci_dma_buffer_t	xep_sctx;	/* stream context array */
+ } xhci_endpoint_t;
+ 
+ typedef struct xhci_device {
+@@ -632,9 +678,18 @@ typedef enum xhci_attach_seq {
+ } xhci_attach_seq_t;
+ 
+ typedef enum xhci_state_flags {
+-	XHCI_S_ERROR		= 0x1 << 0
++	XHCI_S_ERROR		= 0x1 << 0,
++	/*
++	 * The controller no longer responds: its registers read as all ones.
++	 * This happens when it is powered off or removed underneath us, e.g.
++	 * the xHCI of an Intel Thunderbolt controller. No reset is attempted;
++	 * service stops until the instance is detached.
++	 */
++	XHCI_S_GONE		= 0x1 << 1
+ } xhci_state_flags_t;
+ 
++#define	XHCI_S_DEAD	(XHCI_S_ERROR | XHCI_S_GONE)
++
+ typedef struct xhci {
+ 	dev_info_t		*xhci_dip;
+ 	xhci_attach_seq_t	xhci_seq;
+@@ -792,7 +847,7 @@ extern int xhci_command_evaluate_context(xhci_t *, xhci_device_t *);
+ extern int xhci_command_reset_endpoint(xhci_t *, xhci_device_t *,
+     xhci_endpoint_t *);
+ extern int xhci_command_set_tr_dequeue(xhci_t *, xhci_device_t *,
+-    xhci_endpoint_t *);
++    xhci_endpoint_t *, uint_t);
+ extern int xhci_command_stop_endpoint(xhci_t *, xhci_device_t *,
+     xhci_endpoint_t *);
+ 
+@@ -852,6 +907,7 @@ extern void xhci_put64(xhci_t *, xhci_reg_type_t, uintptr_t, uint64_t);
+  * Runtime FM related functions
+  */
+ extern void xhci_fm_runtime_reset(xhci_t *);
++extern boolean_t xhci_reg_gone(xhci_t *, uint32_t);
+ 
+ /*
+  * Endpoint related functions
+@@ -881,6 +937,17 @@ extern int xhci_endpoint_quiesce(xhci_t *, xhci_device_t *, xhci_endpoint_t *);
+ extern int xhci_endpoint_schedule(xhci_t *, xhci_device_t *, xhci_endpoint_t *,
+     xhci_transfer_t *, boolean_t);
+ extern int xhci_endpoint_ring(xhci_t *, xhci_device_t *, xhci_endpoint_t *);
++extern int xhci_endpoint_ring_stream(xhci_t *, xhci_device_t *,
++    xhci_endpoint_t *, uint_t);
++extern xhci_ring_t *xhci_endpoint_xfer_ring(xhci_endpoint_t *, uint_t);
++extern list_t *xhci_endpoint_xfer_list(xhci_endpoint_t *, uint_t);
++extern boolean_t xhci_endpoint_has_transfers(xhci_endpoint_t *);
++extern int xhci_endpoint_alloc_streams(xhci_t *, xhci_device_t *,
++    xhci_endpoint_t *, uint_t, uint_t *);
++extern int xhci_endpoint_free_streams(xhci_t *, xhci_device_t *,
++    xhci_endpoint_t *);
++extern int xhci_endpoint_cancel_stream(xhci_t *, xhci_device_t *,
++    xhci_endpoint_t *, uint_t);
+ extern boolean_t xhci_endpoint_transfer_callback(xhci_t *, xhci_trb_t *);
+ 
+ extern xhci_transfer_t *xhci_endpoint_determine_transfer(xhci_t *,
+diff --git a/usr/src/uts/common/sys/usb/scsa2usb/scsa2usb.h b/usr/src/uts/common/sys/usb/scsa2usb/scsa2usb.h
+index a161530e..76ac0924 100644
+--- a/usr/src/uts/common/sys/usb/scsa2usb/scsa2usb.h
++++ b/usr/src/uts/common/sys/usb/scsa2usb/scsa2usb.h
+@@ -56,6 +56,14 @@ extern "C" {
+  */
+ #define	SCSA2USB_MAX_BULK_XFER_SIZE	(64 * 1024)
+ 
++/*
++ * SuperSpeed devices get bigger transfers: at 64 KB per command the
++ * per-command overhead (CBW, CSW, completion, next command) limits a USB 3
++ * disk to about a quarter of its speed. The host controller's own limit
++ * still applies on top of this.
++ */
++#define	SCSA2USB_MAX_SS_BULK_XFER_SIZE	(512 * 1024)
++
+ /*
+  * Identify devices with quirks of implementation that we need to work around:
+  */
+diff --git a/usr/src/uts/common/sys/usb/usba/hcdi.h b/usr/src/uts/common/sys/usb/usba/hcdi.h
+index b5762740..a9253d00 100644
+--- a/usr/src/uts/common/sys/usb/usba/hcdi.h
++++ b/usr/src/uts/common/sys/usb/usba/hcdi.h
+@@ -53,7 +53,8 @@ extern "C" {
+ #define	HCDI_OPS_VERSION_0 0
+ #define	HCDI_OPS_VERSION_1 1
+ #define	HCDI_OPS_VERSION_2 2
+-#define	HCDI_OPS_VERSION	HCDI_OPS_VERSION_2
++#define	HCDI_OPS_VERSION_3 3
++#define	HCDI_OPS_VERSION	HCDI_OPS_VERSION_3
+ 
+ typedef struct usba_hcdi_ops {
+ 	int	usba_hcdi_ops_version;	/* implementation version */
+@@ -230,6 +231,31 @@ typedef struct usba_hcdi_ops {
+ 		usba_device_t			*usba_device,
+ 		uint8_t				nports,
+ 		uint8_t				think_time);
++
++	/*
++	 * VERSION 3 ops: USB 3 bulk streams. An HCD without stream support
++	 * leaves them NULL.
++	 */
++	int	(*usba_hcdi_pipe_alloc_streams)(
++		usba_pipe_handle_data_t		*pipe_handle,
++		uint_t				nstreams,
++		uint_t				*nallocated,
++		usb_flags_t			usb_flags);
++
++	int	(*usba_hcdi_pipe_free_streams)(
++		usba_pipe_handle_data_t		*pipe_handle,
++		usb_flags_t			usb_flags);
++
++	int	(*usba_hcdi_pipe_bulk_xfer_stream)(
++		usba_pipe_handle_data_t		*pipe_handle,
++		usb_bulk_req_t			*bulk_req,
++		uint_t				stream,
++		usb_flags_t			usb_flags);
++
++	int	(*usba_hcdi_pipe_cancel_stream)(
++		usba_pipe_handle_data_t		*pipe_handle,
++		uint_t				stream,
++		usb_flags_t			usb_flags);
+ } usba_hcdi_ops_t;
+ 
+ 
+diff --git a/usr/src/uts/common/sys/usb/usba/usba_types.h b/usr/src/uts/common/sys/usb/usba/usba_types.h
+index e09bacb8..30b4b0e7 100644
+--- a/usr/src/uts/common/sys/usb/usba/usba_types.h
++++ b/usr/src/uts/common/sys/usb/usba/usba_types.h
+@@ -139,6 +139,12 @@ typedef struct	usba_pipe_handle_data {
+ 	/* flag for special things */
+ 	uint_t			p_spec_flag;
+ 
++	/*
++	 * USB 3 bulk streams 1 to p_nstreams allocated on this pipe; 0 if
++	 * none. Kept last so that HCDs built before it still match.
++	 */
++	uint_t			p_nstreams;
++
+ } usba_pipe_handle_data_t;
+ 
+ #define	USBA_PH_FLAG_USE_SOFT_INTR	0x1
+diff --git a/usr/src/uts/common/sys/usb/usba/usbai_private.h b/usr/src/uts/common/sys/usb/usba/usbai_private.h
+index 29661184..33f0f5bc 100644
+--- a/usr/src/uts/common/sys/usb/usba/usbai_private.h
++++ b/usr/src/uts/common/sys/usb/usba/usbai_private.h
+@@ -88,6 +88,45 @@ int		usb_rval2errno(int rval);
+ /* default timeout for control requests (in seconds) */
+ #define	USB_PIPE_TIMEOUT	3
+ 
++/*
++ * USB 3 bulk streams, as used by USB Attached SCSI.
++ *
++ * usb_pipe_alloc_streams() gives an open, idle bulk pipe of a SuperSpeed
++ * device the streams 1 to n, n being at most nstreams and what the device and
++ * the host controller support; n is returned in *nallocp. Call it before the
++ * first transfer on the pipe. Afterwards the pipe only takes transfers through
++ * usb_pipe_bulk_xfer_stream(), always asynchronous (no USB_FLAGS_SLEEP).
++ * These are not queued by the USBA: transfers for different streams are
++ * outstanding at the same time, in order within a stream.
++ *
++ * usb_pipe_cancel_stream() returns the transfers queued on one stream with
++ * USB_CR_FLUSHED and leaves the other streams running; it sleeps.
++ *
++ * usb_pipe_free_streams() takes them away again; usb_pipe_close() does so too.
++ * USB_NOT_SUPPORTED means the device, the pipe or the host controller has no
++ * streams.
++ */
++int usb_pipe_alloc_streams(
++	usb_pipe_handle_t	pipe_handle,
++	uint_t			nstreams,
++	uint_t			*nallocp,
++	usb_flags_t		flags);
++
++int usb_pipe_free_streams(
++	usb_pipe_handle_t	pipe_handle,
++	usb_flags_t		flags);
++
++int usb_pipe_bulk_xfer_stream(
++	usb_pipe_handle_t	pipe_handle,
++	usb_bulk_req_t		*req,
++	uint_t			stream,
++	usb_flags_t		flags);
++
++int usb_pipe_cancel_stream(
++	usb_pipe_handle_t	pipe_handle,
++	uint_t			stream,
++	usb_flags_t		flags);
++
+ /*
+  * usb_pipe_sync_ctrl_xfer():
+  *	for simple synchronous control transactions this wrapper function
+diff --git a/usr/src/uts/common/sys/usb/usbai.h b/usr/src/uts/common/sys/usb/usbai.h
+index dc4ab695..c6db697c 100644
+--- a/usr/src/uts/common/sys/usb/usbai.h
++++ b/usr/src/uts/common/sys/usb/usbai.h
+@@ -2659,6 +2659,7 @@ void usb_unregister_dev_driver(dev_info_t *dip);
+ #define	USB_PROTO_MS_CBI		0x01    /* USB CBI Protocol */
+ #define	USB_PROTO_MS_ISD_1999_SILICN	0x02    /* ZIP Protocol */
+ #define	USB_PROTO_MS_BULK_ONLY		0x50    /* USB Bulk Only Protocol */
++#define	USB_PROTO_MS_UAS		0x62    /* USB Attached SCSI */
+ 
+ /* Hub subclass and protocols */
+ #define	USB_PROTO_HUB_FULL		0x00	/* Full Speed Protocol */
+diff --git a/usr/src/uts/intel/Makefile.intel b/usr/src/uts/intel/Makefile.intel
+index 334ced6f..73bc79c9 100644
+--- a/usr/src/uts/intel/Makefile.intel
++++ b/usr/src/uts/intel/Makefile.intel
+@@ -472,6 +472,7 @@ DRV_KMODS	+= ohci
+ DRV_KMODS	+= usb_mid
+ DRV_KMODS	+= usb_ia
+ DRV_KMODS	+= scsa2usb
++DRV_KMODS	+= uas
+ DRV_KMODS	+= usbprn
+ DRV_KMODS	+= ugen
+ DRV_KMODS	+= usbser
+diff --git a/usr/src/uts/intel/uas/Makefile b/usr/src/uts/intel/uas/Makefile
+new file mode 100644
+index 00000000..c251d401
+--- /dev/null
++++ b/usr/src/uts/intel/uas/Makefile
+@@ -0,0 +1,41 @@
++#
++# This file and its contents are supplied under the terms of the
++# Common Development and Distribution License ("CDDL"), version 1.0.
++# You may only use this file in accordance with the terms of version
++# 1.0 of the CDDL.
++#
++# A full copy of the text of the CDDL should have accompanied this
++# source.  A copy of the CDDL is also available via the Internet at
++# http://www.illumos.org/license/CDDL.
++#
++
++#
++# Copyright 2026 isoriano1968
++#
++
++UTSBASE	= ../..
++
++MODULE		= uas
++OBJECTS		= $(UAS_OBJS:%=$(OBJS_DIR)/%)
++ROOTMODULE	= $(ROOT_DRV_DIR)/$(MODULE)
++
++include $(UTSBASE)/intel/Makefile.intel
++
++ALL_TARGET	= $(BINARY)
++INSTALL_TARGET	= $(BINARY) $(ROOTMODULE)
++
++LDFLAGS		+= -Nmisc/usba -Nmisc/scsi
++
++.KEEP_STATE:
++
++def:		$(DEF_DEPS)
++
++all:		$(ALL_DEPS)
++
++clean:		$(CLEAN_DEPS)
++
++clobber:	$(CLOBBER_DEPS)
++
++install:	$(INSTALL_DEPS)
++
++include $(UTSBASE)/intel/Makefile.targ
+-- 
+2.56.1
+

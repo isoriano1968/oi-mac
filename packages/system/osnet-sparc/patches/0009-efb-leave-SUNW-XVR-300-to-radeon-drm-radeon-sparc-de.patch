@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 19:14:37 +0100
+Subject: [PATCH] efb: leave SUNW,XVR-300 to radeon (drm-radeon-sparc delivers
+ the alias)
+
+The XVR-300 (ATI RV370) is driven by illumos-drm radeon, packaged as driver/graphics/drm-radeon-sparc, which delivers the SUNW,XVR-300 alias. A device node can have one driver, and two packages declaring the same alias conflict, so efb keeps the XVR-100 and XVR-50 only.
+
+(cherry picked from commit 65a67a4719819d511c9450d76be7839588a31482)
+---
+ usr/src/pkg/manifests/driver-graphics-efb.p5m | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/usr/src/pkg/manifests/driver-graphics-efb.p5m b/usr/src/pkg/manifests/driver-graphics-efb.p5m
+index 4eec918f67..1800829d66 100644
+--- a/usr/src/pkg/manifests/driver-graphics-efb.p5m
++++ b/usr/src/pkg/manifests/driver-graphics-efb.p5m
+@@ -40,9 +40,13 @@ dir  path=kernel group=sys
+ dir  path=kernel/drv group=sys
+ dir  path=kernel/drv/$(ARCH64) group=sys
+ file path=kernel/drv/$(ARCH64)/efb group=sys
++#
++# SUNW,XVR-300 (ATI RV370) is driven by radeon (illumos-drm, package
++# driver/graphics/drm-radeon-sparc), which delivers that alias; a node can
++# have only one driver, so efb keeps the XVR-100 and XVR-50.
++#
+ driver name=efb perms="* 0666 root sys" \
+     alias=SUNW,XVR-100 \
+-    alias=SUNW,XVR-300 \
+     alias=SUNW,XVR-50
+ legacy pkg=SUNWefb \
+     desc="Device driver for the XVR-300/XVR-100, XVR-50 graphics accelerators" \

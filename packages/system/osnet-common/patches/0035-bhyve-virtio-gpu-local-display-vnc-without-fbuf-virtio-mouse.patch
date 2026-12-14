@@ -1,0 +1,1905 @@
+From 417a5f9b9bf0514e5c11088c140b0f2ce3e4a44d Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:01:50 +0100
+Subject: [PATCH] bhyve: virtio-gpu local display (bhyve-viewer), VNC without
+ fbuf, virtio-mouse
+
+display=unix:<path>: the virtio-gpu device gets a display server on a
+UNIX socket (protocol in virtio_gpu_display.h) for a local viewer.
+Scanouts of the 3D renderer go out as dma-bufs of the host GPU
+(virgl_renderer_resource_get_info_ext + get_fd_for_texture2, once per
+resource and connection), so a frame costs no readback in bhyve; 2D
+scanouts and renderers without dma-buf export use one shared-memory
+buffer per head.  After each frame the control queue waits until the
+viewer has drawn it (100 ms at most), which paces the guest to the
+viewer's display.  Keys (set-1 scan codes) and the absolute pointer go
+to the console; the viewer's window size becomes the head's preferred
+mode (VIRTIO_GPU_EVENT_DISPLAY).  VNC keeps working; dma-buf heads are
+read back for it once the viewer goes away.
+
+vnc=unix:<path> | [<address>:]<port>: the console on VNC without an fbuf
+device, so the guest sees one display adapter only (with both, Xorg on
+Linux finds the EFI framebuffer and the virtio GPU and refuses to start
+without a BusID).  The console image is black until the first scanout.
+
+virtio-mouse: a virtio-input relative mouse (5 buttons, both wheels)
+fed through the console (console_rel_event()).  The display server
+offers it to the viewer (VGD_SCAP_REL_POINTER), which sends the motion
+of a captured pointer; games want motion, not tablet positions.
+---
+ usr/src/cmd/bhyve/Makefile.com                |   1 +
+ usr/src/cmd/bhyve/common/console.c            |  34 +
+ usr/src/cmd/bhyve/common/console.h            |  23 +
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c     | 871 +++++++++++++++++-
+ usr/src/cmd/bhyve/common/pci_virtio_mouse.c   | 432 +++++++++
+ usr/src/cmd/bhyve/common/virtio_gpu_display.h | 198 ++++
+ 6 files changed, 1545 insertions(+), 14 deletions(-)
+ create mode 100644 usr/src/cmd/bhyve/common/pci_virtio_mouse.c
+ create mode 100644 usr/src/cmd/bhyve/common/virtio_gpu_display.h
+
+diff --git a/usr/src/cmd/bhyve/Makefile.com b/usr/src/cmd/bhyve/Makefile.com
+index 260fb930..6c5f8288 100644
+--- a/usr/src/cmd/bhyve/Makefile.com
++++ b/usr/src/cmd/bhyve/Makefile.com
+@@ -54,6 +54,7 @@ COMMON_OBJS = \
+ 	pci_virtio_block.o	\
+ 	pci_virtio_console.o	\
+ 	pci_virtio_gpu.o	\
++	pci_virtio_mouse.o	\
+ 	pci_virtio_net.o	\
+ 	pci_virtio_rnd.o	\
+ 	pci_virtio_scsi.o	\
+diff --git a/usr/src/cmd/bhyve/common/console.c b/usr/src/cmd/bhyve/common/console.c
+index 295c0742..b77e9bbd 100644
+--- a/usr/src/cmd/bhyve/common/console.c
++++ b/usr/src/cmd/bhyve/common/console.c
+@@ -46,6 +46,9 @@ static struct {
+ 	ptr_event_func_t	ptr_event_cb;
+ 	void			*ptr_arg;
+ 	int			ptr_priority;
++
++	rel_event_func_t	rel_event_cb;
++	void			*rel_arg;
+ } console;
+ 
+ void
+@@ -54,6 +57,13 @@ console_init(int w, int h, void *fbaddr)
+ 	console.gc = bhyvegc_init(w, h, fbaddr);
+ }
+ 
++/* A display device made the console image (fbuf, or virtio-gpu vnc=). */
++bool
++console_initialized(void)
++{
++	return (console.gc != NULL);
++}
++
+ void
+ console_set_fbaddr(void *fbaddr)
+ {
+@@ -130,3 +140,27 @@ console_ptr_event(uint8_t button, int x, int y)
+ 	if (console.ptr_event_cb)
+ 		(*console.ptr_event_cb)(button, x, y, console.ptr_arg);
+ }
++
++bool
++console_rel_register(rel_event_func_t event_cb, void *arg)
++{
++	if (console.rel_event_cb != NULL)
++		return (false);
++	console.rel_arg = arg;
++	console.rel_event_cb = event_cb;
++	return (true);
++}
++
++bool
++console_rel_available(void)
++{
++	return (console.rel_event_cb != NULL);
++}
++
++void
++console_rel_event(uint32_t buttons, int dx, int dy, int wheel, int hwheel)
++{
++	if (console.rel_event_cb != NULL)
++		(*console.rel_event_cb)(buttons, dx, dy, wheel, hwheel,
++		    console.rel_arg);
++}
+diff --git a/usr/src/cmd/bhyve/common/console.h b/usr/src/cmd/bhyve/common/console.h
+index e49a9b36..6112322b 100644
+--- a/usr/src/cmd/bhyve/common/console.h
++++ b/usr/src/cmd/bhyve/common/console.h
+@@ -29,6 +29,9 @@
+ #ifndef _CONSOLE_H_
+ #define	_CONSOLE_H_
+ 
++#include <stdbool.h>
++#include <stdint.h>
++
+ struct bhyvegc;
+ 
+ typedef void (*fb_render_func_t)(struct bhyvegc *gc, void *arg);
+@@ -36,6 +39,7 @@ typedef void (*kbd_event_func_t)(int down, uint32_t keysym, uint32_t keycode, vo
+ typedef void (*ptr_event_func_t)(uint8_t mask, int x, int y, void *arg);
+ 
+ void console_init(int w, int h, void *fbaddr);
++bool console_initialized(void);
+ 
+ void console_set_fbaddr(void *fbaddr);
+ 
+@@ -56,4 +60,23 @@ void console_key_event(int down, uint32_t keysym, uint32_t keycode);
+ void console_ptr_register(ptr_event_func_t event_cb, void *arg, int pri);
+ void console_ptr_event(uint8_t button, int x, int y);
+ 
++/*
++ * Relative pointer (virtio-mouse): motion, wheel clicks and the state of
++ * the buttons below.  One device may register; console_rel_available()
++ * tells a display whether relative motion reaches the guest.
++ */
++#define	CONSOLE_REL_LEFT	0x01
++#define	CONSOLE_REL_MIDDLE	0x02
++#define	CONSOLE_REL_RIGHT	0x04
++#define	CONSOLE_REL_SIDE	0x08
++#define	CONSOLE_REL_EXTRA	0x10
++
++typedef void (*rel_event_func_t)(uint32_t buttons, int dx, int dy, int wheel,
++    int hwheel, void *arg);
++
++bool console_rel_register(rel_event_func_t event_cb, void *arg);
++bool console_rel_available(void);
++void console_rel_event(uint32_t buttons, int dx, int dy, int wheel,
++    int hwheel);
++
+ #endif /* _CONSOLE_H_ */
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 76bcc81a..7493bea7 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -66,6 +66,17 @@
+  *			(default 1024)
+  *	venus=on	offer the Venus (Vulkan) context type, run by
+  *			virglrenderer's render server (needs blob=on)
++ *	display=unix:<path>
++ *			also show the scanouts in a local viewer
++ *			(bhyve-viewer) that connects to this UNIX socket,
++ *			and take its keyboard and pointer input
++ *	vnc=unix:<path> | vnc=[<IPv4 address>:]<port>
++ *			serve the console on VNC (RFB) without an fbuf
++ *			device: guests that should drive only the virtio
++ *			GPU (no EFI framebuffer, so X and Wayland find
++ *			one card).  Until the guest sets a scanout, and
++ *			after a device reset, the console is black.  With
++ *			an fbuf device as well, its VNC server is added.
+  *	debug=true	log every command
+  *
+  * Blob mappings: RESOURCE_MAP_BLOB exports the host buffer of a resource
+@@ -73,12 +84,38 @@
+  * offset in the host-visible region (vm_map_hostmem); the pages stay pinned
+  * until RESOURCE_UNMAP_BLOB.  When the guest moves or disables BAR 4, the
+  * mappings follow.
++ *
++ * Local display (display=unix:<path>, protocol in virtio_gpu_display.h): a
++ * viewer gets each scanout as a buffer it can draw directly.  Resources of
++ * the 3D renderer go out as dma-bufs of the host GPU (exported once per
++ * resource and connection), so a frame costs no copy in bhyve: RESOURCE_FLUSH
++ * only tells the viewer the damage.  Everything else (2D without virgl, or a
++ * renderer that cannot export) goes through one shared-memory buffer per
++ * head, which RESOURCE_FLUSH updates.  After a frame the control queue waits
++ * until the viewer has drawn it (or VTGPU_DISP_TIMEOUT_MS passed), which
++ * paces the guest to the viewer's display and keeps it out of a buffer that
++ * is being shown.  While a viewer is attached, dma-buf heads are not read
++ * back for the console image (VNC shows them stale); when it goes away, they
++ * are read back once.  Keys and the absolute pointer go to the console (PS/2
++ * keyboard, xhci tablet); the relative motion of a viewer that captured the
++ * host pointer goes to a virtio-mouse device, if the VM has one.
+  */
+ 
++#ifndef __FreeBSD__
++/* struct msghdr with msg_control (SCM_RIGHTS), as XPG4.2 has it */
++#define	_XPG4_2
++#ifndef __EXTENSIONS__
++#define	__EXTENSIONS__
++#endif
++#endif
++
+ #include <sys/param.h>
+ #include <sys/linker_set.h>
+ #include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/uio.h>
++#include <sys/un.h>
+ 
+ #include <sys/queue.h>
+ 
+@@ -86,6 +123,7 @@
+ #include <dlfcn.h>
+ #include <err.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <inttypes.h>
+ #include <pthread.h>
+ #include <pthread_np.h>
+@@ -107,10 +145,13 @@
+ #include "console.h"
+ #include "debug.h"
+ #include "iov.h"
++#include "mevent.h"
+ #include "pci_emul.h"
+ #include "privileges.h"
++#include "rfb.h"
+ #include "virtio.h"
+ #include "virtio_gpu.h"
++#include "virtio_gpu_display.h"
+ 
+ static int pci_vtgpu_debug;
+ #define	DPRINTF(params) if (pci_vtgpu_debug) PRINTLN params
+@@ -191,6 +232,22 @@ struct virgl_resource_info {
+ 	uint8_t	reserved[64];		/* room for later library versions */
+ };
+ 
++/* virgl_renderer_resource_get_info_ext(), version 1 */
++struct virgl_resource_info_ext {
++	int		version;
++	struct {
++		uint32_t handle, virgl_format, width, height, depth, flags;
++		uint32_t tex_id, stride;
++		int	drm_fourcc;
++		int	fd;
++	} base;
++	bool		has_dmabuf_export;
++	int		planes;
++	uint64_t	modifiers;
++	void		*d3d_tex2d;
++	uint8_t		reserved[64];
++};
++
+ struct vtgpu_virgl {
+ 	void	*handle;
+ 	int	(*init)(void *, int, struct virgl_callbacks *);
+@@ -217,6 +274,9 @@ struct vtgpu_virgl {
+ 		    unsigned int);
+ 	int	(*create_fence)(int, uint32_t);
+ 	void	*(*get_cursor_data)(uint32_t, uint32_t *, uint32_t *);
++	/* display=, optional */
++	int	(*resource_get_info_ext)(int, struct virgl_resource_info_ext *);
++	int	(*get_fd_for_texture2)(uint32_t, int *, int *, int *);
+ 	/* blob=on */
+ 	int	(*resource_create_blob)(const struct virgl_blob_args *);
+ 	int	(*resource_export_blob)(uint32_t, uint32_t *, int *);
+@@ -258,6 +318,7 @@ struct vtgpu_resource {
+ 	uint32_t	vr_goffset;	/* blob scanout: first pixel */
+ 	int		vr_map_fd;	/* mapped blob: its buffer, else -1 */
+ 	uint64_t	vr_map_off;	/* mapped blob: in the region */
++	uint32_t	vr_vconn;	/* viewer connection that has it */
+ };
+ 
+ struct vtgpu_scanout {
+@@ -265,6 +326,11 @@ struct vtgpu_scanout {
+ 	struct virtio_gpu_rect	vs_rect;	/* part of vs_res shown */
+ 	uint32_t		vs_xpos;	/* x in the host image */
+ 	bool			vs_placed;	/* fits in the host image */
++	bool			vs_vdirty;	/* viewer needs a new SCANOUT */
++	uint32_t		vs_vkind;	/* VGD_BUF_* the viewer has */
++	uint32_t		vs_vw, vs_vh;	/* VGD_BUF_SHM: its size */
++	uint32_t		vs_pref_w;	/* preferred mode */
++	uint32_t		vs_pref_h;
+ };
+ 
+ struct vtgpu_cursor {
+@@ -286,7 +352,6 @@ struct pci_vtgpu_softc {
+ 
+ 	struct virtio_gpu_config vg_cfg;
+ 	uint32_t		vg_heads;
+-	uint32_t		vg_pref_w, vg_pref_h;
+ 	size_t			vg_hostmem_max;
+ 	size_t			vg_hostmem;
+ 
+@@ -314,8 +379,41 @@ struct pci_vtgpu_softc {
+ 	uint64_t		vg_hv_size;	/* host-visible region, BAR 4 */
+ 	uint64_t		vg_hv_addr;	/* where it decodes; 0: off */
+ 	uint32_t		vg_capsets[3];	/* by GET_CAPSET_INFO index */
++
++	/* display=unix:<path> */
++	const char		*vg_disp_path;
++	struct mevent		*vg_disp_levp;	/* the listening socket */
++	struct mevent		*vg_disp_cevp;	/* the viewer's socket */
++	int			vg_disp_fd;	/* the viewer; -1: none */
++	uint32_t		vg_disp_caps;	/* VGD_CAP_* of the viewer */
++	uint32_t		vg_disp_conn;	/* connection number */
++	bool			vg_disp_hello;	/* worker: send the state */
++	bool			vg_disp_gone;	/* worker: viewer went away */
++	uint32_t		vg_disp_frames;	/* frames not yet drawn */
++	struct timespec		vg_disp_deadline;
++	int			vg_disp_shm_fd[VTGPU_MAX_HEADS];
++	uint32_t		*vg_disp_shm[VTGPU_MAX_HEADS];
++	uint8_t			*vg_disp_rbuf;	/* mevent thread: input */
++	size_t			vg_disp_rlen;
++	uint32_t		vg_disp_xpos[VTGPU_MAX_HEADS];	/* atomic */
+ };
+ 
++#define	VTGPU_DISP_TIMEOUT_MS	100
++#define	VTGPU_DISP_SHM_SIZE	((size_t)GC_COLS_MAX * GC_ROWS_MAX * 4)
++#define	VTGPU_DISP_SNDBUF	(1024 * 1024)
++#define	VTGPU_DISP_MAX_IN	256	/* viewer messages are small */
++#define	VTGPU_DISP_RBUF		4096
++#define	VTGPU_DRM_XRGB8888	0x34325258	/* 'X' 'R' '2' '4' */
++#define	VTGPU_DRM_MOD_INVALID	0x00ffffffffffffffULL
++
++static bool vtgpu_disp_on(const struct pci_vtgpu_softc *);
++static void vtgpu_disp_scanout(struct pci_vtgpu_softc *, uint32_t);
++static void vtgpu_disp_frame(struct pci_vtgpu_softc *, uint32_t, int32_t,
++    int32_t, int32_t, int32_t);
++static void vtgpu_disp_cursor(struct pci_vtgpu_softc *);
++static void vtgpu_disp_buffer_gone(struct pci_vtgpu_softc *,
++    const struct vtgpu_resource *);
++
+ #define	VTGPU_HV_BAR		4
+ #define	VTGPU_DEF_HOSTVIS_MB	1024
+ #define	VIRTIO_GPU_CAPSET_VENUS	4
+@@ -649,6 +747,13 @@ vtgpu_relayout(struct pci_vtgpu_softc *sc)
+ 		h = MAX(h, so->vs_rect.height);
+ 	}
+ 
++	for (i = 0; i < sc->vg_heads; i++) {
++		__atomic_store_n(&sc->vg_disp_xpos[i],
++		    sc->vg_scanout[i].vs_xpos, __ATOMIC_RELAXED);
++		if (sc->vg_scanout[i].vs_vdirty && vtgpu_disp_on(sc))
++			vtgpu_disp_scanout(sc, i);
++	}
++
+ 	if (w == 0 || h == 0) {
+ 		if (sc->vg_shown) {
+ 			console_set_scanout(NULL);
+@@ -678,6 +783,8 @@ vtgpu_relayout(struct pci_vtgpu_softc *sc)
+ static void
+ vtgpu_scanout_disable(struct pci_vtgpu_softc *sc, uint32_t head)
+ {
++	if (sc->vg_scanout[head].vs_res != NULL)
++		sc->vg_scanout[head].vs_vdirty = true;
+ 	sc->vg_scanout[head].vs_res = NULL;
+ 	(void) memset(&sc->vg_scanout[head].vs_rect, 0,
+ 	    sizeof (sc->vg_scanout[head].vs_rect));
+@@ -709,6 +816,7 @@ vtgpu_resource_destroy(struct pci_vtgpu_softc *sc, struct vtgpu_resource *res)
+ 	uint32_t i;
+ 
+ 	vtgpu_blob_unmap(sc, res);
++	vtgpu_disp_buffer_gone(sc, res);
+ 
+ 	for (i = 0; i < sc->vg_heads; i++) {
+ 		if (sc->vg_scanout[i].vs_res == res) {
+@@ -741,6 +849,7 @@ vtgpu_destroy_all(struct pci_vtgpu_softc *sc)
+ 	(void) memset(&sc->vg_cursor, 0, sizeof (sc->vg_cursor));
+ 	while ((res = LIST_FIRST(&sc->vg_resources)) != NULL) {
+ 		vtgpu_blob_unmap(sc, res);
++		vtgpu_disp_buffer_gone(sc, res);
+ 		LIST_REMOVE(res, vr_link);
+ 		vtgpu_resource_detach(res);
+ 		free(res->vr_data);
+@@ -766,8 +875,8 @@ vtgpu_cmd_display_info(struct pci_vtgpu_softc *sc, void *rsp)
+ 
+ 	(void) memset(di->pmodes, 0, sizeof (di->pmodes));
+ 	for (i = 0; i < sc->vg_heads; i++) {
+-		di->pmodes[i].r.width = sc->vg_pref_w;
+-		di->pmodes[i].r.height = sc->vg_pref_h;
++		di->pmodes[i].r.width = sc->vg_scanout[i].vs_pref_w;
++		di->pmodes[i].r.height = sc->vg_scanout[i].vs_pref_h;
+ 		di->pmodes[i].enabled = 1;
+ 	}
+ 	di->hdr.type = VIRTIO_GPU_RESP_OK_DISPLAY_INFO;
+@@ -785,7 +894,8 @@ vtgpu_cmd_get_edid(struct pci_vtgpu_softc *sc, const void *req, void *rsp)
+ 		return (sizeof (re->hdr));
+ 	}
+ 	(void) memset(re->edid, 0, sizeof (re->edid));
+-	vtgpu_edid(re->edid, sc->vg_pref_w, sc->vg_pref_h);
++	vtgpu_edid(re->edid, sc->vg_scanout[ge->scanout].vs_pref_w,
++	    sc->vg_scanout[ge->scanout].vs_pref_h);
+ 	re->size = 128;
+ 	re->padding = 0;
+ 	re->hdr.type = VIRTIO_GPU_RESP_OK_EDID;
+@@ -1228,9 +1338,13 @@ vtgpu_cmd_set_scanout(struct pci_vtgpu_softc *sc, const void *req)
+ 	DPRINTF(("vtgpu: scanout %u: resource %u %ux%u+%u+%u",
+ 	    s->scanout_id, s->resource_id, s->r.width, s->r.height,
+ 	    s->r.x, s->r.y));
++	if (so->vs_res != res || memcmp(&so->vs_rect, &s->r,
++	    sizeof (s->r)) != 0)
++		so->vs_vdirty = true;
+ 	so->vs_res = res;
+ 	so->vs_rect = s->r;
+-	if (sc->vg_vr != NULL)
++	/* With a viewer, vtgpu_disp_scanout() reads back if it has to. */
++	if (sc->vg_vr != NULL && !vtgpu_disp_on(sc))
+ 		vtgpu_virgl_readback(sc, res, &s->r);
+ 	vtgpu_relayout(sc);
+ 	return (VIRTIO_GPU_RESP_OK_NODATA);
+@@ -1256,6 +1370,15 @@ vtgpu_cmd_flush(struct pci_vtgpu_softc *sc, const void *req)
+ 
+ 		if (so->vs_res != res)
+ 			continue;
++		x0 = (int32_t)f->r.x - (int32_t)so->vs_rect.x;
++		y0 = (int32_t)f->r.y - (int32_t)so->vs_rect.y;
++		/* The viewer reads the GPU buffer itself: no readback. */
++		if (so->vs_vkind == VGD_BUF_DMABUF && vtgpu_disp_on(sc)) {
++			vtgpu_disp_frame(sc, i, x0, y0,
++			    x0 + (int32_t)f->r.width,
++			    y0 + (int32_t)f->r.height);
++			continue;
++		}
+ 		if (res->vr_blob || sc->vg_vr != NULL) {
+ 			struct virtio_gpu_rect rr;
+ 			uint32_t rx0 = MAX(f->r.x, so->vs_rect.x);
+@@ -1276,10 +1399,13 @@ vtgpu_cmd_flush(struct pci_vtgpu_softc *sc, const void *req)
+ 			else
+ 				vtgpu_virgl_readback(sc, res, &rr);
+ 		}
+-		x0 = (int32_t)f->r.x - (int32_t)so->vs_rect.x;
+-		y0 = (int32_t)f->r.y - (int32_t)so->vs_rect.y;
+ 		vtgpu_compose(sc, i, x0, y0, x0 + (int32_t)f->r.width,
+ 		    y0 + (int32_t)f->r.height);
++		if (so->vs_vkind == VGD_BUF_SHM && vtgpu_disp_on(sc)) {
++			vtgpu_disp_frame(sc, i, x0, y0,
++			    x0 + (int32_t)f->r.width,
++			    y0 + (int32_t)f->r.height);
++		}
+ 	}
+ 	return (VIRTIO_GPU_RESP_OK_NODATA);
+ }
+@@ -1533,6 +1659,7 @@ vtgpu_cmd_set_scanout_blob(struct pci_vtgpu_softc *sc, const void *req)
+ 
+ 	DPRINTF(("vtgpu: scanout %u: blob %u %ux%u+%u+%u", s->scanout_id,
+ 	    s->resource_id, s->r.width, s->r.height, s->r.x, s->r.y));
++	so->vs_vdirty = true;
+ 	so->vs_res = res;
+ 	so->vs_rect = s->r;
+ 	vtgpu_blob_read(res, &s->r);
+@@ -1858,6 +1985,10 @@ vtgpu_cursor_cmd(struct pci_vtgpu_softc *sc, const void *req, size_t len)
+ 	if (c->vc_scanout >= sc->vg_heads)
+ 		c->vc_visible = false;
+ 
++	if (uc->hdr.type == VIRTIO_GPU_CMD_UPDATE_CURSOR ||
++	    c->vc_visible != was_visible)
++		vtgpu_disp_cursor(sc);
++
+ 	/* Redraw where the cursor was and where it is now. */
+ 	if (was_visible && old_head < sc->vg_heads) {
+ 		vtgpu_compose(sc, old_head, ox0, oy0,
+@@ -1992,6 +2123,624 @@ vtgpu_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring,
+ 	vtgpu_fences_signal(sc, (int32_t)ring, ctx, id);
+ }
+ 
++/*
++ * Local display (display=unix:<path>).  The worker owns the viewer's state
++ * and sends everything; the mevent thread accepts the viewer and reads its
++ * messages.  Both hold vg_mtx, except for input, which goes to the console
++ * without it.
++ */
++static bool
++vtgpu_disp_on(const struct pci_vtgpu_softc *sc)
++{
++	return (sc->vg_disp_fd >= 0 && !sc->vg_disp_hello &&
++	    !sc->vg_disp_gone);
++}
++
++/* The viewer is gone or broken: the worker cleans up. */
++static void
++vtgpu_disp_drop(struct pci_vtgpu_softc *sc, const char *why)
++{
++	if (sc->vg_disp_fd < 0 || sc->vg_disp_gone)
++		return;
++	WPRINTF(("vtgpu: viewer %s", why));
++	sc->vg_disp_gone = true;
++	pthread_cond_signal(&sc->vg_cond);
++}
++
++/*
++ * Send one message.  The socket does not block: a viewer that does not keep
++ * up with a few small messages is dropped.
++ */
++static void
++vtgpu_disp_send(struct pci_vtgpu_softc *sc, uint32_t type, const void *p1,
++    size_t l1, const void *p2, size_t l2, int fd)
++{
++	char cbuf[CMSG_SPACE(sizeof (int))];
++	struct vgd_hdr hdr;
++	struct iovec iov[3];
++	struct msghdr msg;
++	size_t total;
++	ssize_t n;
++
++	if (!vtgpu_disp_on(sc))
++		return;
++	hdr.type = type;
++	hdr.len = (uint32_t)(l1 + l2);
++	iov[0].iov_base = (caddr_t)&hdr;
++	iov[0].iov_len = sizeof (hdr);
++	iov[1].iov_base = (caddr_t)p1;
++	iov[1].iov_len = l1;
++	iov[2].iov_base = (caddr_t)p2;
++	iov[2].iov_len = l2;
++	total = sizeof (hdr) + l1 + l2;
++
++	(void) memset(&msg, 0, sizeof (msg));
++	msg.msg_iov = iov;
++	msg.msg_iovlen = 3;
++	if (fd >= 0) {
++		struct cmsghdr *cm;
++
++		(void) memset(cbuf, 0, sizeof (cbuf));
++		msg.msg_control = cbuf;
++		msg.msg_controllen = sizeof (cbuf);
++		cm = CMSG_FIRSTHDR(&msg);
++		cm->cmsg_level = SOL_SOCKET;
++		cm->cmsg_type = SCM_RIGHTS;
++		cm->cmsg_len = CMSG_LEN(sizeof (int));
++		(void) memcpy(CMSG_DATA(cm), &fd, sizeof (int));
++	}
++	n = sendmsg(sc->vg_disp_fd, &msg, MSG_NOSIGNAL);
++	if (n < 0 || (size_t)n != total) {
++		vtgpu_disp_drop(sc, n < 0 && errno == EAGAIN ?
++		    "does not read its socket, dropped" :
++		    "socket failed, dropped");
++	}
++}
++
++/* Copy rectangle [x0,x1) x [y0,y1) of head `head' into its shared buffer. */
++static void
++vtgpu_disp_shm_copy(struct pci_vtgpu_softc *sc, uint32_t head, int32_t x0,
++    int32_t y0, int32_t x1, int32_t y1)
++{
++	const struct vtgpu_scanout *so = &sc->vg_scanout[head];
++	const struct vtgpu_resource *res = so->vs_res;
++	uint32_t *shm = sc->vg_disp_shm[head];
++	int32_t x, y;
++
++	if (res == NULL || res->vr_data == NULL || shm == NULL)
++		return;
++	for (y = y0; y < y1; y++) {
++		const uint8_t *src = res->vr_data +
++		    (size_t)(so->vs_rect.y + y) * res->vr_stride +
++		    (size_t)(so->vs_rect.x + x0) * 4;
++		uint32_t *dst = &shm[(size_t)y * so->vs_rect.width + x0];
++
++		if (res->vr_format == VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM ||
++		    res->vr_format == VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM) {
++			(void) memcpy(dst, src, (size_t)(x1 - x0) * 4);
++			continue;
++		}
++		for (x = 0; x < x1 - x0; x++, src += 4)
++			dst[x] = vtgpu_to_argb(res->vr_format, src);
++	}
++}
++
++/*
++ * A frame of head `head' is ready (damage in head coordinates): fill the
++ * shared buffer if the head uses one, tell the viewer, and hold the control
++ * queue until the viewer has drawn it.
++ */
++static void
++vtgpu_disp_frame(struct pci_vtgpu_softc *sc, uint32_t head, int32_t x0,
++    int32_t y0, int32_t x1, int32_t y1)
++{
++	const struct vtgpu_scanout *so = &sc->vg_scanout[head];
++	struct vgd_frame fr;
++
++	x0 = MAX(x0, 0);
++	y0 = MAX(y0, 0);
++	x1 = MIN(x1, (int32_t)so->vs_rect.width);
++	y1 = MIN(y1, (int32_t)so->vs_rect.height);
++	if (x0 >= x1 || y0 >= y1 || so->vs_vkind == VGD_BUF_NONE)
++		return;
++	if (so->vs_vkind == VGD_BUF_SHM)
++		vtgpu_disp_shm_copy(sc, head, x0, y0, x1, y1);
++
++	fr.head = head;
++	fr.x = (uint32_t)x0;
++	fr.y = (uint32_t)y0;
++	fr.width = (uint32_t)(x1 - x0);
++	fr.height = (uint32_t)(y1 - y0);
++	vtgpu_disp_send(sc, VGD_FRAME, &fr, sizeof (fr), NULL, 0, -1);
++	if (!vtgpu_disp_on(sc))
++		return;
++
++	if (sc->vg_disp_frames++ == 0) {
++		(void) clock_gettime(CLOCK_REALTIME, &sc->vg_disp_deadline);
++		sc->vg_disp_deadline.tv_nsec +=
++		    VTGPU_DISP_TIMEOUT_MS * 1000000L;
++		if (sc->vg_disp_deadline.tv_nsec >= 1000000000L) {
++			sc->vg_disp_deadline.tv_sec++;
++			sc->vg_disp_deadline.tv_nsec -= 1000000000L;
++		}
++	}
++}
++
++/*
++ * Try to give the viewer the renderer's texture of a resource as a dma-buf.
++ * Returns false when the renderer cannot export it.
++ */
++static bool
++vtgpu_disp_dmabuf(struct pci_vtgpu_softc *sc, uint32_t head,
++    struct vtgpu_resource *res, struct vgd_scanout *vs)
++{
++	struct virgl_resource_info_ext info;
++	int fd = -1, stride = 0, offset = 0;
++	bool known;
++
++	if (sc->vg_vr == NULL || res->vr_blob ||
++	    (sc->vg_disp_caps & VGD_CAP_DMABUF) == 0 ||
++	    sc->vg_vr->resource_get_info_ext == NULL ||
++	    sc->vg_vr->get_fd_for_texture2 == NULL)
++		return (false);
++	(void) memset(&info, 0, sizeof (info));
++	if (sc->vg_vr->resource_get_info_ext((int)res->vr_id, &info) != 0 ||
++	    !info.has_dmabuf_export || info.planes != 1 ||
++	    info.base.drm_fourcc == 0)
++		return (false);
++
++	known = (res->vr_vconn == sc->vg_disp_conn);
++	if (!known && sc->vg_vr->get_fd_for_texture2(info.base.tex_id, &fd,
++	    &stride, &offset) != 0) {
++		DPRINTF(("vtgpu: resource %u: no dma-buf export", res->vr_id));
++		return (false);
++	}
++
++	vs->kind = VGD_BUF_DMABUF;
++	vs->fourcc = (uint32_t)info.base.drm_fourcc;
++	vs->modifier = info.modifiers;
++	vs->buf_width = info.base.width;
++	vs->buf_height = info.base.height;
++	vs->stride = known ? 0 : (uint32_t)stride;
++	vs->offset = known ? 0 : (uint32_t)offset;
++	vs->buffer_id = res->vr_id;
++	if (info.base.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP)
++		vs->flags |= VGD_SCANOUT_Y0_TOP;
++	if (!known)
++		vs->flags |= VGD_SCANOUT_NEW_BUFFER;
++	DPRINTF(("vtgpu: head %u: dma-buf of resource %u, fourcc 0x%x, "
++	    "modifier 0x%" PRIx64 ", stride %d%s", head, res->vr_id,
++	    vs->fourcc, vs->modifier, stride, known ? " (known)" : ""));
++	vtgpu_disp_send(sc, VGD_SCANOUT, vs, sizeof (*vs), NULL, 0, fd);
++	if (fd >= 0)
++		(void) close(fd);
++	if (vtgpu_disp_on(sc))
++		res->vr_vconn = sc->vg_disp_conn;
++	return (true);
++}
++
++/* Tell the viewer what head `head' shows now, with a first full frame. */
++static void
++vtgpu_disp_scanout(struct pci_vtgpu_softc *sc, uint32_t head)
++{
++	struct vtgpu_scanout *so = &sc->vg_scanout[head];
++	struct vtgpu_resource *res = so->vs_res;
++	struct vgd_scanout vs;
++
++	so->vs_vdirty = false;
++	(void) memset(&vs, 0, sizeof (vs));
++	vs.head = head;
++	vs.modifier = VTGPU_DRM_MOD_INVALID;
++	if (res == NULL || !so->vs_placed) {
++		so->vs_vkind = VGD_BUF_NONE;
++		vs.kind = VGD_BUF_NONE;
++		vtgpu_disp_send(sc, VGD_SCANOUT, &vs, sizeof (vs), NULL, 0, -1);
++		return;
++	}
++	vs.x = so->vs_rect.x;
++	vs.y = so->vs_rect.y;
++	vs.width = so->vs_rect.width;
++	vs.height = so->vs_rect.height;
++
++	/*
++	 * No FRAME here: a SCANOUT makes the viewer draw the head anyway, and
++	 * the guest's RESOURCE_FLUSH that follows a page flip is the frame.
++	 */
++	if (vtgpu_disp_dmabuf(sc, head, res, &vs)) {
++		so->vs_vkind = VGD_BUF_DMABUF;
++	} else {
++		bool same = so->vs_vkind == VGD_BUF_SHM &&
++		    so->vs_vw == so->vs_rect.width &&
++		    so->vs_vh == so->vs_rect.height;
++
++		/* The shared buffer holds just the shown part. */
++		if (sc->vg_vr != NULL && !res->vr_blob)
++			vtgpu_virgl_readback(sc, res, &so->vs_rect);
++		so->vs_vkind = VGD_BUF_SHM;
++		so->vs_vw = so->vs_rect.width;
++		so->vs_vh = so->vs_rect.height;
++		vs.kind = VGD_BUF_SHM;
++		vs.fourcc = VTGPU_DRM_XRGB8888;
++		vs.buf_width = so->vs_rect.width;
++		vs.buf_height = so->vs_rect.height;
++		vs.stride = so->vs_rect.width * 4;
++		vs.x = vs.y = 0;
++		vs.flags = VGD_SCANOUT_Y0_TOP;
++		vtgpu_disp_shm_copy(sc, head, 0, 0, (int32_t)so->vs_rect.width,
++		    (int32_t)so->vs_rect.height);
++		/* A page flip of the same size: the viewer has it already. */
++		if (!same) {
++			vtgpu_disp_send(sc, VGD_SCANOUT, &vs, sizeof (vs),
++			    NULL, 0, sc->vg_disp_shm_fd[head]);
++		}
++	}
++}
++
++static void
++vtgpu_disp_cursor(struct pci_vtgpu_softc *sc)
++{
++	const struct vtgpu_cursor *c = &sc->vg_cursor;
++	struct vgd_cursor vc;
++	uint32_t *pix = NULL;
++	size_t plen = 0;
++	uint32_t y;
++
++	if (!vtgpu_disp_on(sc))
++		return;
++	(void) memset(&vc, 0, sizeof (vc));
++	vc.head = c->vc_scanout;
++	vc.visible = c->vc_visible && c->vc_w > 0 && c->vc_h > 0;
++	if (vc.visible) {
++		vc.hot_x = c->vc_hot_x;
++		vc.hot_y = c->vc_hot_y;
++		vc.width = c->vc_w;
++		vc.height = c->vc_h;
++		plen = (size_t)c->vc_w * c->vc_h * 4;
++		pix = malloc(plen);
++		if (pix == NULL)
++			return;
++		for (y = 0; y < c->vc_h; y++)
++			(void) memcpy(&pix[y * c->vc_w],
++			    &c->vc_argb[y * VTGPU_CURSOR_DIM], c->vc_w * 4);
++	}
++	vtgpu_disp_send(sc, VGD_CURSOR, &vc, sizeof (vc), pix, plen, -1);
++	free(pix);
++}
++
++/* A resource the viewer may hold goes away. */
++static void
++vtgpu_disp_buffer_gone(struct pci_vtgpu_softc *sc,
++    const struct vtgpu_resource *res)
++{
++	struct vgd_buffer vb;
++
++	if (res->vr_vconn != sc->vg_disp_conn || !vtgpu_disp_on(sc))
++		return;
++	vb.buffer_id = res->vr_id;
++	vtgpu_disp_send(sc, VGD_BUFFER_GONE, &vb, sizeof (vb), NULL, 0, -1);
++}
++
++/* Worker: a viewer said hello, or went away. */
++static void
++vtgpu_disp_work(struct pci_vtgpu_softc *sc)
++{
++	uint32_t i;
++
++	if (sc->vg_disp_gone) {
++		if (sc->vg_disp_cevp != NULL)
++			(void) mevent_delete_close(sc->vg_disp_cevp);
++		sc->vg_disp_cevp = NULL;
++		sc->vg_disp_fd = -1;
++		sc->vg_disp_gone = false;
++		sc->vg_disp_hello = false;
++		sc->vg_disp_frames = 0;
++		/* The console image shows the dma-buf heads again. */
++		for (i = 0; i < sc->vg_heads; i++) {
++			struct vtgpu_scanout *so = &sc->vg_scanout[i];
++
++			if (so->vs_vkind == VGD_BUF_DMABUF &&
++			    so->vs_res != NULL) {
++				vtgpu_virgl_readback(sc, so->vs_res,
++				    &so->vs_rect);
++			}
++			so->vs_vkind = VGD_BUF_NONE;
++		}
++		vtgpu_relayout(sc);
++		sc->vg_pending = true;		/* the queue may wait */
++		PRINTLN("virtio-gpu: viewer disconnected");
++		return;
++	}
++	if (sc->vg_disp_hello) {
++		struct vgd_server_hello sh;
++
++		sc->vg_disp_hello = false;
++		sc->vg_disp_conn++;
++		if (sc->vg_disp_conn == 0)
++			sc->vg_disp_conn = 1;
++		(void) memset(&sh, 0, sizeof (sh));
++		sh.version = VGD_VERSION;
++		sh.heads = sc->vg_heads;
++		if (console_rel_available())
++			sh.caps |= VGD_SCAP_REL_POINTER;
++		vtgpu_disp_send(sc, VGD_SERVER_HELLO, &sh, sizeof (sh), NULL,
++		    0, -1);
++		for (i = 0; i < sc->vg_heads; i++) {
++			sc->vg_scanout[i].vs_vkind = VGD_BUF_NONE;
++			vtgpu_disp_scanout(sc, i);
++		}
++		vtgpu_disp_cursor(sc);
++		PRINTLN("virtio-gpu: viewer connected%s",
++		    (sc->vg_disp_caps & VGD_CAP_DMABUF) ? " (dma-buf)" : "");
++	}
++}
++
++/* mevent thread: one message from the viewer. */
++static void
++vtgpu_disp_msg(struct pci_vtgpu_softc *sc, const struct vgd_hdr *h,
++    const void *p)
++{
++	switch (h->type) {
++	case VGD_HELLO: {
++		const struct vgd_hello *m = p;
++
++		if (h->len < sizeof (*m) || m->version != VGD_VERSION) {
++			pthread_mutex_lock(&sc->vg_mtx);
++			vtgpu_disp_drop(sc, "speaks another protocol version");
++			pthread_mutex_unlock(&sc->vg_mtx);
++			return;
++		}
++		pthread_mutex_lock(&sc->vg_mtx);
++		sc->vg_disp_caps = m->caps;
++		sc->vg_disp_hello = true;
++		pthread_cond_signal(&sc->vg_cond);
++		pthread_mutex_unlock(&sc->vg_mtx);
++		break;
++	}
++	case VGD_FRAME_DONE:
++		pthread_mutex_lock(&sc->vg_mtx);
++		if (sc->vg_disp_frames > 0 && --sc->vg_disp_frames == 0) {
++			sc->vg_pending = true;
++			pthread_cond_signal(&sc->vg_cond);
++		}
++		pthread_mutex_unlock(&sc->vg_mtx);
++		break;
++	case VGD_KEY: {
++		const struct vgd_key *m = p;
++
++		if (h->len >= sizeof (*m) && m->code != 0 && m->code <= 0xff)
++			console_key_event(m->down != 0, 0, m->code);
++		break;
++	}
++	case VGD_POINTER: {
++		const struct vgd_pointer *m = p;
++		int32_t x, y;
++
++		if (h->len < sizeof (*m) || m->head >= sc->vg_heads)
++			break;
++		x = MAX(m->x, 0) + (int32_t)__atomic_load_n(
++		    &sc->vg_disp_xpos[m->head], __ATOMIC_RELAXED);
++		y = MAX(m->y, 0);
++		console_ptr_event((uint8_t)m->buttons, x, y);
++		break;
++	}
++	case VGD_HEAD_SIZE: {
++		const struct vgd_head_size *m = p;
++		struct vtgpu_scanout *so;
++
++		if (h->len < sizeof (*m) || m->head >= sc->vg_heads)
++			break;
++		pthread_mutex_lock(&sc->vg_mtx);
++		so = &sc->vg_scanout[m->head];
++		if (so->vs_pref_w != m->width || so->vs_pref_h != m->height) {
++			so->vs_pref_w = MIN(MAX(m->width, VTGPU_MIN_WIDTH),
++			    GC_COLS_MAX);
++			so->vs_pref_h = MIN(MAX(m->height, VTGPU_MIN_HEIGHT),
++			    GC_ROWS_MAX);
++			DPRINTF(("vtgpu: head %u: viewer size %ux%u", m->head,
++			    so->vs_pref_w, so->vs_pref_h));
++			/* The guest reads the display info again. */
++			sc->vg_cfg.events_read |= VIRTIO_GPU_EVENT_DISPLAY;
++			vq_devcfg_changed(&sc->vg_vs);
++		}
++		pthread_mutex_unlock(&sc->vg_mtx);
++		break;
++	}
++	case VGD_REL_POINTER: {
++		const struct vgd_rel_pointer *m = p;
++		uint32_t b;
++
++		if (h->len < sizeof (*m))
++			break;
++		b = ((m->buttons & VGD_BTN_LEFT) ? CONSOLE_REL_LEFT : 0) |
++		    ((m->buttons & VGD_BTN_MIDDLE) ? CONSOLE_REL_MIDDLE : 0) |
++		    ((m->buttons & VGD_BTN_RIGHT) ? CONSOLE_REL_RIGHT : 0) |
++		    ((m->buttons & VGD_BTN_SIDE) ? CONSOLE_REL_SIDE : 0) |
++		    ((m->buttons & VGD_BTN_EXTRA) ? CONSOLE_REL_EXTRA : 0);
++		console_rel_event(b, m->dx, m->dy, m->wheel, m->hwheel);
++		break;
++	}
++	default:
++		/* Unknown: ignored. */
++		break;
++	}
++}
++
++/* mevent thread: the viewer's socket is readable. */
++static void
++vtgpu_disp_read(int fd, enum ev_type type __unused, void *arg)
++{
++	struct pci_vtgpu_softc *sc = arg;
++	const size_t cap = VTGPU_DISP_RBUF;
++
++	pthread_mutex_lock(&sc->vg_mtx);
++	if (fd != sc->vg_disp_fd || sc->vg_disp_gone) {
++		pthread_mutex_unlock(&sc->vg_mtx);
++		return;
++	}
++	pthread_mutex_unlock(&sc->vg_mtx);
++
++	for (;;) {
++		ssize_t n;
++		size_t off = 0;
++
++		n = recv(fd, sc->vg_disp_rbuf + sc->vg_disp_rlen,
++		    cap - sc->vg_disp_rlen, 0);
++		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
++			pthread_mutex_lock(&sc->vg_mtx);
++			if (fd == sc->vg_disp_fd)
++				vtgpu_disp_drop(sc, n == 0 ? "closed" :
++				    "socket failed");
++			pthread_mutex_unlock(&sc->vg_mtx);
++			return;
++		}
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			return;
++		}
++		sc->vg_disp_rlen += (size_t)n;
++		while (sc->vg_disp_rlen - off >= sizeof (struct vgd_hdr)) {
++			struct vgd_hdr h;
++
++			(void) memcpy(&h, sc->vg_disp_rbuf + off, sizeof (h));
++			if (h.len > VTGPU_DISP_MAX_IN) {
++				pthread_mutex_lock(&sc->vg_mtx);
++				vtgpu_disp_drop(sc, "sent a bad message");
++				pthread_mutex_unlock(&sc->vg_mtx);
++				return;
++			}
++			if (sc->vg_disp_rlen - off < sizeof (h) + h.len)
++				break;
++			{
++				/* Aligned copy of the payload. */
++				uint64_t pl[VTGPU_DISP_MAX_IN / 8];
++
++				(void) memcpy(pl, sc->vg_disp_rbuf + off +
++				    sizeof (h), h.len);
++				vtgpu_disp_msg(sc, &h, pl);
++			}
++			off += sizeof (h) + h.len;
++		}
++		if (off > 0) {
++			(void) memmove(sc->vg_disp_rbuf, sc->vg_disp_rbuf + off,
++			    sc->vg_disp_rlen - off);
++			sc->vg_disp_rlen -= off;
++		}
++	}
++}
++
++/* mevent thread: a viewer connects.  One at a time. */
++static void
++vtgpu_disp_accept(int lfd, enum ev_type type __unused, void *arg)
++{
++	struct pci_vtgpu_softc *sc = arg;
++	int fd, flags, sz = VTGPU_DISP_SNDBUF;
++
++	fd = accept(lfd, NULL, NULL);
++	if (fd < 0)
++		return;
++	pthread_mutex_lock(&sc->vg_mtx);
++	if (sc->vg_disp_fd >= 0) {
++		pthread_mutex_unlock(&sc->vg_mtx);
++		WPRINTF(("vtgpu: a viewer is connected already, refused "
++		    "another"));
++		(void) close(fd);
++		return;
++	}
++	flags = fcntl(fd, F_GETFL);
++	(void) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++	(void) fcntl(fd, F_SETFD, FD_CLOEXEC);
++	(void) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof (sz));
++	sc->vg_disp_fd = fd;
++	sc->vg_disp_rlen = 0;
++	sc->vg_disp_caps = 0;
++	sc->vg_disp_cevp = mevent_add(fd, EVF_READ, vtgpu_disp_read, sc);
++	if (sc->vg_disp_cevp == NULL) {
++		sc->vg_disp_fd = -1;
++		pthread_mutex_unlock(&sc->vg_mtx);
++		(void) close(fd);
++		return;
++	}
++	pthread_mutex_unlock(&sc->vg_mtx);
++}
++
++/* Init: the listening socket and a shared buffer for each head. */
++static int
++vtgpu_disp_init(struct pci_vtgpu_softc *sc, struct pci_devinst *pi)
++{
++	struct sockaddr_un sa;
++	uint32_t i;
++	int fd;
++
++	sc->vg_disp_fd = -1;
++	for (i = 0; i < VTGPU_MAX_HEADS; i++)
++		sc->vg_disp_shm_fd[i] = -1;
++	if (sc->vg_disp_path == NULL)
++		return (0);
++
++	sc->vg_disp_rbuf = malloc(VTGPU_DISP_RBUF);
++	if (sc->vg_disp_rbuf == NULL)
++		return (-1);
++
++	for (i = 0; i < sc->vg_heads; i++) {
++		char name[64];
++		void *p;
++
++		/* An unlinked tmpfs file; pages appear as they are drawn. */
++		(void) snprintf(name, sizeof (name), "/bhyve-vgpu.%d.%d.%d.%u",
++		    (int)getpid(), pi->pi_slot, pi->pi_func, i);
++		fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
++		if (fd < 0) {
++			EPRINTLN("virtio-gpu: display buffer: %s",
++			    strerror(errno));
++			return (-1);
++		}
++		(void) shm_unlink(name);
++		if (ftruncate(fd, (off_t)VTGPU_DISP_SHM_SIZE) != 0 ||
++		    (p = mmap(NULL, VTGPU_DISP_SHM_SIZE, PROT_READ | PROT_WRITE,
++		    MAP_SHARED, fd, 0)) == MAP_FAILED) {
++			EPRINTLN("virtio-gpu: display buffer: %s",
++			    strerror(errno));
++			(void) close(fd);
++			return (-1);
++		}
++		(void) fcntl(fd, F_SETFD, FD_CLOEXEC);
++		sc->vg_disp_shm_fd[i] = fd;
++		sc->vg_disp_shm[i] = p;
++	}
++
++	fd = socket(PF_UNIX, SOCK_STREAM, 0);
++	if (fd < 0) {
++		EPRINTLN("virtio-gpu: display socket: %s", strerror(errno));
++		return (-1);
++	}
++	(void) memset(&sa, 0, sizeof (sa));
++	sa.sun_family = AF_UNIX;
++	if (strlcpy(sa.sun_path, sc->vg_disp_path, sizeof (sa.sun_path)) >=
++	    sizeof (sa.sun_path)) {
++		EPRINTLN("virtio-gpu: display=unix:%s: path too long",
++		    sc->vg_disp_path);
++		(void) close(fd);
++		return (-1);
++	}
++	(void) unlink(sc->vg_disp_path);
++	if (bind(fd, (struct sockaddr *)&sa, sizeof (sa)) != 0 ||
++	    listen(fd, 1) != 0) {
++		EPRINTLN("virtio-gpu: display=unix:%s: %s", sc->vg_disp_path,
++		    strerror(errno));
++		(void) close(fd);
++		return (-1);
++	}
++	(void) fcntl(fd, F_SETFD, FD_CLOEXEC);
++	sc->vg_disp_levp = mevent_add(fd, EVF_READ, vtgpu_disp_accept, sc);
++	if (sc->vg_disp_levp == NULL) {
++		(void) close(fd);
++		return (-1);
++	}
++	PRINTLN("virtio-gpu: display on unix:%s", sc->vg_disp_path);
++	return (0);
++}
++
+ /*
+  * Queue processing, on the worker thread with vg_mtx held.
+  */
+@@ -2005,7 +2754,8 @@ vtgpu_process_queue(struct pci_vtgpu_softc *sc, struct vqueue_info *vq)
+ 	if (!vq_ring_ready(vq))
+ 		return;
+ 
+-	while (vq_has_descs(vq)) {
++	/* After a frame for the viewer, wait until it is drawn. */
++	while (vq_has_descs(vq) && (cursorq || sc->vg_disp_frames == 0)) {
+ 		struct virtio_gpu_ctrl_hdr *hdr;
+ 		struct vi_req vireq;
+ 		size_t len, rlen = 0;
+@@ -2104,6 +2854,11 @@ vtgpu_virgl_load(struct pci_vtgpu_softc *sc)
+ 	VIRGL_SYM(transfer_write_iov, "virgl_renderer_transfer_write_iov");
+ 	VIRGL_SYM(create_fence, "virgl_renderer_create_fence");
+ 	VIRGL_SYM(get_cursor_data, "virgl_renderer_get_cursor_data");
++	/* Optional: without them a viewer gets shared memory. */
++	*(void **)&vr->resource_get_info_ext = dlsym(h,
++	    "virgl_renderer_resource_get_info_ext");
++	*(void **)&vr->get_fd_for_texture2 = dlsym(h,
++	    "virgl_renderer_get_fd_for_texture2");
+ 	if (sc->vg_blob) {
+ 		VIRGL_SYM(resource_create_blob,
+ 		    "virgl_renderer_resource_create_blob");
+@@ -2151,10 +2906,12 @@ vtgpu_thread(void *arg)
+ 		}
+ 	}
+ 	for (;;) {
+-		while (!sc->vg_pending && !sc->vg_reset) {
++		while (!sc->vg_pending && !sc->vg_reset && !sc->vg_disp_hello &&
++		    !sc->vg_disp_gone) {
+ 			struct timespec ts;
++			bool fences = !STAILQ_EMPTY(&sc->vg_fences);
+ 
+-			if (STAILQ_EMPTY(&sc->vg_fences)) {
++			if (!fences && sc->vg_disp_frames == 0) {
+ 				pthread_cond_wait(&sc->vg_cond, &sc->vg_mtx);
+ 				continue;
+ 			}
+@@ -2165,14 +2922,39 @@ vtgpu_thread(void *arg)
+ 				ts.tv_sec++;
+ 				ts.tv_nsec -= 1000000000;
+ 			}
++			/* A frame for the viewer: wait until its deadline. */
++			if (sc->vg_disp_frames > 0 && (!fences ||
++			    sc->vg_disp_deadline.tv_sec < ts.tv_sec ||
++			    (sc->vg_disp_deadline.tv_sec == ts.tv_sec &&
++			    sc->vg_disp_deadline.tv_nsec < ts.tv_nsec)))
++				ts = sc->vg_disp_deadline;
+ 			if (pthread_cond_timedwait(&sc->vg_cond, &sc->vg_mtx,
+-			    &ts) == ETIMEDOUT)
++			    &ts) != ETIMEDOUT)
++				continue;
++			if (fences)
+ 				sc->vg_vr->poll();
++			if (sc->vg_disp_frames > 0) {
++				const struct timespec *d =
++				    &sc->vg_disp_deadline;
++				struct timespec now;
++
++				(void) clock_gettime(CLOCK_REALTIME, &now);
++				if (now.tv_sec > d->tv_sec ||
++				    (now.tv_sec == d->tv_sec &&
++				    now.tv_nsec >= d->tv_nsec)) {
++					DPRINTF(("vtgpu: viewer did not draw "
++					    "in %d ms", VTGPU_DISP_TIMEOUT_MS));
++					sc->vg_disp_frames = 0;
++					sc->vg_pending = true;
++				}
++			}
+ 		}
+ 		if (sc->vg_reset) {
+ 			sc->vg_reset = false;
+ 			vtgpu_destroy_all(sc);
+ 		}
++		if (sc->vg_disp_hello || sc->vg_disp_gone)
++			vtgpu_disp_work(sc);
+ 		sc->vg_pending = false;
+ 		vtgpu_process_queue(sc, &sc->vg_queues[VTGPU_CTRLQ]);
+ 		vtgpu_process_queue(sc, &sc->vg_queues[VTGPU_CURSORQ]);
+@@ -2320,13 +3102,58 @@ pci_vtgpu_barwrite(struct pci_devinst *pi, int baridx, uint64_t offset,
+ 	vi_pci_write(pi, baridx, offset, size, value);
+ }
+ 
++/*
++ * vnc=: an RFB server for the console, for a VM without fbuf.  The console
++ * image (black until the first scanout) is made here unless fbuf made it.
++ */
++static int
++vtgpu_vnc_init(nvlist_t *nvl, uint32_t w, uint32_t h)
++{
++	const char *v = get_config_value_node(nvl, "vnc");
++	const char *vmname = get_config_value("name");
++	char *host = NULL, *name = NULL, *cp;
++	int port = -1;
++
++	if (v == NULL)
++		return (0);
++	if (strncmp(v, "unix:", 5) == 0 && v[5] == '/') {
++		host = strdup(v + 5);
++	} else if ((cp = strchr(v, ':')) != NULL) {
++		host = strndup(v, cp - v);
++		port = atoi(cp + 1);
++	} else {
++		port = atoi(v);
++	}
++	if ((port == -1 && host == NULL) || port == 0 || port > 65535 ||
++	    (port != -1 && host != NULL && *host == '\0')) {
++		EPRINTLN("virtio-gpu: vnc=%s: must be unix:<absolute path> or "
++		    "[<IPv4 address>:]<port>", v);
++		free(host);
++		return (1);
++	}
++	if (!console_initialized())
++		console_init(w, h, NULL);
++	(void) asprintf(&name, "%s (bhyve)", vmname != NULL ? vmname :
++	    "bhyve");
++	if (rfb_init(host, port, 0, NULL, name != NULL ? name : "bhyve") !=
++	    0) {
++		EPRINTLN("virtio-gpu: vnc=%s: cannot start the VNC server", v);
++		free(name);
++		free(host);
++		return (1);
++	}
++	/* rfb keeps the name and the host string */
++	return (0);
++}
++
+ static int
+ pci_vtgpu_init(struct pci_devinst *pi, nvlist_t *nvl)
+ {
+ 	struct pci_vtgpu_softc *sc;
+ 	uint32_t heads, w, h, mb, hvmb;
+-	const char *virgl;
++	const char *virgl, *display;
+ 	bool blob, venus;
++	uint32_t i;
+ 	int error, flags = 0;
+ 
+ 	if (vtgpu_get_u32(nvl, "heads", 1, 1, VTGPU_MAX_HEADS, &heads) != 0 ||
+@@ -2384,13 +3211,29 @@ pci_vtgpu_init(struct pci_devinst *pi, nvlist_t *nvl)
+ 	if (get_config_bool_node_default(nvl, "debug", false))
+ 		pci_vtgpu_debug = 1;
+ 
++	if (vtgpu_vnc_init(nvl, w, h) != 0)
++		return (1);
++
++	display = get_config_value_node(nvl, "display");
++	if (display != NULL && (strncmp(display, "unix:", 5) != 0 ||
++	    display[5] != '/')) {
++		EPRINTLN("virtio-gpu: display=%s: must be unix:<absolute path>",
++		    display);
++		return (1);
++	}
++
+ 	sc = calloc(1, sizeof (*sc));
+ 	if (sc == NULL)
+ 		return (1);
+ 
+ 	sc->vg_heads = heads;
+-	sc->vg_pref_w = w;
+-	sc->vg_pref_h = h;
++	for (i = 0; i < heads; i++) {
++		sc->vg_scanout[i].vs_pref_w = w;
++		sc->vg_scanout[i].vs_pref_h = h;
++	}
++	sc->vg_disp_path = display != NULL ? display + 5 : NULL;
++	if (vtgpu_disp_init(sc, pi) != 0)
++		return (1);
+ 	sc->vg_hostmem_max = (size_t)mb << 20;
+ 	sc->vg_cfg.num_scanouts = heads;
+ 	sc->vg_cfg.num_capsets = 0;
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_mouse.c b/usr/src/cmd/bhyve/common/pci_virtio_mouse.c
+new file mode 100644
+index 00000000..b952ca6e
+--- /dev/null
++++ b/usr/src/cmd/bhyve/common/pci_virtio_mouse.c
+@@ -0,0 +1,432 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 isoriano1968
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * virtio-input relative mouse (virtio 1.2, section 5.8) for the local
++ * display: -s <slot>,virtio-mouse
++ *
++ * The device has no host input device behind it.  Its events come from the
++ * console (console_rel_event()), which the virtio-gpu display server calls
++ * for the relative pointer motion of a viewer that has captured the host
++ * pointer (games want motion, not positions).  The absolute pointer of the
++ * console (the xhci tablet) stays as it is, for the desktop.
++ *
++ * Motion is summed while the guest has no free event buffers, so nothing is
++ * lost but resolution in time; button changes are sent in order.
++ */
++
++#include <sys/param.h>
++#include <sys/linker_set.h>
++#include <sys/uio.h>
++
++#include <errno.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "bhyverun.h"
++#include "config.h"
++#include "console.h"
++#include "debug.h"
++#include "pci_emul.h"
++#include "virtio.h"
++
++#define	VTMOUSE_RINGSZ		64
++#define	VTMOUSE_EVENTQ		0
++#define	VTMOUSE_STATUSQ		1
++#define	VTMOUSE_MAXQ		2
++
++#define	VIRTIO_ID_INPUT		18
++#define	PCIS_INPUTDEV_OTHER	0x80
++
++/* virtio_input_config.select */
++#define	VTINPUT_CFG_UNSET	0x00
++#define	VTINPUT_CFG_ID_NAME	0x01
++#define	VTINPUT_CFG_ID_SERIAL	0x02
++#define	VTINPUT_CFG_ID_DEVIDS	0x03
++#define	VTINPUT_CFG_PROP_BITS	0x10
++#define	VTINPUT_CFG_EV_BITS	0x11
++#define	VTINPUT_CFG_ABS_INFO	0x12
++
++/* evdev codes (Linux input-event-codes.h values, part of the virtio ABI) */
++#define	EV_SYN			0x00
++#define	EV_KEY			0x01
++#define	EV_REL			0x02
++#define	SYN_REPORT		0
++#define	REL_X			0x00
++#define	REL_Y			0x01
++#define	REL_HWHEEL		0x06
++#define	REL_WHEEL		0x08
++#define	BTN_LEFT		0x110
++#define	BTN_RIGHT		0x111
++#define	BTN_MIDDLE		0x112
++#define	BTN_SIDE		0x113
++#define	BTN_EXTRA		0x114
++#define	BUS_VIRTUAL		0x06
++
++struct vtinput_devids {
++	uint16_t	bustype;
++	uint16_t	vendor;
++	uint16_t	product;
++	uint16_t	version;
++} __packed;
++
++struct vtinput_config {
++	uint8_t		select;
++	uint8_t		subsel;
++	uint8_t		size;
++	uint8_t		reserved[5];
++	union {
++		char			string[128];
++		uint8_t			bitmap[128];
++		struct vtinput_devids	ids;
++	} u;
++} __packed;
++
++struct vtinput_event {
++	uint16_t	type;
++	uint16_t	code;
++	uint32_t	value;
++} __packed;
++
++/* At most: 5 buttons, x, y, wheel, hwheel, SYN_REPORT */
++#define	VTMOUSE_MAX_PKT		10
++
++static const struct {
++	uint32_t	mask;
++	uint16_t	code;
++} vtmouse_buttons[] = {
++	{ CONSOLE_REL_LEFT,	BTN_LEFT },
++	{ CONSOLE_REL_RIGHT,	BTN_RIGHT },
++	{ CONSOLE_REL_MIDDLE,	BTN_MIDDLE },
++	{ CONSOLE_REL_SIDE,	BTN_SIDE },
++	{ CONSOLE_REL_EXTRA,	BTN_EXTRA },
++};
++
++struct pci_vtmouse_softc {
++	struct virtio_softc	vm_vs;
++	struct vqueue_info	vm_queues[VTMOUSE_MAXQ];
++	pthread_mutex_t		vm_mtx;
++	struct vtinput_config	vm_cfg;
++
++	/* not yet sent */
++	int64_t			vm_dx, vm_dy, vm_wheel, vm_hwheel;
++	uint32_t		vm_buttons;	/* wanted */
++	uint32_t		vm_sent_buttons; /* as the guest knows them */
++};
++
++#define	WPRINTF(params) PRINTLN params
++
++static void
++pci_vtmouse_reset(void *vsc)
++{
++	struct pci_vtmouse_softc *sc = vsc;
++
++	vi_reset_dev(&sc->vm_vs);
++	sc->vm_dx = sc->vm_dy = sc->vm_wheel = sc->vm_hwheel = 0;
++	sc->vm_sent_buttons = 0;
++}
++
++static void
++vtmouse_set_bit(uint8_t *map, uint_t bit)
++{
++	map[bit / 8] |= 1 << (bit % 8);
++}
++
++/* Fill vm_cfg for the guest's select/subsel. */
++static void
++vtmouse_config(struct pci_vtmouse_softc *sc)
++{
++	struct vtinput_config *c = &sc->vm_cfg;
++	uint_t i, n = 0;
++
++	(void) memset(&c->u, 0, sizeof (c->u));
++	c->size = 0;
++	switch (c->select) {
++	case VTINPUT_CFG_ID_NAME:
++		(void) strlcpy(c->u.string, "bhyve virtio mouse",
++		    sizeof (c->u.string));
++		c->size = strlen(c->u.string);
++		break;
++	case VTINPUT_CFG_ID_DEVIDS:
++		c->u.ids.bustype = BUS_VIRTUAL;
++		c->u.ids.version = 1;
++		c->size = sizeof (c->u.ids);
++		break;
++	case VTINPUT_CFG_EV_BITS:
++		if (c->subsel == EV_KEY) {
++			for (i = 0; i < nitems(vtmouse_buttons); i++) {
++				vtmouse_set_bit(c->u.bitmap,
++				    vtmouse_buttons[i].code);
++				n = MAX(n, vtmouse_buttons[i].code / 8 + 1);
++			}
++		} else if (c->subsel == EV_REL) {
++			vtmouse_set_bit(c->u.bitmap, REL_X);
++			vtmouse_set_bit(c->u.bitmap, REL_Y);
++			vtmouse_set_bit(c->u.bitmap, REL_HWHEEL);
++			vtmouse_set_bit(c->u.bitmap, REL_WHEEL);
++			n = REL_WHEEL / 8 + 1;
++		}
++		c->size = n;
++		break;
++	default:
++		/* no serial, no properties, no absolute axes */
++		break;
++	}
++}
++
++static int
++pci_vtmouse_cfgread(void *vsc, int offset, int size, uint32_t *retval)
++{
++	struct pci_vtmouse_softc *sc = vsc;
++
++	*retval = 0;
++	if (offset < 0 || size < 0 ||
++	    (size_t)offset + size > sizeof (sc->vm_cfg))
++		return (0);
++	(void) memcpy(retval, (uint8_t *)&sc->vm_cfg + offset, size);
++	return (0);
++}
++
++static int
++pci_vtmouse_cfgwrite(void *vsc, int offset, int size, uint32_t value)
++{
++	struct pci_vtmouse_softc *sc = vsc;
++
++	/* Only select and subsel are writable. */
++	if (offset < 0 || size < 0 || offset + size > 2)
++		return (1);
++	(void) memcpy((uint8_t *)&sc->vm_cfg + offset, &value, size);
++	vtmouse_config(sc);
++	return (0);
++}
++
++static int
++vtmouse_clamp(int64_t *v)
++{
++	int64_t x = MAX(MIN(*v, INT32_MAX), INT32_MIN);
++
++	*v -= x;
++	return ((int)x);
++}
++
++/*
++ * Send what is pending as one packet if the guest has room for all of it.
++ * Called with vm_mtx held.
++ */
++static void
++vtmouse_flush(struct pci_vtmouse_softc *sc)
++{
++	struct vqueue_info *vq = &sc->vm_queues[VTMOUSE_EVENTQ];
++	struct vtinput_event ev[VTMOUSE_MAX_PKT];
++	struct iovec iov[VTMOUSE_MAX_PKT];
++	struct vi_req req[VTMOUSE_MAX_PKT];
++	int64_t dx = sc->vm_dx, dy = sc->vm_dy;
++	int64_t wh = sc->vm_wheel, hw = sc->vm_hwheel;
++	uint_t i, n = 0, got;
++
++	if ((sc->vm_vs.vs_status & VIRTIO_CONFIG_STATUS_DRIVER_OK) == 0 ||
++	    !vq_ring_ready(vq))
++		return;
++
++	for (i = 0; i < nitems(vtmouse_buttons); i++) {
++		uint32_t m = vtmouse_buttons[i].mask;
++
++		if (((sc->vm_buttons ^ sc->vm_sent_buttons) & m) == 0)
++			continue;
++		ev[n].type = EV_KEY;
++		ev[n].code = vtmouse_buttons[i].code;
++		ev[n].value = (sc->vm_buttons & m) != 0;
++		n++;
++	}
++	if (dx != 0) {
++		ev[n].type = EV_REL;
++		ev[n].code = REL_X;
++		ev[n++].value = (uint32_t)vtmouse_clamp(&dx);
++	}
++	if (dy != 0) {
++		ev[n].type = EV_REL;
++		ev[n].code = REL_Y;
++		ev[n++].value = (uint32_t)vtmouse_clamp(&dy);
++	}
++	if (wh != 0) {
++		ev[n].type = EV_REL;
++		ev[n].code = REL_WHEEL;
++		ev[n++].value = (uint32_t)vtmouse_clamp(&wh);
++	}
++	if (hw != 0) {
++		ev[n].type = EV_REL;
++		ev[n].code = REL_HWHEEL;
++		ev[n++].value = (uint32_t)vtmouse_clamp(&hw);
++	}
++	if (n == 0)
++		return;
++	ev[n].type = EV_SYN;
++	ev[n].code = SYN_REPORT;
++	ev[n++].value = 0;
++
++	got = 0;
++	while (got < n && vq_has_descs(vq)) {
++		int c = vq_getchain(vq, &iov[got], 1, &req[got]);
++
++		if (c < 0)
++			break;
++		if (c != 1 || req[got].writable != 1 ||
++		    iov[got].iov_len < sizeof (ev[0])) {
++			/*
++			 * Not an event buffer.  It goes back used and empty,
++			 * with the ones before it (vq_retchains() can only
++			 * return the last chains taken); the packet waits.
++			 */
++			for (i = 0; i <= got; i++)
++				vq_relchain(vq, req[i].idx, 0);
++			vq_endchains(vq, 1);
++			return;
++		}
++		got++;
++	}
++	if (got < n) {
++		/* Not enough room: keep it all for the next buffers. */
++		if (got > 0)
++			vq_retchains(vq, got);
++		return;
++	}
++	for (i = 0; i < n; i++) {
++		(void) memcpy(iov[i].iov_base, &ev[i], sizeof (ev[i]));
++		vq_relchain(vq, req[i].idx, sizeof (ev[i]));
++	}
++	vq_endchains(vq, 1);
++
++	sc->vm_sent_buttons = sc->vm_buttons;
++	sc->vm_dx = dx;
++	sc->vm_dy = dy;
++	sc->vm_wheel = wh;
++	sc->vm_hwheel = hw;
++}
++
++static void
++pci_vtmouse_notify_eventq(void *vsc, struct vqueue_info *vq __unused)
++{
++	/* New buffers: send what waited for them. */
++	vtmouse_flush(vsc);
++}
++
++static void
++pci_vtmouse_notify_statusq(void *vsc __unused, struct vqueue_info *vq)
++{
++	struct iovec iov;
++	struct vi_req req;
++
++	/* LED and similar requests: a mouse has nothing to set. */
++	while (vq_has_descs(vq)) {
++		if (vq_getchain(vq, &iov, 1, &req) < 1)
++			break;
++		vq_relchain(vq, req.idx, 0);
++	}
++	vq_endchains(vq, 1);
++}
++
++static void
++vtmouse_event(uint32_t buttons, int dx, int dy, int wheel, int hwheel,
++    void *arg)
++{
++	struct pci_vtmouse_softc *sc = arg;
++
++	pthread_mutex_lock(&sc->vm_mtx);
++	/* A button pressed and released before a flush: send both. */
++	if (((buttons ^ sc->vm_buttons) & ~buttons & ~sc->vm_sent_buttons &
++	    sc->vm_buttons) != 0)
++		vtmouse_flush(sc);
++	sc->vm_buttons = buttons;
++	sc->vm_dx += dx;
++	sc->vm_dy += dy;
++	sc->vm_wheel += wheel;
++	sc->vm_hwheel += hwheel;
++	vtmouse_flush(sc);
++	pthread_mutex_unlock(&sc->vm_mtx);
++}
++
++static struct virtio_consts vtmouse_vi_consts = {
++	.vc_name =		"vtmouse",
++	.vc_nvq =		VTMOUSE_MAXQ,
++	.vc_cfgsize =		sizeof (struct vtinput_config),
++	.vc_reset =		pci_vtmouse_reset,
++	.vc_cfgread =		pci_vtmouse_cfgread,
++	.vc_cfgwrite =		pci_vtmouse_cfgwrite,
++	.vc_hv_caps_legacy =	0,
++	.vc_hv_caps_modern =	0,
++};
++
++static int
++pci_vtmouse_init(struct pci_devinst *pi, nvlist_t *nvl __unused)
++{
++	struct pci_vtmouse_softc *sc;
++
++	sc = calloc(1, sizeof (*sc));
++	if (sc == NULL)
++		return (1);
++	pthread_mutex_init(&sc->vm_mtx, NULL);
++
++	vi_softc_linkup(&sc->vm_vs, &vtmouse_vi_consts, sc, pi,
++	    sc->vm_queues);
++	sc->vm_vs.vs_mtx = &sc->vm_mtx;
++
++	vi_vq_set_qsize(&sc->vm_queues[VTMOUSE_EVENTQ], VTMOUSE_RINGSZ);
++	sc->vm_queues[VTMOUSE_EVENTQ].vq_notify = pci_vtmouse_notify_eventq;
++	vi_vq_set_qsize(&sc->vm_queues[VTMOUSE_STATUSQ], VTMOUSE_RINGSZ);
++	sc->vm_queues[VTMOUSE_STATUSQ].vq_notify = pci_vtmouse_notify_statusq;
++
++	/* virtio-input is a virtio 1.0 device: no legacy interface. */
++	vi_pci_init(pi, VIRTIO_MODE_MODERN, 0, VIRTIO_ID_INPUT,
++	    PCIC_INPUTDEV);
++	pci_set_cfgdata8(pi, PCIR_SUBCLASS, PCIS_INPUTDEV_OTHER);
++
++	if (!vi_intr_init(&sc->vm_vs, fbsdrun_virtio_msix()))
++		return (1);
++	if (!vi_pcibar_setup(&sc->vm_vs))
++		return (1);
++
++	if (!console_rel_register(vtmouse_event, sc)) {
++		WPRINTF(("virtio-mouse: only one per VM"));
++		return (1);
++	}
++	return (0);
++}
++
++static const struct pci_devemu pci_de_vmouse = {
++	.pe_emu =	"virtio-mouse",
++	.pe_init =	pci_vtmouse_init,
++	.pe_cfgwrite =	vi_pci_cfgwrite,
++	.pe_cfgread =	vi_pci_cfgread,
++	.pe_barwrite =	vi_pci_write,
++	.pe_barread =	vi_pci_read,
++};
++PCI_EMUL_SET(pci_de_vmouse);
+diff --git a/usr/src/cmd/bhyve/common/virtio_gpu_display.h b/usr/src/cmd/bhyve/common/virtio_gpu_display.h
+new file mode 100644
+index 00000000..ba4c0258
+--- /dev/null
++++ b/usr/src/cmd/bhyve/common/virtio_gpu_display.h
+@@ -0,0 +1,198 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 isoriano1968
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * The local display protocol of the virtio-gpu device (display=unix:<path>),
++ * spoken with a viewer (bhyve-viewer) on the same host.
++ *
++ * bhyve listens on a UNIX stream socket; one viewer at a time.  Every message
++ * starts with a struct vgd_hdr in native byte order, followed by `len' bytes
++ * of payload.  A message carries at most one file descriptor (SCM_RIGHTS),
++ * sent with its first byte.  The viewer starts with VGD_HELLO.
++ *
++ * Buffers (VGD_SCANOUT):
++ *   VGD_BUF_SHM	a regular (tmpfs) file, XRGB8888, mapped read-only by
++ *			the viewer; bhyve writes the damaged rectangle before
++ *			each VGD_FRAME.
++ *   VGD_BUF_DMABUF	a dma-buf of the host GPU (one plane), imported by the
++ *			viewer with EGL_EXT_image_dma_buf_import.  Guests flip
++ *			between a few buffers, so each has an id; its fd comes
++ *			with the first VGD_SCANOUT that shows it in a connection
++ *			(VGD_SCANOUT_NEW_BUFFER), later ones name it by id
++ *			only, and VGD_BUFFER_GONE ends it.
++ * After each VGD_FRAME the device takes no further control-queue commands
++ * until the viewer answers VGD_FRAME_DONE for that head (or a timeout), so
++ * the guest does not draw into a buffer that is still being shown, and runs
++ * at the viewer's frame rate.
++ *
++ * This file is the protocol definition; bhyve-viewer carries a copy.
++ */
++
++#ifndef _VIRTIO_GPU_DISPLAY_H_
++#define	_VIRTIO_GPU_DISPLAY_H_
++
++#include <stdint.h>
++
++#define	VGD_VERSION		1
++#define	VGD_MAX_HEADS		16
++#define	VGD_MAX_MSG		(64 * 1024)
++#define	VGD_CURSOR_DIM		64
++
++struct vgd_hdr {
++	uint32_t	type;
++	uint32_t	len;		/* payload bytes after this header */
++};
++
++/* Viewer to bhyve */
++#define	VGD_HELLO		1	/* struct vgd_hello */
++#define	VGD_FRAME_DONE		2	/* struct vgd_head */
++#define	VGD_KEY			3	/* struct vgd_key */
++#define	VGD_POINTER		4	/* struct vgd_pointer */
++#define	VGD_HEAD_SIZE		5	/* struct vgd_head_size */
++#define	VGD_REL_POINTER		6	/* struct vgd_rel_pointer */
++
++/* bhyve to viewer */
++#define	VGD_SERVER_HELLO	64	/* struct vgd_server_hello */
++#define	VGD_SCANOUT		65	/* struct vgd_scanout (+ fd) */
++#define	VGD_FRAME		66	/* struct vgd_frame */
++#define	VGD_CURSOR		67	/* struct vgd_cursor + pixels */
++#define	VGD_BUFFER_GONE		68	/* struct vgd_buffer */
++
++/* vgd_hello.caps */
++#define	VGD_CAP_DMABUF		0x1	/* the viewer imports dma-bufs */
++
++struct vgd_hello {
++	uint32_t	version;
++	uint32_t	caps;
++};
++
++/* vgd_server_hello.caps */
++#define	VGD_SCAP_REL_POINTER	0x1	/* VGD_REL_POINTER reaches a device */
++
++struct vgd_server_hello {
++	uint32_t	version;
++	uint32_t	heads;
++	uint32_t	caps;
++	uint32_t	pad;
++};
++
++struct vgd_head {
++	uint32_t	head;
++};
++
++/* vgd_scanout.kind */
++#define	VGD_BUF_NONE		0	/* head disabled; no fd */
++#define	VGD_BUF_SHM		1
++#define	VGD_BUF_DMABUF		2
++
++/* vgd_scanout.flags */
++#define	VGD_SCANOUT_Y0_TOP	0x1	/* row 0 is the top row */
++#define	VGD_SCANOUT_NEW_BUFFER	0x2	/* the fd of buffer_id comes along */
++
++struct vgd_scanout {
++	uint32_t	head;
++	uint32_t	kind;
++	uint32_t	flags;
++	uint32_t	fourcc;		/* DRM fourcc of the buffer */
++	uint64_t	modifier;	/* DRM format modifier */
++	uint32_t	buf_width;	/* the whole buffer */
++	uint32_t	buf_height;
++	uint32_t	stride;		/* bytes per row */
++	uint32_t	offset;		/* of the first row */
++	uint32_t	x, y;		/* the part shown on the head */
++	uint32_t	width, height;
++	uint32_t	buffer_id;	/* DMABUF: the buffer; SHM: 0 */
++	uint32_t	pad;
++};
++
++struct vgd_buffer {
++	uint32_t	buffer_id;
++};
++
++/* Damage, in head coordinates (the shown part). */
++struct vgd_frame {
++	uint32_t	head;
++	uint32_t	x, y;
++	uint32_t	width, height;
++};
++
++/* Premultiplied 0xAARRGGBB, w x h, follow when visible. */
++struct vgd_cursor {
++	uint32_t	head;
++	uint32_t	visible;
++	uint32_t	hot_x, hot_y;
++	uint32_t	width, height;
++};
++
++/*
++ * A key: a scan code of set 1 (XT), 0x80 set for keys with the E0 prefix,
++ * as in the QEMU extended key event of RFB.  The guest's layout turns it
++ * into a character.
++ */
++struct vgd_key {
++	uint32_t	down;
++	uint32_t	code;
++};
++
++/* vgd_pointer.buttons, as RFB */
++#define	VGD_BTN_LEFT		0x01
++#define	VGD_BTN_MIDDLE		0x02
++#define	VGD_BTN_RIGHT		0x04
++#define	VGD_BTN_WHEEL_UP	0x08
++#define	VGD_BTN_WHEEL_DOWN	0x10
++
++/* Absolute position in pixels of a head's shown part. */
++struct vgd_pointer {
++	uint32_t	head;
++	uint32_t	buttons;
++	int32_t		x, y;
++};
++
++/*
++ * Relative motion while the viewer has captured the host pointer, for the
++ * guest's relative mouse (virtio-mouse; offered with VGD_SCAP_REL_POINTER).
++ * Buttons are a state (LEFT, MIDDLE, RIGHT, SIDE, EXTRA); the wheels count
++ * clicks (wheel: positive is up, away from the user; hwheel: positive is
++ * right).
++ */
++#define	VGD_BTN_SIDE		0x20
++#define	VGD_BTN_EXTRA		0x40
++
++struct vgd_rel_pointer {
++	uint32_t	buttons;
++	int32_t		dx, dy;
++	int32_t		wheel;
++	int32_t		hwheel;
++};
++
++/* The viewer's window for a head: the guest may switch to this mode. */
++struct vgd_head_size {
++	uint32_t	head;
++	uint32_t	width, height;
++};
++
++#endif /* _VIRTIO_GPU_DISPLAY_H_ */
+-- 
+2.56.1
+

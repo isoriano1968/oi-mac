@@ -1,0 +1,65 @@
+From ab5a22d1af27853d7a1cdff2b8f376b4836d6991 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:40:47 +0100
+Subject: [PATCH 1/2] bhyve: virtio-gpu display sends nothing before the viewer
+ hello
+
+The display counted as on from accept(), so cursor updates went to a new
+viewer before it said hello and before it reads: while it set up GL, a
+guest that moves its cursor filled the socket and the viewer was dropped.
+Messages now start with the answer to the hello.
+---
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 1635a16f..55b8f3ff 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -409,6 +409,7 @@ struct pci_vtgpu_softc {
+ 	uint32_t		vg_disp_caps;	/* VGD_CAP_* of the viewer */
+ 	uint32_t		vg_disp_conn;	/* connection number */
+ 	bool			vg_disp_hello;	/* worker: send the state */
++	bool			vg_disp_ready;	/* hello answered */
+ 	bool			vg_disp_gone;	/* worker: viewer went away */
+ 	uint32_t		vg_disp_frames;	/* frames not yet drawn */
+ 	struct timespec		vg_disp_deadline;
+@@ -2208,8 +2209,8 @@ vtgpu_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring,
+ static bool
+ vtgpu_disp_on(const struct pci_vtgpu_softc *sc)
+ {
+-	return (sc->vg_disp_fd >= 0 && !sc->vg_disp_hello &&
+-	    !sc->vg_disp_gone);
++	return (sc->vg_disp_fd >= 0 && sc->vg_disp_ready &&
++	    !sc->vg_disp_hello && !sc->vg_disp_gone);
+ }
+ 
+ /* The viewer is gone or broken: the worker cleans up. */
+@@ -2627,6 +2628,7 @@ vtgpu_disp_work(struct pci_vtgpu_softc *sc)
+ 		sc->vg_disp_fd = -1;
+ 		sc->vg_disp_gone = false;
+ 		sc->vg_disp_hello = false;
++		sc->vg_disp_ready = false;
+ 		sc->vg_disp_frames = 0;
+ 		/* The console image shows the dma-buf heads again. */
+ 		for (i = 0; i < sc->vg_heads; i++) {
+@@ -2648,6 +2650,8 @@ vtgpu_disp_work(struct pci_vtgpu_softc *sc)
+ 		struct vgd_server_hello sh;
+ 
+ 		sc->vg_disp_hello = false;
++		/* Nothing goes to a viewer before its hello is answered. */
++		sc->vg_disp_ready = true;
+ 		sc->vg_disp_conn++;
+ 		if (sc->vg_disp_conn == 0)
+ 			sc->vg_disp_conn = 1;
+@@ -2848,6 +2852,7 @@ vtgpu_disp_accept(int lfd, enum ev_type type __unused, void *arg)
+ 	sc->vg_disp_fd = fd;
+ 	sc->vg_disp_rlen = 0;
+ 	sc->vg_disp_caps = 0;
++	sc->vg_disp_ready = false;
+ 	sc->vg_disp_cevp = mevent_add(fd, EVF_READ, vtgpu_disp_read, sc);
+ 	if (sc->vg_disp_cevp == NULL) {
+ 		sc->vg_disp_fd = -1;
+-- 
+2.56.1
+

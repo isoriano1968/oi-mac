@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:25:15 +0100
+Subject: [PATCH] consconfig, tem: the framebuffer as the console when OBP
+ stdout is not one
+
+consconfig, tem: the framebuffer as the console when OBP's stdout is not one;
+tem: 32-bit colours without unaligned stores; consconfig replays the early
+console messages on the new console
+
+A display card without FCode (an FCode-less PCIe card such as the FirePro
+V4900 or V5800 on an Ultra 45) can never be OBP's stdout: OBP falls back to
+ttya. consconfig then still opens tem on the "screen" alias when the
+card's driver sets "tem-support" (radeon's KMS console), but /dev/console,
+kernel messages and console-login stay on ttya, so the display shows an
+empty terminal.
+
+consconfig_dacf: when OBP's stdout is not a framebuffer, the "screen"
+framebuffer supports tem, and OBP's output-device is "screen" (the user
+asked OBP for the display), the framebuffer becomes stdout and the keyboard (if its alias exists)
+stdin. tem: OBP's cursor position, font metrics and inverse settings are
+read only when OBP drew on the display (plat_stdout_is_framebuffer()); on
+the serial stdout those words would run on ttya, and the display is empty,
+so tem starts at the top with the default colours. Nothing changes when
+OBP's stdout is a framebuffer.
+
+tem_safe_set_color() stored a 32-bit colour as *(uint32_t *)c. color_t is
+a union of unsigned char arrays (alignment 1), and struct vis_conscursor
+(and vis_consdisplay, vis_consclear) put it after shorts, so on the stack
+&ca.fg_color can be 2 mod 4: on SPARC that store traps
+(mem_address_not_aligned) and panics. SPARC consoles that OBP draws run at
+8 bit, so the 32-bit path never ran there before a KMS console (radeon on
+the Ultra 45's FirePro V4900, 2026-11-29: panic at tem's first cursor query
+in the first tem_write). Copy the host-order word bytewise, as the drivers
+read it back.
+
+consconfig: the console messages from before the switch went to ttya.
+dynamic_console_config() shows them once more on the framebuffer console,
+as x86 shows the whole boot on the loader's framebuffer: the SL_CONSOLE
+messages still in the log's backlog (no log reader runs that early) up to
+the last one before WC_OPEN_FB, printed console-only ("^"), so they are not
+logged twice.
+
+Tested on the Ultra 45 (V4900, DVI, 1920x1200): the boot messages on the
+display from consconfig on, console-login on it, gdm on top (BE console6,
+2026-11-29 13:17); with the replay and 0018 in osnet5r17/osnet5r18
+(2026-11-29 14:10 build), the early boot messages above the later ones.
+
+Built as modules (misc/consconfig_dacf, misc/tem) from illumos-gate-klaus4
+(osnet .5) for a test BE; no onu.
+
+Upstream status: illumos-gate candidates, two illumos issues to file
+(the tem alignment fix is generic; the consconfig opt-in needs review),
+not submitted.
+---
+ usr/src/uts/common/io/consconfig_dacf.c | 114 ++++++++++++++++++++++++
+ usr/src/uts/common/io/tem.c             |  28 ++++--
+ usr/src/uts/common/io/tem_safe.c        |  13 ++-
+ 3 files changed, 146 insertions(+), 9 deletions(-)
+
+diff --git a/usr/src/uts/common/io/consconfig_dacf.c b/usr/src/uts/common/io/consconfig_dacf.c
+index 29c1a3c492..101e3d02b4 100644
+--- a/usr/src/uts/common/io/consconfig_dacf.c
++++ b/usr/src/uts/common/io/consconfig_dacf.c
+@@ -132,6 +132,7 @@
+ #include <sys/consconfig_dacf.h>
+ #include <sys/consplat.h>
+ #include <sys/log.h>
++#include <sys/strlog.h>
+ #include <sys/disp.h>
+ 
+ /*
+@@ -546,6 +547,36 @@ consconfig_tem_supported(cons_state_t *sp)
+ 
+ 	return (rv);
+ }
++
++/*
++ * Whether the "screen" framebuffer should be the system console although
++ * OBP's stdout is not a framebuffer. That happens when OBP cannot open
++ * the display: a card without FCode (an FCode-less PCIe card, e.g. a
++ * FirePro V4900) is never OBP's stdout, which falls back to ttya, while
++ * its driver can drive tem once it has attached. Wanted when OBP's
++ * output-device is "screen": the user asked OBP for the display.
++ */
++/* The "screen" console of consconfig_fb_console_wanted() is in use. */
++static boolean_t consconfig_screen_console;
++/* The last backlog message before tem had the console (pointer only). */
++static mblk_t *consconfig_backlog_last;
++
++static boolean_t
++consconfig_fb_console_wanted(void)
++{
++	char buf[OBP_MAXPATHLEN];
++	pnode_t node;
++	int len;
++
++	if ((node = prom_optionsnode()) == OBP_NONODE || node == OBP_BADNODE)
++		return (B_FALSE);
++	len = prom_getproplen(node, "output-device");
++	if (len <= 0 || len >= sizeof (buf))
++		return (B_FALSE);
++	(void) prom_getprop(node, "output-device", buf);
++	buf[len] = '\0';	/* not always NUL-terminated (see get_alias()) */
++	return (strcmp(buf, "screen") == 0);
++}
+ #endif /* _HAVE_TEM_FIRMWARE */
+ 
+ /*
+@@ -739,6 +770,24 @@ consconfig_state_init(void)
+ 		sp->cons_fb_path = plat_fbpath();
+ #ifdef _HAVE_TEM_FIRMWARE
+ 		sp->cons_tem_supported = consconfig_tem_supported(sp);
++
++		/*
++		 * OBP could not open the display, but its driver supports
++		 * tem: the display and the keyboard become the console
++		 * (consconfig_fb_console_wanted()). Kernel messages before
++		 * this point went to OBP's stdout.
++		 */
++		if (sp->cons_tem_supported && consconfig_fb_console_wanted()) {
++			sp->cons_stdout_is_fb = 1;
++			sp->cons_stdout_path = sp->cons_fb_path;
++			if (sp->cons_keyboard_path != NULL) {
++				sp->cons_stdin_is_kbd = 1;
++				sp->cons_stdin_path = sp->cons_keyboard_path;
++			}
++			consconfig_screen_console = B_TRUE;
++			cmn_err(CE_NOTE, "consconfig: console on %s (OBP's "
++			    "stdout is not a framebuffer)", sp->cons_fb_path);
++		}
+ #endif /* _HAVE_TEM_FIRMWARE */
+ 	}
+ 
+@@ -933,6 +982,13 @@ cons_build_upper_layer(cons_state_t *sp)
+ 	}
+ 	ASSERT(wc_dev == sp->cons_wc_vp->v_rdev);
+ 
++#ifdef _HAVE_TEM_FIRMWARE
++	if (consconfig_screen_console && log_backlogq != NULL) {
++		log_enter();
++		consconfig_backlog_last = log_backlogq->q_last;
++		log_exit();
++	}
++#endif
+ 	strioc.ic_cmd = WC_OPEN_FB;
+ 	strioc.ic_timout = INFTIM;
+ 	strioc.ic_len = strlen(sp->cons_fb_path) + 1;
+@@ -1501,6 +1557,61 @@ consconfig_init_input(cons_state_t *sp)
+  * This function kicks off the console configuration.
+  * Configure keyboard and mouse. Main entry here.
+  */
++#ifdef _HAVE_TEM_FIRMWARE
++/*
++ * The "screen" console (consconfig_fb_console_wanted()): the kernel's
++ * console messages from before it existed went to OBP's stdout (ttya).
++ * Show them once more on the new console, as x86 shows its whole boot on
++ * the loader's framebuffer: the console messages still in the log's
++ * backlog (no log reader runs yet), console only ("^", not logged again).
++ */
++#define	CONSCONFIG_REPLAY_MAX	512
++
++static void
++consconfig_replay_backlog(void)
++{
++	char **msg;
++	size_t *len;
++	mblk_t *mp;
++	int n = 0, i;
++
++	if (!consconfig_screen_console || consmode != CONS_KFB ||
++	    log_backlogq == NULL || consconfig_backlog_last == NULL)
++		return;
++	msg = kmem_zalloc(CONSCONFIG_REPLAY_MAX * sizeof (char *), KM_SLEEP);
++	len = kmem_zalloc(CONSCONFIG_REPLAY_MAX * sizeof (size_t), KM_SLEEP);
++	log_enter();
++	for (mp = log_backlogq->q_first; mp != NULL &&
++	    n < CONSCONFIG_REPLAY_MAX; mp = mp->b_next) {
++		log_ctl_t *lc = (log_ctl_t *)mp->b_rptr;
++		mblk_t *dp = mp->b_cont;
++
++		if (!(lc->flags & SL_CONSOLE) || dp == NULL ||
++		    dp->b_wptr <= dp->b_rptr) {
++			if (mp == consconfig_backlog_last)
++				break;
++			continue;
++		}
++		len[n] = (size_t)(dp->b_wptr - dp->b_rptr) + 1;
++		if ((msg[n] = kmem_alloc(len[n], KM_NOSLEEP)) == NULL)
++			break;
++		bcopy(dp->b_rptr, msg[n], len[n] - 1);
++		msg[n][len[n] - 1] = '\0';
++		n++;
++		/* later messages went to tem already */
++		if (mp == consconfig_backlog_last)
++			break;
++	}
++	log_exit();
++	for (i = 0; i < n; i++) {
++		cmn_err(CE_CONT, "^%s", msg[i]);
++		kmem_free(msg[i], len[i]);
++	}
++	kmem_free(len, CONSCONFIG_REPLAY_MAX * sizeof (size_t));
++	kmem_free(msg, CONSCONFIG_REPLAY_MAX * sizeof (char *));
++}
++#endif /* _HAVE_TEM_FIRMWARE */
++
+ void
+ dynamic_console_config(void)
+ {
+@@ -1575,6 +1686,9 @@ dynamic_console_config(void)
+ 	    mousedev,  kbddev, fbdev, rconsdev);
+ 
+ 	flush_deferred_console_buf();
++#ifdef _HAVE_TEM_FIRMWARE
++	consconfig_replay_backlog();
++#endif
+ done:
+ 	consconfig_sp->cons_initialized = B_TRUE;
+ }
+diff --git a/usr/src/uts/common/io/tem.c b/usr/src/uts/common/io/tem.c
+index f35db31385..45bd380f1f 100644
+--- a/usr/src/uts/common/io/tem.c
++++ b/usr/src/uts/common/io/tem.c
+@@ -894,6 +894,9 @@ tem_adjust_row(struct tem_vt_state *tem, int prom_row, cred_t *credp,
+ 
+ 	if (tems.ts_display_mode == VIS_TEXT)
+ 		return (prom_row);
++	/* OBP did not draw on this display (tem_align()). */
++	if (!plat_stdout_is_framebuffer())
++		return (0);
+ 
+ 	plat_tem_get_prom_font_size(&prom_charheight, &prom_window_top);
+ 	if (prom_charheight == 0)
+@@ -929,14 +932,23 @@ tem_align(struct tem_vt_state *tem, cred_t *credp,
+ 	uint32_t row = 0;
+ 	uint32_t col = 0;
+ 
+-	plat_tem_hide_prom_cursor();
+-
+ 	/*
+-	 * We are getting the current cursor position in pixel
+-	 * mode so that we don't over-write the console output
+-	 * during boot.
++	 * The PROM's cursor is only ours to take over when OBP drew on this
++	 * display. When OBP's stdout is not a framebuffer (consconfig made
++	 * the display the console after all, consconfig_fb_console_wanted())
++	 * the words below would run on OBP's serial output, and the display
++	 * is empty: start at the top.
+ 	 */
+-	plat_tem_get_prom_pos(&row, &col);
++	if (plat_stdout_is_framebuffer()) {
++		plat_tem_hide_prom_cursor();
++
++		/*
++		 * We are getting the current cursor position in pixel
++		 * mode so that we don't over-write the console output
++		 * during boot.
++		 */
++		plat_tem_get_prom_pos(&row, &col);
++	}
+ 
+ 	/*
+ 	 * Adjust the row if necessary when the font of our
+@@ -973,7 +985,9 @@ tems_get_inverses(boolean_t *p_inverse, boolean_t *p_inverse_screen)
+ 	int i_inverse = 0;
+ 	int i_inverse_screen = 0;
+ 
+-	plat_tem_get_inverses(&i_inverse, &i_inverse_screen);
++	/* OBP's terminal settings: only on a display OBP drives. */
++	if (plat_stdout_is_framebuffer())
++		plat_tem_get_inverses(&i_inverse, &i_inverse_screen);
+ 
+ 	*p_inverse = (i_inverse == 0) ? B_FALSE : B_TRUE;
+ 	*p_inverse_screen = (i_inverse_screen == 0) ? B_FALSE : B_TRUE;
+diff --git a/usr/src/uts/common/io/tem_safe.c b/usr/src/uts/common/io/tem_safe.c
+index 6ff2f9ee0c..d38b093b2f 100644
+--- a/usr/src/uts/common/io/tem_safe.c
++++ b/usr/src/uts/common/io/tem_safe.c
+@@ -2638,10 +2638,19 @@ tem_safe_set_color(text_color_t *t, color_t *c)
+ 		c->twentyfour[1] = (t->n >> 8) & 0xFF;
+ 		c->twentyfour[2] = t->n & 0xFF;
+ 		break;
+-	default:
+-		*(uint32_t *)c = t->n;
++	default: {
++		/*
++		 * color_t is a union of byte arrays (alignment 1), and the
++		 * VIS structures put it after shorts: on strict-alignment
++		 * hosts (SPARC) a 32-bit store there traps. The bytes of the
++		 * host-order word, as the drivers read it back.
++		 */
++		uint32_t v = t->n;
++
++		bcopy(&v, c->thirtytwo, sizeof (v));
+ 		break;
+ 	}
++	}
+ }
+ 
+ /*

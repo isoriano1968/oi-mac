@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:23:01 +0100
+Subject: [PATCH] pkg: glm only in driver/storage/glm on SPARC
+
+The SPARC IPS packaging reinstated in Klaus Ziegler's tree ("Reinstate
+14786 SPARC IPS packaging") keeps glm in driver/sparc/platform, as before
+14786, and in his master of 2026-11-07 also made driver/storage/glm
+arch-neutral: pkglint refused the repository, kernel/drv/sparcv9/glm,
+driver glm and legacy SUNWpd each delivered by two packages
+(dupaction001, dupaction002, dupaction015).  His master of 2026-12-09
+(a52449e9fd) has driver/storage/glm i386-only again.
+
+glm belongs in its own package, driver/storage/glm, as upstream
+illumos-gate ships it: that package is arch-neutral (variant.arch
+$(ARCH)) and driver/sparc/platform no longer delivers glm.  The SUNWpd
+legacy action stays with driver/sparc/platform on SPARC, as before 14786
+(the SPARC SUNWpd held ecpp, mpt and se as well), and is i386-only in
+driver/storage/glm, where upstream has it.  Upstream illumos-gate has no
+driver-sparc-platform.p5m since 14786; reported to Klaus for his tree.
+---
+ usr/src/pkg/manifests/driver-sparc-platform.p5m | 8 --------
+ usr/src/pkg/manifests/driver-storage-glm.p5m    | 4 ++--
+ 2 files changed, 2 insertions(+), 10 deletions(-)
+
+diff --git a/usr/src/pkg/manifests/driver-sparc-platform.p5m b/usr/src/pkg/manifests/driver-sparc-platform.p5m
+index 6bd0027399..1600491ac3 100644
+--- a/usr/src/pkg/manifests/driver-sparc-platform.p5m
++++ b/usr/src/pkg/manifests/driver-sparc-platform.p5m
+@@ -39,7 +39,6 @@ dir  path=kernel group=sys
+ dir  path=kernel/drv group=sys
+ dir  path=kernel/drv/$(ARCH64) group=sys
+ file path=kernel/drv/$(ARCH64)/ecpp group=sys
+-file path=kernel/drv/$(ARCH64)/glm group=sys
+ file path=kernel/drv/$(ARCH64)/mpt group=sys
+ file path=kernel/drv/$(ARCH64)/se group=sys
+ file path=kernel/drv/ecpp.conf group=sys
+@@ -47,13 +46,6 @@ file path=kernel/drv/mpt.conf group=sys preserve=true
+ driver name=ecpp perms="* 0666 root sys" \
+     alias=ns87317-ecpp \
+     alias=pnpALI,1533,3
+-driver name=glm perms="* 0755 root sys" class=scsi \
+-    alias=pci1000,1 \
+-    alias=pci1000,b \
+-    alias=pci1000,c \
+-    alias=pci1000,f \
+-    alias=pci1000,20 \
+-    alias=pci1000,21
+ driver name=mpt class=scsi \
+     alias=pci1000,30 \
+     alias=pci1000,50 \
+diff --git a/usr/src/pkg/manifests/driver-storage-glm.p5m b/usr/src/pkg/manifests/driver-storage-glm.p5m
+index 301b41904c..e307460ce5 100644
+--- a/usr/src/pkg/manifests/driver-storage-glm.p5m
++++ b/usr/src/pkg/manifests/driver-storage-glm.p5m
+@@ -33,7 +33,7 @@ set name=pkg.fmri value=pkg:/driver/storage/glm@$(PKGVERS)
+ set name=pkg.summary value="PCI Drivers"
+ set name=pkg.description value="Drivers for the PCI bus"
+ set name=info.classification value=org.opensolaris.category.2008:Drivers/Storage
+-set name=variant.arch value=i386
++set name=variant.arch value=$(ARCH)
+ dir  path=kernel group=sys
+ dir  path=kernel/drv group=sys
+ dir  path=kernel/drv/$(ARCH64) group=sys
+@@ -46,7 +46,7 @@ driver name=glm perms="* 0755 root sys" class=scsi \
+     alias=pci1000,f \
+     alias=pci1000,20 \
+     alias=pci1000,21
+-legacy pkg=SUNWpd desc="Drivers for the PCI bus" name="PCI Drivers"
++$(i386_ONLY)legacy pkg=SUNWpd desc="Drivers for the PCI bus" name="PCI Drivers"
+ license cr_Sun license=cr_Sun
+ license lic_CDDL license=lic_CDDL
+ license lic_OSBL license=lic_OSBL

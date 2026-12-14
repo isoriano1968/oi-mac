@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:25:17 +0100
+Subject: [PATCH] tem: Terminus, the x86 font rule and colours on a console OBP
+ does not draw
+
+tem: Terminus, the x86 loader's font choice and the x86 colours on a
+framebuffer console OBP does not draw on
+
+With 0017, a display card without FCode (FirePro V4900 on an Ultra 45)
+becomes the console, but tem used Gallant 12x22 and OBP's colours (black
+on white). The display then looks nothing like OpenIndiana x86 on the same
+monitor, and on 1920x1200 the 12x22 font is small.
+
+uts/sparc/tem/Makefile builds Terminus 8x16 to 16x32 from the same BDF
+sources data/consfonts uses for the x86 loader (vtfontcvt -f source, normal
+and bold). tem.c registers them only when OBP's stdout is not a framebuffer
+(tems_register_terminus()), and supplies gfx_get_font(), the hook
+common/font/font.c set_font() calls: the x86 loader's rule
+(boot/common/gfx_fb.c gfx_get_font(): a "16dp" font at display factor 2,
+the largest font that fits and is not smaller than the size for the
+display's PPI). The PPI comes from the framebuffer driver's "display-ppi"
+property (drm patch 12 sets it from the EDID size), read with
+LDI_DEV_T_ANY. tems_get_initial_color() gives such a console the x86
+kernel's colours (i86pc boot_console.c bcons_init_fb(): 7 on 0), white
+on black. Consoles OBP draws on keep Gallant and OBP's colours.
+
+Tested on the Ultra 45 (V4900, Dell on DVI, 1920x1200, 73 ppi from the EDID): Terminus
+8x16 as on OI x86 on that monitor, white on black from the first line,
+osnet5r17/osnet5r18 (2026-11-29).
+
+Needs 0017. Built as modules (misc/tem) from illumos-gate-klaus4 (osnet .5)
+with 0017-build-modules.sh; no onu.
+
+Upstream status: illumos-gate candidate together with 0017, not submitted.
+
+The generated terminus-*.c compile with $< as the gate's own font rule (uts/common/Makefile.rules); dmake sets $* to the whole target path in this rule.
+---
+ usr/src/uts/common/io/tem.c    | 91 ++++++++++++++++++++++++++++++++++
+ usr/src/uts/sparc/tem/Makefile | 31 ++++++++++++
+ 2 files changed, 122 insertions(+)
+
+diff --git a/usr/src/uts/common/io/tem.c b/usr/src/uts/common/io/tem.c
+index 45bd380f1f..812cf01e83 100644
+--- a/usr/src/uts/common/io/tem.c
++++ b/usr/src/uts/common/io/tem.c
+@@ -416,6 +416,75 @@ tems_failed(cred_t *credp, boolean_t finish_ioctl)
+ /*
+  * only called once during boot
+  */
++#ifdef _HAVE_TEM_FIRMWARE
++/*
++ * Terminus (uts/sparc/tem/Makefile) for a console OBP does not draw on:
++ * the fonts and the choice of the x86 loader (boot/common/gfx_fb.c
++ * gfx_get_font()), so that the display shows what OpenIndiana x86 shows
++ * on it. Consoles OBP draws on keep Gallant, which matches OBP's own.
++ * Sorted by size, largest first, as set_font() needs.
++ */
++extern bitmap_data_t font_data_16x32, font_data_14x28, font_data_12x24,
++    font_data_11x22, font_data_10x20, font_data_10x18, font_data_8x16;
++
++static struct fontlist tems_terminus[] = {
++	{ .font_flags = FONT_AUTO, .font_data = &font_data_16x32 },
++	{ .font_flags = FONT_AUTO, .font_data = &font_data_14x28 },
++	{ .font_flags = FONT_AUTO, .font_data = &font_data_12x24 },
++	{ .font_flags = FONT_AUTO, .font_data = &font_data_11x22 },
++	{ .font_flags = FONT_AUTO, .font_data = &font_data_10x20 },
++	{ .font_flags = FONT_AUTO, .font_data = &font_data_10x18 },
++	{ .font_flags = FONT_AUTO, .font_data = &font_data_8x16 },
++};
++static boolean_t tems_terminus_on;
++/* The display's pixels per inch ("display-ppi" of the fb driver), or 0. */
++static uint_t tems_ppi;
++
++static void
++tems_register_terminus(void)
++{
++	int i;
++
++	if (tems_terminus_on)
++		return;
++	for (i = 0; i < sizeof (tems_terminus) / sizeof (tems_terminus[0]);
++	    i++)
++		STAILQ_INSERT_TAIL(&fonts, &tems_terminus[i], font_next);
++	tems_terminus_on = B_TRUE;
++}
++
++/*
++ * set_font()'s choice by the display (common/font/font.c calls it): the
++ * x86 loader's rule, a "16dp" font with display factor 2, i.e. the
++ * largest font that fits rows x cols and is not smaller than the size
++ * for the display's PPI. Without Terminus or a PPI, set_font()'s own
++ * choice.
++ */
++bitmap_data_t *
++gfx_get_font(short rows, short cols, short height, short width)
++{
++	struct fontlist *fl, *next;
++	bitmap_data_t *font = NULL;
++	unsigned size;
++
++	if (!tems_terminus_on || tems_ppi == 0)
++		return (NULL);
++	size = (16 * tems_ppi * 10) / 160;
++	size = roundup(size * 2, 10) / 10;
++	STAILQ_FOREACH(fl, &fonts, font_next) {
++		font = fl->font_data;
++		if (height / font->height < rows ||
++		    width / font->width < cols)
++			continue;
++		next = STAILQ_NEXT(fl, font_next);
++		if (next == NULL || next->font_data->height < size)
++			break;
++		font = NULL;
++	}
++	return (font);
++}
++#endif /* _HAVE_TEM_FIRMWARE */
++
+ int
+ tem_info_init(char *pathname, cred_t *credp)
+ {
+@@ -508,6 +577,15 @@ tem_info_init(char *pathname, cred_t *credp)
+ 
+ 	if ((temargs.mode == VIS_PIXEL) && plat_stdout_is_framebuffer())
+ 		plat_tem_get_prom_size(&height, &width);
++#ifdef _HAVE_TEM_FIRMWARE
++	/* A display OBP does not draw on gets the x86 console's font. */
++	if (temargs.mode == VIS_PIXEL && !plat_stdout_is_framebuffer()) {
++		/* the driver sets it for no particular dev_t */
++		tems_ppi = (uint_t)ldi_prop_get_int(tems.ts_hdl,
++		    LDI_DEV_T_ANY | DDI_PROP_DONTPASS, "display-ppi", 0);
++		tems_register_terminus();
++	}
++#endif
+ 
+ 	/*
+ 	 * Initialize the common terminal emulator info
+@@ -1006,6 +1084,19 @@ tems_get_initial_color(tem_color_t *pcolor)
+ 
+ 	fg = DEFAULT_ANSI_FOREGROUND;
+ 	bg = DEFAULT_ANSI_BACKGROUND;
++#ifdef _HAVE_TEM_FIRMWARE
++	/*
++	 * A display OBP does not draw on: the colours of the x86 console,
++	 * the kernel's defaults there (i86pc boot_console.c bcons_init_fb():
++	 * CONS_COLOR 7 on 0), white on black.
++	 */
++	if (tems_terminus_on) {
++		pcolor->fg_color.n = ANSI_COLOR_WHITE;
++		pcolor->bg_color.n = ANSI_COLOR_BLACK;
++		pcolor->a_flags = 0;
++		return;
++	}
++#endif
+ #ifndef _HAVE_TEM_FIRMWARE
+ 	/*
+ 	 * _HAVE_TEM_FIRMWARE is defined on SPARC, at this time, the
+diff --git a/usr/src/uts/sparc/tem/Makefile b/usr/src/uts/sparc/tem/Makefile
+index ac63740ef8..ffc4ef63fc 100644
+--- a/usr/src/uts/sparc/tem/Makefile
++++ b/usr/src/uts/sparc/tem/Makefile
+@@ -40,6 +40,14 @@ UTSBASE	= ../..
+ #
+ MODULE		= tem
+ OBJECTS		= $(TEM_OBJS:%=$(OBJS_DIR)/%) $(FONT_OBJS:%=$(OBJS_DIR)/%)
++
++#
++# Terminus, the fonts of the x86 loader's /boot/fonts (data/consfonts), for
++# consoles OBP does not draw on (tem.c, tems_register_terminus()): the
++# console then gets the font the x86 loader would pick for the display.
++#
++TERMINUS_FONTS	= 16x32 14x28 12x24 11x22 10x20 10x18 8x16
++OBJECTS		+= $(TERMINUS_FONTS:%=$(OBJS_DIR)/terminus-%.o)
+ ROOTMODULE	= $(ROOT_MISC_DIR)/$(MODULE)
+ 
+ #
+@@ -74,3 +82,26 @@ install:	$(INSTALL_DEPS)
+ #	Include common targets.
+ #
+ include $(UTSBASE)/sparc/Makefile.targ
++
++#
++# Terminus font sources: normal and bold, as data/consfonts builds the
++# loader's .fnt files.
++#
++$(OBJS_DIR)/terminus-16x32.c:	$(FONT_DIR)/ter-u32n.bdf $(FONT_DIR)/ter-u32b.bdf
++	$(VTFONTCVT) -f source -o $@ $(FONT_DIR)/ter-u32n.bdf $(FONT_DIR)/ter-u32b.bdf
++$(OBJS_DIR)/terminus-14x28.c:	$(FONT_DIR)/ter-u28n.bdf $(FONT_DIR)/ter-u28b.bdf
++	$(VTFONTCVT) -f source -o $@ $(FONT_DIR)/ter-u28n.bdf $(FONT_DIR)/ter-u28b.bdf
++$(OBJS_DIR)/terminus-12x24.c:	$(FONT_DIR)/ter-u24n.bdf $(FONT_DIR)/ter-u24b.bdf
++	$(VTFONTCVT) -f source -o $@ $(FONT_DIR)/ter-u24n.bdf $(FONT_DIR)/ter-u24b.bdf
++$(OBJS_DIR)/terminus-11x22.c:	$(FONT_DIR)/ter-u22n.bdf $(FONT_DIR)/ter-u22b.bdf
++	$(VTFONTCVT) -f source -o $@ $(FONT_DIR)/ter-u22n.bdf $(FONT_DIR)/ter-u22b.bdf
++$(OBJS_DIR)/terminus-10x20.c:	$(FONT_DIR)/ter-u20n.bdf $(FONT_DIR)/ter-u20b.bdf
++	$(VTFONTCVT) -f source -o $@ $(FONT_DIR)/ter-u20n.bdf $(FONT_DIR)/ter-u20b.bdf
++$(OBJS_DIR)/terminus-10x18.c:	$(FONT_DIR)/ter-u18n.bdf $(FONT_DIR)/ter-u18b.bdf
++	$(VTFONTCVT) -f source -o $@ $(FONT_DIR)/ter-u18n.bdf $(FONT_DIR)/ter-u18b.bdf
++$(OBJS_DIR)/terminus-8x16.c:	$(FONT_DIR)/ter-u16n.bdf $(FONT_DIR)/ter-u16b.bdf
++	$(VTFONTCVT) -f source -o $@ $(FONT_DIR)/ter-u16n.bdf $(FONT_DIR)/ter-u16b.bdf
++
++$(OBJS_DIR)/terminus-%.o:	$(OBJS_DIR)/terminus-%.c
++	$(COMPILE.c) -o $@ $<
++	$(CTFCONVERT_O)

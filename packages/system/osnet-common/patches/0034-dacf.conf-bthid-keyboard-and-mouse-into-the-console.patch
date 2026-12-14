@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:31:36 +0100
+Subject: [PATCH] NNNNN dacf.conf: bthid keyboard and mouse into the console
+ streams
+
+bthid, the HID driver of the Bluetooth stack (driver/bluetooth, out of
+the gate), creates the same minor nodes as hid: a keyboard or mouse
+node plus an internal_keyboard or internal_mouse pathname, and
+answers hid's upper interface (HID_GET_PARSER_HANDLE, HID_GET_VID_PID,
+HID_OPEN_POLLED_INPUT, M_CTL report requests).  So usbkbm and usbms
+work on it unchanged, and consconfig_dacf links them under conskbd
+and consms, as for a USB keyboard or mouse, when the rules that name
+hid name bthid too.
+
+/etc/dacf.conf is read once at boot and is delivered by SUNWcsd (no
+preserve), so a package cannot add the rules; they belong here, next
+to hid's.  The lines match no node unless bthid is installed.  x86
+only: the Bluetooth stack is built for x86 so far.
+---
+ usr/src/uts/intel/os/dacf.conf | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/usr/src/uts/intel/os/dacf.conf b/usr/src/uts/intel/os/dacf.conf
+index 0475a5c840..416f2ba668 100644
+--- a/usr/src/uts/intel/os/dacf.conf
++++ b/usr/src/uts/intel/os/dacf.conf
+@@ -36,6 +36,8 @@
+ #
+ driver-minorname="hid:internal_keyboard" consconfig_dacf:kb_config post-attach - pushmod="usbkbm"
+ driver-minorname="hid:internal_keyboard" consconfig_dacf:kb_config pre-detach - pushmod="usbkbm"
++driver-minorname="bthid:internal_keyboard" consconfig_dacf:kb_config post-attach - pushmod="usbkbm"
++driver-minorname="bthid:internal_keyboard" consconfig_dacf:kb_config pre-detach - pushmod="usbkbm"
+ 
+ #
+ # Configure and/or unconfigure a mouse into the mouse console stream.  pushmod
+@@ -44,6 +46,8 @@ driver-minorname="hid:internal_keyboard" consconfig_dacf:kb_config pre-detach -
+ #
+ driver-minorname="hid:internal_mouse" consconfig_dacf:ms_config post-attach - pushmod="usbms"
+ driver-minorname="hid:internal_mouse" consconfig_dacf:ms_config pre-detach - pushmod="usbms"
++driver-minorname="bthid:internal_mouse" consconfig_dacf:ms_config post-attach - pushmod="usbms"
++driver-minorname="bthid:internal_mouse" consconfig_dacf:ms_config pre-detach - pushmod="usbms"
+ 
+ #
+ # Devices directly supporting the keyboard API need no device-specific module,

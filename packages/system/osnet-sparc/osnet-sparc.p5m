@@ -1,0 +1,34 @@
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright 2026 isoriano1968
+#
+
+# osnet-sparc: pkgmogrify transform applied after OI's publish transforms
+# to each package of the SPARC nightly (see the Makefile).  The whole osnet
+# is ours, so the versions (OSNET_BRANCH.OSNET_REV, the nightly's
+# PKGVERS_BRANCH) and the dependencies stay as the nightly made them; only
+# the source attributes are added.
+
+<transform set name=pkg.fmri -> emit set name=illumos-gate.info.git-remote \
+    value=$(GATE_REMOTE).git>
+<transform set name=pkg.fmri -> emit set name=illumos-gate.info.git-rev \
+    value=$(GATE_COMMIT)>
+<transform set name=pkg.fmri -> emit set name=illumos-gate.info.upstream-rev \
+    value=$(UPSTREAM_COMMIT)>
+<transform set name=pkg.description -> edit value "$" \
+    " (OI SPARC: illumos-gate $(GATE_SHORT) with the osnet-sparc patches)">
+# driver/network/igc declares no variant.arch (upstream has no SPARC
+# packaging, Klaus's reinstated SPARC packaging left it out); pkglint
+# manifest003.3.  igc is built for SPARC (uts/sparc DRV_KMODS).
+<transform set name=pkg.fmri value=pkg://[^/]*/driver/network/igc@.* -> \
+    emit set name=variant.arch value=sparc>

@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:00:00 +0100
+Subject: [PATCH] NNNNN usbms: the horizontal wheel (AC Pan) as VUID wheel 1
+
+A USB (or Bluetooth, through bthid) mouse with a horizontal wheel or a
+tilt wheel reports it as AC Pan of the Consumer page in the report that
+has the vertical wheel (HID Usage Tables 0x0C/0x238); usbms skipped it,
+so only vertical scrolling reached Xorg.  The VUID interface has room
+for it (wheel ids with VUID_WHEEL_FORMAT_HORIZONTAL) and Xorg's mouse
+driver reads wheel 1 as its W axis (WAxisMapping "6 7").
+
+usbms now finds AC Pan next to the wheel, counts two wheels
+(VUIDGWHEELCOUNT), marks wheel 1 horizontal and enabled, and sends its
+movement as wheel 1 events: VUID +1 is to the left, as Xorg expects,
+so HID +1 (to the right) is sent as -1.  Each wheel event goes up on its
+own (the wheel loop used to overwrite its single message).  Mice without
+AC Pan behave as before: one wheel, VUIDGWHEELCOUNT 1.
+---
+diff --git a/usr/src/uts/common/io/usb/clients/usbms/usbms.c b/usr/src/uts/common/io/usb/clients/usbms/usbms.c
+--- a/usr/src/uts/common/io/usb/clients/usbms/usbms.c
++++ b/usr/src/uts/common/io/usb/clients/usbms/usbms.c
+@@ -138,6 +138,17 @@
+ static void usbms_rserv_vuid_event_wheel(queue_t *, struct usbmouseinfo *,
+     mblk_t **, ushort_t);
+ static int usbms_check_for_wheels(usbms_state_t *);
++
++/*
++ * The horizontal wheel of a mouse: AC Pan of the Consumer page (HID Usage
++ * Tables), in the report that has the vertical wheel; +1 is to the right.
++ * It is wheel 1 (VUID_WHEEL_FORMAT_HORIZONTAL), whose VUID value +1 is to
++ * the left, as Xorg's mouse driver reads it (WAxisMapping).
++ */
++#define	USBMS_CONSUMER_AC_PAN	0x238
++#define	USBMS_WHEEL_V		0
++#define	USBMS_WHEEL_H		1
++
+ static int usbms_make_copyreq(mblk_t *, uint_t, uint_t, uint_t, uint_t, uint_t);
+ static int usbms_service_wheel_info(queue_t *, mblk_t *);
+ static int usbms_service_wheel_state(queue_t *, mblk_t *, uint_t);
+@@ -510,14 +521,18 @@
+ 				switch (ms->ms_eventstate) {
+ 
+ 				case EVENT_WHEEL:
+-					loop = (usbmsp->usbms_num_wheels ?
+-					    1 : 0);
++					loop = usbmsp->usbms_num_wheels;
+ 
+-					if (usbmsp->usbms_num_wheels) {
+-						for (i = 0; i < loop; i++) {
++					/* one event each; the last goes below */
++					for (i = 0; i < loop; i++) {
++						if (bp != NULL) {
++							bp->b_wptr +=
++							    sizeof (Firm_event);
++							putnext(q, bp);
++							bp = NULL;
++						}
+ 						usbms_rserv_vuid_event_wheel
+ 						    (q, mi, &bp, i);
+-						}
+ 					}
+ 
+ 					break;
+@@ -584,20 +599,22 @@
+ 	mblk_t *tmp;
+ 	struct ms_softc *ms;
+ 	usbms_state_t *usbmsp = (usbms_state_t *)q->q_ptr;
++	int value;
+ 
+ 	if (!(usbmsp->usbms_wheel_state_bf & (1 << id))) {
+ 
+ 		return;
+ 	}
+ 	ms = &usbmsp->usbms_softc;
+-	if (mi->mi_z) {
++	value = (id == USBMS_WHEEL_H) ? -mi->mi_w : mi->mi_z;
++	if (value) {
+ 		if ((tmp = allocb(sizeof (Firm_event), BPRI_HI)) != NULL) {
+ 			fep = (Firm_event *)tmp->b_wptr;
+ 			fep->id = vuid_id_addr(vuid_first(VUID_WHEEL)) |
+ 			    vuid_id_offset(id);
+ 			fep->pair_type = FE_PAIR_NONE;
+ 			fep->pair = 0;
+-			fep->value = mi->mi_z;
++			fep->value = value;
+ 			fep->time = mi->mi_time;
+ 			*bpaddr = tmp;
+ 		} else {
+@@ -1080,7 +1097,7 @@
+ 		 * which is heavy.
+ 		 */
+ 
+-		/* Currently support for only one wheel */
++		/* a vertical wheel, and a horizontal one after it */
+ 
+ 		if (iocp->ioc_count == TRANSPARENT) {
+ 			transparent = 1;
+@@ -1095,7 +1112,7 @@
+ 
+ 			goto allocfailure;
+ 		}
+-		*((int *)datap->b_wptr) = (usbmsp->usbms_num_wheels ? 1 : 0);
++		*((int *)datap->b_wptr) = usbmsp->usbms_num_wheels;
+ 		datap->b_wptr +=  sizeof (int);
+ 		if (mp->b_cont) {
+ 			freemsg(mp->b_cont);
+@@ -1733,6 +1750,14 @@
+ 		    "z = %d", (int)mi->mi_z);
+ 	}
+ 
++	if (usbmsp->usbms_num_wheels > USBMS_WHEEL_H) {
++		mi->mi_w += usbms_get_coordinate((usbmsp->usbms_idf).wpos,
++		    (usbmsp->usbms_idf).wlen, mp);
++
++		USB_DPRINTF_L3(PRINT_MASK_INPUT_INCR, usbms_log_handle,
++		    "w = %d", (int)mi->mi_w);
++	}
++
+ 	if (usbmsp->usbms_jitter) {
+ 		(void) quntimeout(usbmsp->usbms_rq_ptr,
+ 		    (timeout_id_t)usbmsp->usbms_timeout_id);
+@@ -1742,12 +1767,16 @@
+ 	if (!usbmsp->usbms_num_wheels) {
+ 		mi->mi_z = 0;
+ 	}
++	if (usbmsp->usbms_num_wheels <= USBMS_WHEEL_H) {
++		mi->mi_w = 0;
++	}
+ 
+ 	/*
+ 	 * If there is a wheel movement or a change in the button state,
+ 	 * send the data up immediately.
+ 	 */
+-	if (!(mi->mi_z) && (mi->mi_buttons == usbmsp->usbms_oldbutt)) {
++	if (!(mi->mi_z) && !(mi->mi_w) &&
++	    (mi->mi_buttons == usbmsp->usbms_oldbutt)) {
+ 		/*
+ 		 * Buttons did not change; did position?
+ 		 */
+@@ -1897,6 +1926,7 @@
+ 	mi->mi_x = xc;
+ 	mi->mi_y = yc;
+ 	mi->mi_z = zc;
++	mi->mi_w = 0;
+ 
+ 	if (wake) {
+ 		USB_DPRINTF_L3(PRINT_MASK_INPUT_INCR, usbms_log_handle,
+@@ -1916,6 +1946,7 @@
+ usbms_check_for_wheels(usbms_state_t *usbmsp)
+ {
+ 	int rval, report_id;
++	int32_t count;
+ 
+ 
+ 	if (usbmsp->usbms_report_descr_handle) {
+@@ -1946,11 +1977,28 @@
+ 		if (rval == HIDPARSER_SUCCESS) {
+ 			/*
+ 			 * Found wheel. By default enable the wheel.
+-			 * Currently only enable only the first wheel.
++			 * Only the first wheel counts (vertical).
+ 			 */
++			usbmsp->usbms_num_wheels = 1;
+ 			usbmsp->usbms_wheel_state_bf |=
+ 			    VUID_WHEEL_STATE_ENABLED;
+ 
++			/* and AC Pan as the horizontal wheel, enabled */
++			if (hidparser_get_usage_attribute(
++			    usbmsp->usbms_report_descr_handle,
++			    report_id,
++			    HIDPARSER_ITEM_INPUT,
++			    HID_CONSUMER,
++			    USBMS_CONSUMER_AC_PAN,
++			    HIDPARSER_ITEM_REPORT_COUNT,
++			    &count) == HIDPARSER_SUCCESS && count > 0) {
++				usbmsp->usbms_num_wheels = 2;
++				usbmsp->usbms_wheel_orient_bf |=
++				    1 << USBMS_WHEEL_H;
++				usbmsp->usbms_wheel_state_bf |=
++				    VUID_WHEEL_STATE_ENABLED << USBMS_WHEEL_H;
++			}
++
+ 			return (USB_SUCCESS);
+ 		}
+ 	}
+@@ -2226,6 +2274,15 @@
+ 			continue;
+ 		}
+ 
++		if (ms_rpt->usage_descr[i].usage_page == HID_CONSUMER &&
++		    ms_rpt->usage_descr[i].usage_id ==
++		    USBMS_CONSUMER_AC_PAN) {
++			idf->wpos = limit;
++			idf->wlen = rptsz;
++			limit += rptsz;
++			continue;
++		}
++
+ 		switch (ms_rpt->usage_descr[i].usage_id) {
+ 
+ 		case HID_GD_X:
+diff --git a/usr/src/uts/common/sys/usb/clients/usbms/usbms.h b/usr/src/uts/common/sys/usb/clients/usbms/usbms.h
+--- a/usr/src/uts/common/sys/usb/clients/usbms/usbms.h
++++ b/usr/src/uts/common/sys/usb/clients/usbms/usbms.h
+@@ -38,6 +38,7 @@
+ 	int	mi_y;		/* current Y coordinate */
+ 	int	mi_z;		/* current wheel */
+ 	int	mi_buttons;	/* current button status */
++	int	mi_w;		/* current horizontal wheel (AC Pan) */
+ 	struct timeval32 mi_time; /* timestamp */
+ };
+ 
+@@ -58,6 +59,8 @@
+ 	uint_t		zlen;	/* length of wheel data */
+ 	uint_t		zattr;	/* attribute of wheel data */
+ 	uint_t		bpos;	/* button data position in the sample info */
++	uint_t		wpos;	/* horizontal wheel (AC Pan) position */
++	uint_t		wlen;	/* length of horizontal wheel data */
+ 	uint_t		tlen;	/* length of the sample info */
+ } usbms_idf;
+ 

@@ -60,3 +60,15 @@
 # Renamed Java packages; no GCC compat links.
 <transform depend fmri=runtime/java$ -> set fmri runtime/java/openjdk8>
 <transform depend fmri=runtime/java/runtime64$ -> set fmri runtime/java/openjdk8>
+
+# The gate's own manifests (illumos-gate 45a931d1dc, osnet 23542) carry an
+# unversioned require next to the versioned one pkgdepend resolves
+# (SUNWcs: shell/ksh93; system/bhyve: system/library/bhyve;
+# system/bhyve/tests: system/bhyve), and hipster publishes them that way;
+# pkglint's manifest005.2 is that upstream duplicate, marked as known.
+<transform set name=pkg.fmri value=pkg://[^/]*/SUNWcs@.* -> \
+    emit set name=pkg.linted.pkglint.manifest005.2 value=true>
+<transform set name=pkg.fmri value=pkg://[^/]*/system/bhyve@.* -> \
+    emit set name=pkg.linted.pkglint.manifest005.2 value=true>
+<transform set name=pkg.fmri value=pkg://[^/]*/system/bhyve/tests@.* -> \
+    emit set name=pkg.linted.pkglint.manifest005.2 value=true>

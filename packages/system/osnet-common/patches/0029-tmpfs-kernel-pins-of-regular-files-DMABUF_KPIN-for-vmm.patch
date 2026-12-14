@@ -1,0 +1,406 @@
+From 3acbcf4e859600c742e407622e9806cb9312701b Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 17:23:32 +0100
+Subject: [PATCH] tmpfs: kernel pins of regular files (DMABUF_KPIN) for vmm
+
+The shared memory of a Venus context (its rings, made by virglrenderer's
+render server with mkostemp() in $XDG_RUNTIME_DIR, as there is no
+memfd_create()) is a tmpfs file, which bhyve's virtio-gpu maps into the
+guest with VM_MAP_HOSTMEM.  tmpfs now answers the kernel-only DMABUF_KPIN:
+every page of the file is faulted in, counted as locked memory as mlock()
+does (page_pp_lock()), and keeps its shared page lock until the release,
+as kernel memory does: vmm maps the pages for bhyve with hat_devload(),
+which panics on an unlocked page ("loading a mapping to an unlocked
+page").  The vnode is held, and until the release the file cannot shrink
+(tmpnode_trunc(), so ftruncate(), fcntl(F_FREESP) and open(O_TRUNC),
+fails with EBUSY).  The guest writes behind the HAT, so the release marks
+the pages modified.  <sys/dmabuf_kpin.h> states the page lock rule for
+every exporter.
+
+bhyve maps SHM blobs (VIRGL_RENDERER_BLOB_FD_TYPE_SHM) the same way as
+dma-bufs.  The hostmem_map test maps a tmpfs file (a hole and a written
+page) and checks both views, the EBUSY seal, growing, and the data after
+the unmap.
+---
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c     |  12 +-
+ .../test/bhyve-tests/tests/vmm/hostmem_map.c  |  50 ++++++
+ usr/src/uts/common/fs/tmpfs/tmp_tnode.c       |   4 +
+ usr/src/uts/common/fs/tmpfs/tmp_vnops.c       | 154 +++++++++++++++++-
+ usr/src/uts/common/sys/dmabuf_kpin.h          |  12 +-
+ usr/src/uts/common/sys/fs/tmpnode.h           |   5 +
+ usr/src/uts/intel/sys/vmm_dev.h               |   5 +-
+ 7 files changed, 230 insertions(+), 12 deletions(-)
+
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 16025b4b..76bcc81a 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -69,9 +69,10 @@
+  *	debug=true	log every command
+  *
+  * Blob mappings: RESOURCE_MAP_BLOB exports the host buffer of a resource
+- * (a dma-buf) and has vmm map it at its offset in the host-visible region
+- * (vm_map_hostmem); the pages stay pinned until RESOURCE_UNMAP_BLOB.  When
+- * the guest moves or disables BAR 4, the mappings follow.
++ * (a dma-buf, or a tmpfs file for shared memory) and has vmm map it at its
++ * offset in the host-visible region (vm_map_hostmem); the pages stay pinned
++ * until RESOURCE_UNMAP_BLOB.  When the guest moves or disables BAR 4, the
++ * mappings follow.
+  */
+ 
+ #include <sys/param.h>
+@@ -1570,9 +1571,10 @@ vtgpu_cmd_map_blob(struct pci_vtgpu_softc *sc, const void *req, void *rsp)
+ 		return (sizeof (mi->hdr));
+ 	}
+ 	if (fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF &&
+-	    fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE) {
++	    fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE &&
++	    fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
+ 		WPRINTF(("vtgpu: resource %u: blob of fd type %u cannot be "
+-		    "mapped yet", res->vr_id, fd_type));
++		    "mapped", res->vr_id, fd_type));
+ 		(void) close(fd);
+ 		mi->hdr.type = VIRTIO_GPU_RESP_ERR_UNSPEC;
+ 		return (sizeof (mi->hdr));
+diff --git a/usr/src/test/bhyve-tests/tests/vmm/hostmem_map.c b/usr/src/test/bhyve-tests/tests/vmm/hostmem_map.c
+index ce99f22b..25c7fa06 100644
+--- a/usr/src/test/bhyve-tests/tests/vmm/hostmem_map.c
++++ b/usr/src/test/bhyve-tests/tests/vmm/hostmem_map.c
+@@ -30,6 +30,7 @@
+ #include <libgen.h>
+ #include <sys/types.h>
+ #include <sys/mman.h>
++#include <sys/statvfs.h>
+ #include <sys/x86_archext.h>
+ 
+ #include <sys/vmm.h>
+@@ -233,6 +234,55 @@ main(int argc, char *argv[])
+ 	res = ioctl(kfd, DMABUF_KPIN, &kp);
+ 	check(res != 0 && errno == EPERM, "user DMABUF_KPIN: not EPERM");
+ 
++	/* A tmpfs file (shared memory): one view of the same pages, sealed */
++	char tpath[] = "/tmp/hostmem_map.XXXXXX";
++	struct statvfs tsv;
++	int tfd;
++
++	if ((tfd = mkstemp(tpath)) < 0)
++		fail("mkstemp", errno);
++	(void) unlink(tpath);
++	if (fstatvfs(tfd, &tsv) != 0)
++		fail("fstatvfs", errno);
++	if (strcmp(tsv.f_basetype, "tmpfs") != 0) {
++		(void) printf("%s: /tmp is %s, tmpfs case skipped\n",
++		    suite_name, tsv.f_basetype);
++	} else {
++		const vm_paddr_t gpa_t = GPA_B + (2UL << 20);
++		uint32_t *tm, *gt;
++
++		if (ftruncate(tfd, 2 * PAGE_SZ) != 0)
++			fail("ftruncate", errno);
++		tm = mmap(NULL, 2 * PAGE_SZ, rw, MAP_SHARED, tfd, 0);
++		if (tm == MAP_FAILED)
++			fail("mmap tmpfs file", errno);
++		/* Page 1 written, page 0 still a hole */
++		tm[PAGE_SZ / 4 + 3] = 0x1234abcd;
++		if (vm_map_hostmem(ctx, gpa_t, tfd, 0, 2 * PAGE_SZ, rw) != 0)
++			fail("vm_map_hostmem tmpfs", errno);
++		gt = mmap(NULL, 2 * PAGE_SZ, rw, MAP_SHARED, vfd, gpa_t);
++		if (gt == MAP_FAILED)
++			fail("mmap guest-physical tmpfs", errno);
++		check(gt[PAGE_SZ / 4 + 3] == 0x1234abcd,
++		    "tmpfs: file write not in the guest");
++		check(gt[3] == 0, "tmpfs: hole not zero");
++		gt[7] = 0x55aa55aa;
++		check(tm[7] == 0x55aa55aa, "tmpfs: guest write not in file");
++		res = ftruncate(tfd, PAGE_SZ);
++		check(res != 0 && errno == EBUSY,
++		    "tmpfs: shrink of a mapped file: not EBUSY");
++		check(ftruncate(tfd, 3 * PAGE_SZ) == 0, "tmpfs: grow refused");
++		if (vm_unmap_hostmem(ctx, gpa_t, 2 * PAGE_SZ) != 0)
++			fail("vm_unmap_hostmem tmpfs", errno);
++		check(read_faults(gt), "tmpfs: readable after unmap");
++		(void) munmap(gt, 2 * PAGE_SZ);
++		check(tm[7] == 0x55aa55aa, "tmpfs: guest write lost");
++		check(ftruncate(tfd, PAGE_SZ) == 0,
++		    "tmpfs: shrink after unmap");
++		(void) munmap(tm, 2 * PAGE_SZ);
++	}
++	(void) close(tfd);
++
+ 	/* Unmap: wrong size refused; then A goes, its view faults */
+ 	check(vm_unmap_hostmem(ctx, GPA_A, PAGE_SZ) != 0, "partial unmap");
+ 	if (vm_unmap_hostmem(ctx, GPA_A, BUF_SZ) != 0)
+diff --git a/usr/src/uts/common/fs/tmpfs/tmp_tnode.c b/usr/src/uts/common/fs/tmpfs/tmp_tnode.c
+index 51e57b26..74c37ba6 100644
+--- a/usr/src/uts/common/fs/tmpfs/tmp_tnode.c
++++ b/usr/src/uts/common/fs/tmpfs/tmp_tnode.c
+@@ -244,6 +244,10 @@ tmpnode_trunc(
+ 		goto stamp_out;
+ 	}
+ 
++	/* Pages that the kernel has pinned (tmp_kpin()) must stay. */
++	if (newsize < oldsize && tp->tn_kpins != 0)
++		return (EBUSY);
++
+ 	switch (tp->tn_type) {
+ 	case VREG:
+ 		/* Growing the file */
+diff --git a/usr/src/uts/common/fs/tmpfs/tmp_vnops.c b/usr/src/uts/common/fs/tmpfs/tmp_vnops.c
+index a09f206d..48fe74a1 100644
+--- a/usr/src/uts/common/fs/tmpfs/tmp_vnops.c
++++ b/usr/src/uts/common/fs/tmpfs/tmp_vnops.c
+@@ -71,6 +71,10 @@
+ #include <sys/vtrace.h>
+ #include <sys/policy.h>
+ #include <fs/fs_subr.h>
++#include <sys/dmabuf_kpin.h>
++#if defined(__x86)
++#include <sys/x86_archext.h>
++#endif
+ 
+ static int	tmp_getapage(struct vnode *, u_offset_t, size_t, uint_t *,
+ 	page_t **, size_t, struct seg *, caddr_t, enum seg_rw, struct cred *);
+@@ -642,6 +646,142 @@ tmp_write(struct vnode *vp, struct uio *uiop, int ioflag, struct cred *cred,
+ 	return (error);
+ }
+ 
++#if defined(__x86)
++/*
++ * Kernel pins of a regular file (DMABUF_KPIN, <sys/dmabuf_kpin.h>).
++ *
++ * The shared memory between bhyve and virglrenderer's render server (the
++ * rings of a Venus context, made with mkostemp() in $XDG_RUNTIME_DIR, as
++ * there is no memfd_create()) is a tmpfs file, which vmm maps into the
++ * guest.  Every page of the file is faulted in, counted as locked memory
++ * as mlock() does (page_pp_lock()), and keeps its shared page lock until
++ * the release, as kernel memory does: vmm maps the pages for bhyve with
++ * hat_devload(), which requires a page to be locked, and a locked page is
++ * never relocated, paged out or freed.  The vnode is held, and the file
++ * cannot shrink meanwhile (tmpnode_trunc() fails with EBUSY).
++ *
++ * Lock order (tmpnode.h): tn_rwlock, tn_contents, page locks.  The pin is
++ * counted (tn_kpins, under tn_contents) before any page is locked and
++ * uncounted after the pages are unlocked.
++ */
++typedef struct tmp_kpin {
++	vnode_t		*tk_vp;
++	pgcnt_t		tk_npages;
++	page_t		*tk_pages[];
++} tmp_kpin_t;
++
++#define	TMP_KPIN_SIZE(n)	(sizeof (tmp_kpin_t) + (n) * sizeof (page_t *))
++
++static pfn_t
++tmp_kpin_pfn(void *arg, size_t off)
++{
++	tmp_kpin_t *tk = arg;
++
++	VERIFY3U(btop(off), <, tk->tk_npages);
++	return (page_pptonum(tk->tk_pages[btop(off)]));
++}
++
++static void
++tmp_kpin_unlock(tmp_kpin_t *tk, pgcnt_t n)
++{
++	for (pgcnt_t i = 0; i < n; i++) {
++		page_t *pp = tk->tk_pages[i];
++
++		/* The guest wrote it behind the HAT's back. */
++		hat_setmod(pp);
++		page_pp_unlock(pp, 0, 0);
++		page_unlock(pp);
++	}
++}
++
++static void
++tmp_kpin_uncount(struct tmpnode *tp)
++{
++	rw_enter(&tp->tn_contents, RW_WRITER);
++	VERIFY3U(tp->tn_kpins, >, 0);
++	tp->tn_kpins--;
++	rw_exit(&tp->tn_contents);
++}
++
++static void
++tmp_kpin_release(void *arg)
++{
++	tmp_kpin_t *tk = arg;
++
++	tmp_kpin_unlock(tk, tk->tk_npages);
++	tmp_kpin_uncount(VTOTN(tk->tk_vp));
++	VN_RELE(tk->tk_vp);
++	kmem_free(tk, TMP_KPIN_SIZE(tk->tk_npages));
++}
++
++static int
++tmp_kpin(struct vnode *vp, dmabuf_kpin_t *kp)
++{
++	struct tmpnode *tp = VTOTN(vp);
++	tmp_kpin_t *tk;
++	pgcnt_t i, n;
++	int error = 0;
++
++	if (kp->dk_version != DMABUF_KPIN_VERSION)
++		return (EINVAL);
++	if (vp->v_type != VREG)
++		return (ENOTTY);
++
++	/* No truncation until the pin is counted. */
++	rw_enter(&tp->tn_rwlock, RW_READER);
++	n = btopr(tp->tn_size);
++	if (n == 0) {
++		rw_exit(&tp->tn_rwlock);
++		return (EINVAL);
++	}
++	tk = kmem_zalloc(TMP_KPIN_SIZE(n), KM_SLEEP);
++	tk->tk_vp = vp;
++	tk->tk_npages = n;
++	rw_enter(&tp->tn_contents, RW_WRITER);
++	tp->tn_kpins++;
++	rw_exit(&tp->tn_contents);
++
++	for (i = 0; i < n; i++) {
++		u_offset_t off = ptob(i);
++		caddr_t base;
++		page_t *pp;
++
++		/* Fault the page in (filling a hole) through segkmap. */
++		base = segmap_getmapflt(segkmap, vp, off, PAGESIZE, 1,
++		    S_WRITE);
++		pp = page_lookup(vp, off, SE_SHARED);
++		if (pp == NULL) {
++			error = EFAULT;
++		} else if (!page_pp_lock(pp, 0, 0)) {
++			page_unlock(pp);
++			error = ENOMEM;
++		}
++		/* pp stays locked (shared) until the release */
++		(void) segmap_release(segkmap, base, 0);
++		if (error != 0)
++			break;
++		tk->tk_pages[i] = pp;
++	}
++	if (error != 0) {
++		tmp_kpin_unlock(tk, i);
++		tmp_kpin_uncount(tp);
++		kmem_free(tk, TMP_KPIN_SIZE(n));
++		rw_exit(&tp->tn_rwlock);
++		return (error);
++	}
++
++	rw_exit(&tp->tn_rwlock);
++	VN_HOLD(vp);
++
++	kp->dk_cache = MTRR_TYPE_WB;
++	kp->dk_size = ptob(n);
++	kp->dk_pfn = tmp_kpin_pfn;
++	kp->dk_release = tmp_kpin_release;
++	kp->dk_arg = tk;
++	return (0);
++}
++#endif	/* __x86 */
++
+ /* ARGSUSED */
+ static int
+ tmp_ioctl(
+@@ -653,6 +793,13 @@ tmp_ioctl(
+ 	int *rvalp,
+ 	caller_context_t *ct)
+ {
++#if defined(__x86)
++	if (com == DMABUF_KPIN) {
++		if ((flag & FKIOCTL) == 0)
++			return (EPERM);
++		return (tmp_kpin(vp, (dmabuf_kpin_t *)data));
++	}
++#endif
+ 	return (ENOTTY);
+ }
+ 
+@@ -1016,8 +1163,13 @@ again:
+ 		if ((*vpp)->v_type == VREG && (vap->va_mask & AT_SIZE) &&
+ 		    vap->va_size == 0) {
+ 			rw_enter(&oldtp->tn_contents, RW_WRITER);
+-			(void) tmpnode_trunc(tm, oldtp, 0);
++			error = tmpnode_trunc(tm, oldtp, 0);
+ 			rw_exit(&oldtp->tn_contents);
++			if (error != 0) {
++				rw_exit(&oldtp->tn_rwlock);
++				tmpnode_rele(oldtp);
++				return (error);
++			}
+ 			trunc = B_TRUE;
+ 		}
+ 		rw_exit(&oldtp->tn_rwlock);
+diff --git a/usr/src/uts/common/sys/dmabuf_kpin.h b/usr/src/uts/common/sys/dmabuf_kpin.h
+index 6e08b13c..6f4dd1be 100644
+--- a/usr/src/uts/common/sys/dmabuf_kpin.h
++++ b/usr/src/uts/common/sys/dmabuf_kpin.h
+@@ -28,10 +28,12 @@
+  *
+  * A driver that supports it pins the whole buffer (its pages stay at the
+  * same host frames, and the buffer stays alive, until dk_release) and fills
+- * in the dmabuf_kpin_t.  The request is kernel-only: a driver must refuse it
+- * (EPERM) without FKIOCTL, and any driver that does not know it fails it
+- * as any unknown ioctl (ENOTTY, EINVAL, ENXIO; ENOSYS from a file system
+- * without ioctls).
++ * in the dmabuf_kpin_t.  A pinned page that has a page_t stays page-locked
++ * (shared) until dk_release, as kernel memory does: consumers map the pages
++ * with hat_devload(), which panics on an unlocked page.  The request is
++ * kernel-only: a driver must refuse it (EPERM) without FKIOCTL, and any
++ * driver that does not know it fails it as any unknown ioctl (ENOTTY,
++ * EINVAL, ENXIO; ENOSYS from a file system without ioctls).
+  *
+  * The consumer may call dk_pfn(dk_arg, off) for any page-aligned off below
+  * dk_size until it calls dk_release(dk_arg), exactly once, from a thread
+@@ -40,6 +42,8 @@
+  * (bhyve's vmm, into a guest) must use the same type, as x86 forbids
+  * aliases with different types.
+  *
++ * Exporters: DRM PRIME dma-bufs (drm_core), tmpfs regular files (shared
++ * memory; a pinned file cannot shrink, EBUSY).
+  * Users: vmm (VM_MAP_HOSTMEM, virtio-gpu host-visible memory for Venus).
+  */
+ 
+diff --git a/usr/src/uts/common/sys/fs/tmpnode.h b/usr/src/uts/common/sys/fs/tmpnode.h
+index 42e67f85..d814d0a0 100644
+--- a/usr/src/uts/common/sys/fs/tmpnode.h
++++ b/usr/src/uts/common/sys/fs/tmpnode.h
+@@ -58,6 +58,10 @@ extern "C" {
+  *	Filling in a slot in the array requires the write lock on tn_contents.
+  *	Reading the array requires the read lock on tn_contents.
+  *
++ *	tn_kpins counts the kernel pins of a regular file's pages
++ *	(DMABUF_KPIN, tmp_kpin()); it changes with tn_contents held as
++ *	writer.  While it is not zero, the file cannot shrink.
++ *
+  *	The ordering of the locking is:
+  *	tn_rwlock -> tn_contents -> page locks on pages in file
+  *
+@@ -87,6 +91,7 @@ struct tmpnode {
+ 	kmutex_t	tn_tlock;		/* time, flag, and nlink lock */
+ 	struct tmpnode *tn_xattrdp;		/* ext. attribute directory */
+ 	uint_t		tn_flags;		/* tmpnode specific flags */
++	uint_t		tn_kpins;		/* kernel pins (DMABUF_KPIN) */
+ };
+ 
+ #define	tn_dir		un_tmpnode.un_dirstruct.un_dirlist
+diff --git a/usr/src/uts/intel/sys/vmm_dev.h b/usr/src/uts/intel/sys/vmm_dev.h
+index fe422b8f..3f7844ed 100644
+--- a/usr/src/uts/intel/sys/vmm_dev.h
++++ b/usr/src/uts/intel/sys/vmm_dev.h
+@@ -77,8 +77,9 @@ struct vm_munmap {
+ 
+ /*
+  * VM_MAP_HOSTMEM: map `len' bytes at `off' of the buffer behind file
+- * descriptor `fd' (a DRM PRIME dma-buf, or any driver that answers the
+- * kernel's DMABUF_KPIN, <sys/dmabuf_kpin.h>) at guest-physical `gpa', with
++ * descriptor `fd' (a DRM PRIME dma-buf, a tmpfs file, or any driver that
++ * answers the kernel's DMABUF_KPIN, <sys/dmabuf_kpin.h>; ENOTSUP for any
++ * other descriptor) at guest-physical `gpa', with
+  * `prot' (PROT_READ, PROT_WRITE).  The buffer stays pinned until
+  * VM_UNMAP_HOSTMEM of the same gpa and len, a VM reset or destroy.  For a
+  * virtio-gpu host-visible memory region (blob resources, Venus).
+-- 
+2.56.1
+

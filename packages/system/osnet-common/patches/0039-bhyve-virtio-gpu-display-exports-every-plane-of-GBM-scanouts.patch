@@ -1,0 +1,318 @@
+From 1135a761ad87b777674f1af10bd142d9afe9b8b4 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:47:25 +0100
+Subject: [PATCH] bhyve: virtio-gpu display exports every plane of GBM scanouts
+
+With virgl=gbm on radeonsi the scanout textures are GBM buffers with a
+tiled modifier, often with compression metadata in a second plane.  bhyve
+exported them through get_fd_for_texture2(), which knows plane 0 only, and
+fell back to shared memory for several planes, whose readback
+(gbm_bo_map) gives garbage for such buffers.  GBM resources are now
+exported with virgl_renderer_execute(EXPORT_QUERY): fourcc, modifier, and
+fd, stride and offset of every plane.  A viewer that says
+VGD_CAP_DMABUF_PLANES gets them after the scanout (struct vgd_planes, one
+fd per plane); a message may carry up to four fds.
+---
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c     | 154 +++++++++++++++---
+ usr/src/cmd/bhyve/common/virtio_gpu_display.h |  23 ++-
+ 2 files changed, 149 insertions(+), 28 deletions(-)
+
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 2763d9be..6f762269 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -248,6 +248,23 @@ struct virgl_resource_info_ext {
+ 	uint8_t		reserved[64];
+ };
+ 
++/* virgl_renderer_execute(): VIRGL_RENDERER_STRUCTURE_TYPE_EXPORT_QUERY */
++#define	VTGPU_STYPE_EXPORT_QUERY	(1 << 0)
++struct virgl_export_query {
++	uint32_t	stype;
++	uint32_t	stype_version;
++	uint32_t	size;
++	uint32_t	in_resource_id;
++	uint32_t	out_num_fds;
++	uint32_t	in_export_fds;
++	uint32_t	out_fourcc;
++	uint32_t	pad;
++	int32_t		out_fds[4];
++	uint32_t	out_strides[4];
++	uint32_t	out_offsets[4];
++	uint64_t	out_modifier;
++};
++
+ struct vtgpu_virgl {
+ 	void	*handle;
+ 	int	(*init)(void *, int, struct virgl_callbacks *);
+@@ -277,6 +294,7 @@ struct vtgpu_virgl {
+ 	/* display=, optional */
+ 	int	(*resource_get_info_ext)(int, struct virgl_resource_info_ext *);
+ 	int	(*get_fd_for_texture2)(uint32_t, int *, int *, int *);
++	int	(*execute)(void *, uint32_t);
+ 	/* blob=on */
+ 	int	(*resource_create_blob)(const struct virgl_blob_args *);
+ 	int	(*resource_export_blob)(uint32_t, uint32_t *, int *);
+@@ -2152,10 +2170,10 @@ vtgpu_disp_drop(struct pci_vtgpu_softc *sc, const char *why)
+  * up with a few small messages is dropped.
+  */
+ static void
+-vtgpu_disp_send(struct pci_vtgpu_softc *sc, uint32_t type, const void *p1,
+-    size_t l1, const void *p2, size_t l2, int fd)
++vtgpu_disp_sendv(struct pci_vtgpu_softc *sc, uint32_t type, const void *p1,
++    size_t l1, const void *p2, size_t l2, const int *fds, uint32_t nfds)
+ {
+-	char cbuf[CMSG_SPACE(sizeof (int))];
++	char cbuf[CMSG_SPACE(sizeof (int) * VGD_MAX_PLANES)];
+ 	struct vgd_hdr hdr;
+ 	struct iovec iov[3];
+ 	struct msghdr msg;
+@@ -2177,17 +2195,18 @@ vtgpu_disp_send(struct pci_vtgpu_softc *sc, uint32_t type, const void *p1,
+ 	(void) memset(&msg, 0, sizeof (msg));
+ 	msg.msg_iov = iov;
+ 	msg.msg_iovlen = 3;
+-	if (fd >= 0) {
++	assert(nfds <= VGD_MAX_PLANES);
++	if (nfds > 0) {
+ 		struct cmsghdr *cm;
+ 
+ 		(void) memset(cbuf, 0, sizeof (cbuf));
+ 		msg.msg_control = cbuf;
+-		msg.msg_controllen = sizeof (cbuf);
++		msg.msg_controllen = CMSG_SPACE(sizeof (int) * nfds);
+ 		cm = CMSG_FIRSTHDR(&msg);
+ 		cm->cmsg_level = SOL_SOCKET;
+ 		cm->cmsg_type = SCM_RIGHTS;
+-		cm->cmsg_len = CMSG_LEN(sizeof (int));
+-		(void) memcpy(CMSG_DATA(cm), &fd, sizeof (int));
++		cm->cmsg_len = CMSG_LEN(sizeof (int) * nfds);
++		(void) memcpy(CMSG_DATA(cm), fds, sizeof (int) * nfds);
+ 	}
+ 	n = sendmsg(sc->vg_disp_fd, &msg, MSG_NOSIGNAL);
+ 	if (n < 0 || (size_t)n != total) {
+@@ -2197,6 +2216,13 @@ vtgpu_disp_send(struct pci_vtgpu_softc *sc, uint32_t type, const void *p1,
+ 	}
+ }
+ 
++static void
++vtgpu_disp_send(struct pci_vtgpu_softc *sc, uint32_t type, const void *p1,
++    size_t l1, const void *p2, size_t l2, int fd)
++{
++	vtgpu_disp_sendv(sc, type, p1, l1, p2, l2, &fd, fd >= 0 ? 1 : 0);
++}
++
+ /* Copy rectangle [x0,x1) x [y0,y1) of head `head' into its shared buffer. */
+ static void
+ vtgpu_disp_shm_copy(struct pci_vtgpu_softc *sc, uint32_t head, int32_t x0,
+@@ -2275,8 +2301,11 @@ vtgpu_disp_dmabuf(struct pci_vtgpu_softc *sc, uint32_t head,
+     struct vtgpu_resource *res, struct vgd_scanout *vs)
+ {
+ 	struct virgl_resource_info_ext info;
+-	int fd = -1, stride = 0, offset = 0;
+-	bool known;
++	struct virgl_export_query q;
++	struct vgd_planes pl;
++	int fds[VGD_MAX_PLANES];
++	uint32_t i, nfds = 0;
++	bool known, planes;
+ 
+ 	if (sc->vg_vr == NULL || res->vr_blob ||
+ 	    (sc->vg_disp_caps & VGD_CAP_DMABUF) == 0 ||
+@@ -2285,35 +2314,111 @@ vtgpu_disp_dmabuf(struct pci_vtgpu_softc *sc, uint32_t head,
+ 		return (false);
+ 	(void) memset(&info, 0, sizeof (info));
+ 	if (sc->vg_vr->resource_get_info_ext((int)res->vr_id, &info) != 0 ||
+-	    !info.has_dmabuf_export || info.planes != 1 ||
+-	    info.base.drm_fourcc == 0)
++	    !info.has_dmabuf_export || info.base.drm_fourcc == 0)
+ 		return (false);
+-
+ 	known = (res->vr_vconn == sc->vg_disp_conn);
+-	if (!known && sc->vg_vr->get_fd_for_texture2(info.base.tex_id, &fd,
+-	    &stride, &offset) != 0) {
+-		DPRINTF(("vtgpu: resource %u: no dma-buf export", res->vr_id));
++	planes = (sc->vg_disp_caps & VGD_CAP_DMABUF_PLANES) != 0;
++	(void) memset(&pl, 0, sizeof (pl));
++
++	/*
++	 * A texture the renderer allocated through GBM (scanout buffers with
++	 * virgl=gbm) is exported with all its planes: with a tiled modifier
++	 * a GPU may keep compression metadata in a second plane, and the
++	 * buffer cannot be read without it.  Other textures have one plane.
++	 */
++	(void) memset(&q, 0, sizeof (q));
++	q.stype = VTGPU_STYPE_EXPORT_QUERY;
++	q.size = sizeof (q);
++	q.in_resource_id = res->vr_id;
++	q.in_export_fds = known ? 0 : 1;
++	for (i = 0; i < VGD_MAX_PLANES; i++)
++		q.out_fds[i] = -1;
++	if (sc->vg_vr->execute != NULL &&
++	    sc->vg_vr->execute(&q, sizeof (q)) == 0 && q.out_num_fds > 0 &&
++	    q.out_fourcc != 0) {
++		for (i = 0; i < VGD_MAX_PLANES && q.out_strides[i] != 0; i++) {
++			pl.stride[i] = q.out_strides[i];
++			pl.offset[i] = q.out_offsets[i];
++		}
++		pl.count = i;
++		/* One buffer for all planes, or one per plane. */
++		if (pl.count == 0 || (pl.count > 1 && !planes) ||
++		    (q.out_num_fds != 1 && q.out_num_fds != pl.count)) {
++			for (i = 0; i < VGD_MAX_PLANES; i++) {
++				if (q.out_fds[i] >= 0)
++					(void) close(q.out_fds[i]);
++			}
++			DPRINTF(("vtgpu: resource %u: %u planes in %u "
++			    "buffers, not for this viewer", res->vr_id,
++			    pl.count, q.out_num_fds));
++			return (false);
++		}
++		vs->fourcc = q.out_fourcc;
++		vs->modifier = q.out_modifier;
++		if (!known) {
++			for (i = 0; i < pl.count; i++) {
++				if (q.out_num_fds > 1 || i == 0)
++					fds[i] = q.out_fds[i];
++				else
++					fds[i] = dup(q.out_fds[0]);
++			}
++			nfds = pl.count;
++		}
++	} else {
++		int fd = -1, stride = 0, offset = 0;
++
++		if (info.planes != 1)
++			return (false);
++		if (!known && sc->vg_vr->get_fd_for_texture2(info.base.tex_id,
++		    &fd, &stride, &offset) != 0) {
++			DPRINTF(("vtgpu: resource %u: no dma-buf export",
++			    res->vr_id));
++			return (false);
++		}
++		vs->fourcc = (uint32_t)info.base.drm_fourcc;
++		vs->modifier = info.modifiers;
++		pl.count = 1;
++		pl.stride[0] = (uint32_t)stride;
++		pl.offset[0] = (uint32_t)offset;
++		if (!known) {
++			fds[0] = fd;
++			nfds = 1;
++		}
++	}
++	for (i = 0; i < nfds && fds[i] >= 0; i++)
++		;
++	if (i < nfds) {
++		for (i = 0; i < nfds; i++) {
++			if (fds[i] >= 0)
++				(void) close(fds[i]);
++		}
+ 		return (false);
+ 	}
+ 
+ 	vs->kind = VGD_BUF_DMABUF;
+-	vs->fourcc = (uint32_t)info.base.drm_fourcc;
+-	vs->modifier = info.modifiers;
+ 	vs->buf_width = info.base.width;
+ 	vs->buf_height = info.base.height;
+-	vs->stride = known ? 0 : (uint32_t)stride;
+-	vs->offset = known ? 0 : (uint32_t)offset;
++	vs->stride = known ? 0 : pl.stride[0];
++	vs->offset = known ? 0 : pl.offset[0];
+ 	vs->buffer_id = res->vr_id;
+ 	if (info.base.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP)
+ 		vs->flags |= VGD_SCANOUT_Y0_TOP;
+ 	if (!known)
+ 		vs->flags |= VGD_SCANOUT_NEW_BUFFER;
+ 	DPRINTF(("vtgpu: head %u: dma-buf of resource %u, fourcc 0x%x, "
+-	    "modifier 0x%" PRIx64 ", stride %d%s", head, res->vr_id,
+-	    vs->fourcc, vs->modifier, stride, known ? " (known)" : ""));
+-	vtgpu_disp_send(sc, VGD_SCANOUT, vs, sizeof (*vs), NULL, 0, fd);
+-	if (fd >= 0)
+-		(void) close(fd);
++	    "modifier 0x%" PRIx64 ", %u plane(s), stride %u%s%s", head,
++	    res->vr_id, vs->fourcc, vs->modifier, pl.count, pl.stride[0],
++	    (vs->flags & VGD_SCANOUT_Y0_TOP) ? ", y0 top" : "",
++	    known ? " (known)" : ""));
++	if (planes) {
++		vtgpu_disp_sendv(sc, VGD_SCANOUT, vs, sizeof (*vs), &pl,
++		    sizeof (pl), fds, nfds);
++	} else {
++		vtgpu_disp_sendv(sc, VGD_SCANOUT, vs, sizeof (*vs), NULL, 0,
++		    fds, nfds);
++	}
++	for (i = 0; i < nfds; i++)
++		(void) close(fds[i]);
+ 	if (vtgpu_disp_on(sc))
+ 		res->vr_vconn = sc->vg_disp_conn;
+ 	return (true);
+@@ -2867,6 +2972,7 @@ vtgpu_virgl_load(struct pci_vtgpu_softc *sc)
+ 	    "virgl_renderer_resource_get_info_ext");
+ 	*(void **)&vr->get_fd_for_texture2 = dlsym(h,
+ 	    "virgl_renderer_get_fd_for_texture2");
++	*(void **)&vr->execute = dlsym(h, "virgl_renderer_execute");
+ 	if (sc->vg_blob) {
+ 		VIRGL_SYM(resource_create_blob,
+ 		    "virgl_renderer_resource_create_blob");
+diff --git a/usr/src/cmd/bhyve/common/virtio_gpu_display.h b/usr/src/cmd/bhyve/common/virtio_gpu_display.h
+index ba4c0258..143d7f28 100644
+--- a/usr/src/cmd/bhyve/common/virtio_gpu_display.h
++++ b/usr/src/cmd/bhyve/common/virtio_gpu_display.h
+@@ -31,15 +31,20 @@
+  *
+  * bhyve listens on a UNIX stream socket; one viewer at a time.  Every message
+  * starts with a struct vgd_hdr in native byte order, followed by `len' bytes
+- * of payload.  A message carries at most one file descriptor (SCM_RIGHTS),
+- * sent with its first byte.  The viewer starts with VGD_HELLO.
++ * of payload.  A message carries at most VGD_MAX_PLANES file descriptors
++ * (SCM_RIGHTS), sent with its first byte.  The viewer starts with VGD_HELLO.
+  *
+  * Buffers (VGD_SCANOUT):
+  *   VGD_BUF_SHM	a regular (tmpfs) file, XRGB8888, mapped read-only by
+  *			the viewer; bhyve writes the damaged rectangle before
+  *			each VGD_FRAME.
+- *   VGD_BUF_DMABUF	a dma-buf of the host GPU (one plane), imported by the
+- *			viewer with EGL_EXT_image_dma_buf_import.  Guests flip
++ *   VGD_BUF_DMABUF	a dma-buf of the host GPU, imported by the viewer with
++ *			EGL_EXT_image_dma_buf_import(_modifiers).  A viewer
++ *			with VGD_CAP_DMABUF_PLANES gets a struct vgd_planes
++ *			after the struct vgd_scanout, and buffers of several
++ *			planes (a GPU's compression metadata, for one), with
++ *			one fd per plane; others get single-plane buffers
++ *			only (stride and offset in vgd_scanout).  Guests flip
+  *			between a few buffers, so each has an id; its fd comes
+  *			with the first VGD_SCANOUT that shows it in a connection
+  *			(VGD_SCANOUT_NEW_BUFFER), later ones name it by id
+@@ -61,6 +66,7 @@
+ #define	VGD_MAX_HEADS		16
+ #define	VGD_MAX_MSG		(64 * 1024)
+ #define	VGD_CURSOR_DIM		64
++#define	VGD_MAX_PLANES		4
+ 
+ struct vgd_hdr {
+ 	uint32_t	type;
+@@ -84,6 +90,7 @@ struct vgd_hdr {
+ 
+ /* vgd_hello.caps */
+ #define	VGD_CAP_DMABUF		0x1	/* the viewer imports dma-bufs */
++#define	VGD_CAP_DMABUF_PLANES	0x2	/* ... of several planes, vgd_planes */
+ 
+ struct vgd_hello {
+ 	uint32_t	version;
+@@ -129,6 +136,14 @@ struct vgd_scanout {
+ 	uint32_t	pad;
+ };
+ 
++/* After a DMABUF vgd_scanout, to a viewer with VGD_CAP_DMABUF_PLANES. */
++struct vgd_planes {
++	uint32_t	count;		/* 1 to VGD_MAX_PLANES */
++	uint32_t	pad;
++	uint32_t	stride[VGD_MAX_PLANES];
++	uint32_t	offset[VGD_MAX_PLANES];
++};
++
+ struct vgd_buffer {
+ 	uint32_t	buffer_id;
+ };
+-- 
+2.56.1
+

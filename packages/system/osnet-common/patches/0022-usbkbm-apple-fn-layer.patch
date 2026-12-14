@@ -1,0 +1,670 @@
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:00:00 +0100
+Subject: [PATCH] NNNNN usbkbm: fn layer of Apple keyboards
+
+Apple's USB keyboards report their fn key as a vendor usage (page
+0x00FF, 0xFF00 or 0xFF01, usage 3) in the keyboard report, beside the
+key array, and a Consumer Eject (0x0C/0xB8) bit on the aluminium and
+Magic keyboards; the F-row always sends plain F1-F12.  The media
+functions printed on the keys are the host's job: Linux does it in
+hid-apple (fnmode).  usbkbm kept only the keyboard-page slice of the
+report, so fn and Eject did nothing and the F-row could only give
+F-keys.  The Magic Keyboard with Numeric Keypad (05ac:026c) sends
+report id 1, 10 bytes: modifiers, reserved, 6 usages, then Eject in
+bit 0 of the last byte and fn in its bits 1-7: the descriptor declares
+fn 7 bits wide, and the key sets the lowest of them.
+
+usbkbm_get_input_format() now records where the fn usage lies in the
+keyboard report, at any size from 1 to 32 bits (fn is down while its
+field is not 0, as hid-apple takes it), and the bit of a one-bit
+Consumer Eject.  For a keyboard with
+a fn key, usbkbm_open() fetches the vendor and product id (until now
+only for the Japanese type 6 check), and usbkbm_fn_init() picks the
+translation table of Apple's external USB keyboards with APPLE_HAS_FN
+in Linux's hid-apple: aluminium (021d-021f, 0220-0222, 024f-0251),
+Magic Keyboard 2015 (0267, 026c), 2021 and 2024 (029a, 029c, 029f,
+0320-0322).  usbkbm_unpack_usb_packet() reads fn before the keys of
+the same report, translates each newly pressed key (usbkbm_fn_xlate(),
+the rules of hid-apple's hidinput_apple_event()) and keeps per key slot
+the station it sent, so the release matches the press whatever fn did
+meanwhile (hid-apple's latch rule).  Eject is a key of its own.  The
+same code serves the streams and the polled (console, kmdb) paths.
+
+usbkbm_apple_fnmode, settable in /etc/system, has the values of Linux's
+hid_apple.fnmode: 0 off, 1 media first (macOS), 2 F-keys first, 3 auto
+(default; 1 for these keyboards), 4 F-keys only.  fn + Backspace,
+Return and the arrows give Delete, Insert, PgUp, PgDn, Home, End in
+modes 1-4.
+
+Media functions have no keyboard-page usage, so they go to kbtrans as
+the stations X's keyboard driver maps: 0x7F/0x80/0x81 (keyboard-page
+Mute, Volume Up, Volume Down), 0xE8/0xEA/0xEB/0xEC (Play/Pause,
+Previous, Next, Eject, the reserved codes as Linux hid-input names
+them) and 0xA5-0xAA (brightness down/up, keyboard light down/up,
+Expose, Dashboard/Launchpad; 0xA5-0xA8 as appletb(4D) sends them).
+F4-F6 of the 2021/2024 Magic Keyboards (Search, Microphone Mute,
+Sleep) stay F-keys.  On the 2015 Magic Keyboards F5/F6 are the
+keyboard light keys of the aluminium table (Linux leaves them F5/F6).
+
+--- a/usr/src/man/man4m/usbkbm.4m
++++ b/usr/src/man/man4m/usbkbm.4m
+@@ -3,7 +3,7 @@
+ .\" The contents of this file are subject to the terms of the Common Development and Distribution License (the "License").  You may not use this file except in compliance with the License.
+ .\" You can obtain a copy of the license at usr/src/OPENSOLARIS.LICENSE or http://www.opensolaris.org/os/licensing.  See the License for the specific language governing permissions and limitations under the License.
+ .\" When distributing Covered Code, include this CDDL HEADER in each file and include the License file at usr/src/OPENSOLARIS.LICENSE.  If applicable, add the following below this CDDL HEADER, with the fields enclosed by brackets "[]" replaced with your own identifying information: Portions Copyright [yyyy] [name of copyright owner]
+-.TH USBKBM 4M "May 13, 2017"
++.TH USBKBM 4M "December 8, 2026"
+ .SH NAME
+ usbkbm \- keyboard STREAMS module for Sun USB Keyboard
+ .SH SYNOPSIS
+@@ -135,6 +135,79 @@ keyboard. \fBusbkbm\fR ignores this command and does not return an error.
+ 
+ .RE
+ 
++.SH APPLE KEYBOARDS
++.LP
++Apple's external USB keyboards (the aluminium keyboards and the Magic
++Keyboards) report their \fBfn\fR key in the keyboard report and send plain
++F-key codes for the top row; the media functions printed on the keys
++(screen brightness, Mission Control, Launchpad, keyboard light, previous,
++play/pause, next, mute, volume down and up) are the host's translation.
++\fBusbkbm\fR translates them as Linux's hid-apple driver does.  The
++\fBusbkbm_apple_fnmode\fR variable selects the behaviour, with the values of
++Linux's \fBhid_apple.fnmode\fR:
++.sp
++.ne 2
++.na
++\fB0\fR
++.ad
++.RS 6n
++No translation; the \fBfn\fR key does nothing.
++.RE
++
++.sp
++.ne 2
++.na
++\fB1\fR
++.ad
++.RS 6n
++The top row gives the media functions, \fBfn\fR and the top row the F-keys
++(as macOS does).
++.RE
++
++.sp
++.ne 2
++.na
++\fB2\fR
++.ad
++.RS 6n
++The top row gives the F-keys, \fBfn\fR and the top row the media functions.
++.RE
++
++.sp
++.ne 2
++.na
++\fB3\fR
++.ad
++.RS 6n
++Automatic (default): \fB1\fR for Apple's keyboards.
++.RE
++
++.sp
++.ne 2
++.na
++\fB4\fR
++.ad
++.RS 6n
++The top row always gives the F-keys.
++.RE
++
++.sp
++.LP
++In modes 1 to 4, \fBfn\fR and Backspace, Return, Up, Down, Left or Right give
++Delete, Insert, Page Up, Page Down, Home or End.  The Eject key works in every
++mode.  Set the mode in \fB/etc/system\fR, for example:
++.sp
++.in +2
++.nf
++set usbkbm:usbkbm_apple_fnmode = 2
++.fi
++.in -2
++.sp
++
++.LP
++The media functions reach \fBkbtrans\fR as codes outside the keys of a USB
++keyboard (0x7f to 0x81 for mute and volume, 0xa5 to 0xaa and 0xe8 to 0xec for
++the others); the X keyboard driver maps them to its media keys.
+ .SH FILES
+ .ne 2
+ .na
+--- a/usr/src/uts/common/io/usb/clients/usbkbm/usbkbm.c
++++ b/usr/src/uts/common/io/usb/clients/usbkbm/usbkbm.c
+@@ -21,6 +21,7 @@
+ /*
+  * Copyright 2009 Sun Microsystems, Inc.  All rights reserved.
+  * Use is subject to license terms.
++ * Copyright 2026 isoriano1968
+  */
+ 
+ 
+@@ -79,6 +80,9 @@ static void	usbkbm_usb2pc_xlate(usbkbm_state_t *, int, enum keystate);
+ static void	usbkbm_wrap_kbtrans(usbkbm_state_t *, int, enum keystate);
+ static int	usbkbm_get_input_format(usbkbm_state_t *);
+ static int	usbkbm_get_vid_pid(usbkbm_state_t *);
++static void	usbkbm_fn_init(usbkbm_state_t *);
++static uchar_t	usbkbm_fn_xlate(usbkbm_state_t *, uchar_t);
++static boolean_t usbkbm_report_field(uchar_t *, int, uint_t);
+ 
+ /* stream qinit functions defined here */
+ static int	usbkbm_open(queue_t *, dev_t *, int, int, cred_t *);
+@@ -99,6 +103,137 @@ extern struct keyboard *kbtrans_usbkb_maptab_init(void);
+ extern void kbtrans_usbkb_maptab_fini(struct keyboard **);
+ extern keymap_entry_t kbtrans_keycode_usb2pc(int);
+ 
++/*
++ * fn layer of Apple keyboards, as Linux's hid-apple does it.
++ *
++ * Apple keyboards report their fn key as a vendor usage (page 0x00FF, 0xFF00
++ * or 0xFF01, usage 3) in the keyboard report, next to the key array, and send
++ * plain F1-F12 usages for the F-row whether fn is held or not; the media
++ * functions printed on the keys are the host's translation.  Linux
++ * translates them in hid-apple for the products in its table that have
++ * APPLE_HAS_FN and a fn usage in their report descriptor; so does usbkbm,
++ * for Apple's external USB keyboards.
++ *
++ * usbkbm_apple_fnmode (/etc/system: set usbkbm:usbkbm_apple_fnmode = N),
++ * with the values of Linux's hid_apple.fnmode:
++ *	0	no translation (fn does nothing)
++ *	1	F-row gives the media functions, fn + F-row the F-keys (macOS)
++ *	2	F-row gives the F-keys, fn + F-row the media functions
++ *	3	auto (default): 1 for Apple's own keyboards, all of the table
++ *	4	F-row always gives the F-keys
++ * In modes 1-4 fn + Backspace/Return/arrows give Delete/Insert/PgUp/PgDn/
++ * Home/End.  It is read at every key press, so a change with mdb -kw
++ * applies at once.
++ *
++ * Media functions have no USB keyboard-page usage; they are sent to kbtrans
++ * as the stations the X keyboard driver maps to its media keys: 0x7F-0x81
++ * (keyboard-page Mute, Volume Up, Volume Down) and reserved codes, 0xE8-0xEC
++ * as Linux's hid-input names them (Play/Pause, Stop, Previous, Next, Eject)
++ * and 0xA5-0xAA as appletb(4D) sends them.
++ */
++#define	USB_APPLE_VID		0x05ac
++
++#define	USBKBM_ST_MUTE		0x7f	/* Mute */
++#define	USBKBM_ST_VOLUP		0x80	/* Volume Up */
++#define	USBKBM_ST_VOLDOWN	0x81	/* Volume Down */
++#define	USBKBM_ST_BRIGHTDOWN	0xa5	/* screen brightness down */
++#define	USBKBM_ST_BRIGHTUP	0xa6	/* screen brightness up */
++#define	USBKBM_ST_ILLUMDOWN	0xa7	/* keyboard light down */
++#define	USBKBM_ST_ILLUMUP	0xa8	/* keyboard light up */
++#define	USBKBM_ST_SCALE		0xa9	/* Expose / Mission Control */
++#define	USBKBM_ST_DASHBOARD	0xaa	/* Dashboard / Launchpad */
++#define	USBKBM_ST_PLAYPAUSE	0xe8	/* Play/Pause */
++#define	USBKBM_ST_PREVIOUS	0xea	/* Previous track */
++#define	USBKBM_ST_NEXT		0xeb	/* Next track */
++#define	USBKBM_ST_EJECT		0xec	/* Eject */
++
++/* keyboard-page usages */
++#define	USB_KEY_ENTER		0x28
++#define	USB_KEY_BACKSPACE	0x2a
++#define	USB_KEY_F1		0x3a
++#define	USB_KEY_INSERT		0x49
++#define	USB_KEY_HOME		0x4a
++#define	USB_KEY_PAGEUP		0x4b
++#define	USB_KEY_DELETE		0x4c
++#define	USB_KEY_END		0x4d
++#define	USB_KEY_PAGEDOWN	0x4e
++#define	USB_KEY_RIGHT		0x4f
++#define	USB_KEY_LEFT		0x50
++#define	USB_KEY_DOWN		0x51
++#define	USB_KEY_UP		0x52
++#define	USB_KEY_F(n)		(USB_KEY_F1 + (n) - 1)
++
++#define	USBKBM_FN_NAV_KEYS						\
++	{ USB_KEY_BACKSPACE,	USB_KEY_DELETE,		0 },		\
++	{ USB_KEY_ENTER,	USB_KEY_INSERT,		0 },		\
++	{ USB_KEY_UP,		USB_KEY_PAGEUP,		0 },		\
++	{ USB_KEY_DOWN,		USB_KEY_PAGEDOWN,	0 },		\
++	{ USB_KEY_LEFT,		USB_KEY_HOME,		0 },		\
++	{ USB_KEY_RIGHT,	USB_KEY_END,		0 }
++
++#define	USBKBM_FN_MEDIA_KEYS						\
++	{ USB_KEY_F(1),	USBKBM_ST_BRIGHTDOWN,	USBKBM_FN_FKEY },	\
++	{ USB_KEY_F(2),	USBKBM_ST_BRIGHTUP,	USBKBM_FN_FKEY },	\
++	{ USB_KEY_F(3),	USBKBM_ST_SCALE,	USBKBM_FN_FKEY },	\
++	{ USB_KEY_F(7),	USBKBM_ST_PREVIOUS,	USBKBM_FN_FKEY },	\
++	{ USB_KEY_F(8),	USBKBM_ST_PLAYPAUSE,	USBKBM_FN_FKEY },	\
++	{ USB_KEY_F(9),	USBKBM_ST_NEXT,		USBKBM_FN_FKEY },	\
++	{ USB_KEY_F(10), USBKBM_ST_MUTE,	USBKBM_FN_FKEY },	\
++	{ USB_KEY_F(11), USBKBM_ST_VOLDOWN,	USBKBM_FN_FKEY },	\
++	{ USB_KEY_F(12), USBKBM_ST_VOLUP,	USBKBM_FN_FKEY }
++
++/*
++ * Aluminium USB keyboards and the Magic Keyboards of 2015 (Linux:
++ * apple_fn_keys; its magic_keyboard_2015_fn_keys leaves F5/F6 as F-keys,
++ * here they are the keyboard light keys of apple_fn_keys, as on the
++ * aluminium keyboards).
++ */
++static const usbkbm_fn_key_t usbkbm_apple_fn_keys[] = {
++	USBKBM_FN_NAV_KEYS,
++	USBKBM_FN_MEDIA_KEYS,
++	{ USB_KEY_F(4),	USBKBM_ST_DASHBOARD,	USBKBM_FN_FKEY },
++	{ USB_KEY_F(5),	USBKBM_ST_ILLUMDOWN,	USBKBM_FN_FKEY },
++	{ USB_KEY_F(6),	USBKBM_ST_ILLUMUP,	USBKBM_FN_FKEY },
++	{ 0, 0, 0 }
++};
++
++/*
++ * Magic Keyboards of 2021 and 2024 (Linux:
++ * magic_keyboard_2021_and_2024_fn_keys): F4 Search, F5 Microphone Mute and
++ * F6 Sleep have no station yet and stay F-keys.
++ */
++static const usbkbm_fn_key_t usbkbm_magic2021_fn_keys[] = {
++	USBKBM_FN_NAV_KEYS,
++	USBKBM_FN_MEDIA_KEYS,
++	{ 0, 0, 0 }
++};
++
++/* Apple USB keyboards with a fn key (Linux: APPLE_HAS_FN), by product id */
++static const struct usbkbm_fn_kbd {
++	uint16_t		pid;
++	const usbkbm_fn_key_t	*table;
++} usbkbm_fn_kbds[] = {
++	{ 0x021d, usbkbm_apple_fn_keys },	/* aluminium mini, ANSI */
++	{ 0x021e, usbkbm_apple_fn_keys },	/* aluminium mini, ISO */
++	{ 0x021f, usbkbm_apple_fn_keys },	/* aluminium mini, JIS */
++	{ 0x0220, usbkbm_apple_fn_keys },	/* aluminium, ANSI */
++	{ 0x0221, usbkbm_apple_fn_keys },	/* aluminium, ISO */
++	{ 0x0222, usbkbm_apple_fn_keys },	/* aluminium, JIS */
++	{ 0x024f, usbkbm_apple_fn_keys },	/* aluminium rev. B, ANSI */
++	{ 0x0250, usbkbm_apple_fn_keys },	/* aluminium rev. B, ISO */
++	{ 0x0251, usbkbm_apple_fn_keys },	/* aluminium rev. B, JIS */
++	{ 0x0267, usbkbm_apple_fn_keys },	/* Magic Keyboard 2015 */
++	{ 0x026c, usbkbm_apple_fn_keys },	/* Magic 2015, keypad */
++	{ 0x029a, usbkbm_magic2021_fn_keys },	/* 2021, Touch ID */
++	{ 0x029c, usbkbm_magic2021_fn_keys },	/* Magic Keyboard 2021 */
++	{ 0x029f, usbkbm_magic2021_fn_keys },	/* 2021, keypad */
++	{ 0x0320, usbkbm_magic2021_fn_keys },	/* Magic Keyboard 2024 */
++	{ 0x0321, usbkbm_magic2021_fn_keys },	/* 2024, Touch ID */
++	{ 0x0322, usbkbm_magic2021_fn_keys },	/* 2024, keypad */
++};
++
++int	usbkbm_apple_fnmode = 3;
++
+ /*
+  * Structure to setup callbacks
+  */
+@@ -526,6 +661,19 @@ usbkbm_open(queue_t *q, dev_t *devp, int oflag, int sflag, cred_t *crp)
+ 		    "setting default report format");
+ 	}
+ 
++	/*
++	 * The vendor and product id are needed for the Japanese type6 check
++	 * below and for a keyboard with a vendor fn key (usbkbm_fn_init).
++	 */
++	if (usbkbmd->usbkbm_layout == SUN_JAPANESE_TYPE7 ||
++	    usbkbmd->usbkbm_report_format.fnbit >= 0) {
++
++		if ((ret = usbkbm_get_vid_pid(usbkbmd)) != 0) {
++
++			return (ret);
++		}
++	}
++
+ 	/*
+ 	 * Although Sun Japanese type6 and type7 keyboards have the same
+ 	 * layout number(15), they should be recognized for loading the
+@@ -537,11 +685,6 @@ usbkbm_open(queue_t *q, dev_t *devp, int oflag, int sflag, cred_t *crp)
+ 	 */
+ 	if (usbkbmd->usbkbm_layout == SUN_JAPANESE_TYPE7) {
+ 
+-		if ((ret = usbkbm_get_vid_pid(usbkbmd)) != 0) {
+-
+-			return (ret);
+-		}
+-
+ 		if ((usbkbmd->usbkbm_vid_pid.VendorId ==
+ 		    HID_SUN_JAPANESE_TYPE6_KBD_VID) &&
+ 		    (usbkbmd->usbkbm_vid_pid.ProductId ==
+@@ -550,6 +693,8 @@ usbkbm_open(queue_t *q, dev_t *devp, int oflag, int sflag, cred_t *crp)
+ 		}
+ 	}
+ 
++	usbkbm_fn_init(usbkbmd);
++
+ 	kbtrans_streams_set_keyboard(usbkbmd->usbkbm_kbtrans, KB_USB,
+ 	    usbkbm_keyindex);
+ 
+@@ -1651,8 +1796,11 @@ usbkbm_polled_enter(cons_polledio_arg_t arg)
+ 	for (uindex = kbstart + 2; uindex < kbend; uindex++) {
+ 		usbkbmd->usbkbm_lastusbpacket[uindex] =
+ 		    usbkbmd->usbkbm_pendingusbpacket[uindex];
++		usbkbmd->usbkbm_lastemit[uindex] =
++		    usbkbmd->usbkbm_pendingemit[uindex];
+ 
+ 		usbkbmd->usbkbm_pendingusbpacket[uindex] = 0;
++		usbkbmd->usbkbm_pendingemit[uindex] = 0;
+ 	}
+ 
+ 	hid_polled_handle =
+@@ -1687,8 +1835,11 @@ usbkbm_polled_exit(cons_polledio_arg_t arg)
+ 	for (uindex = kbstart + 2; uindex < kbend; uindex ++) {
+ 		usbkbmd->usbkbm_pendingusbpacket[uindex] =
+ 		    usbkbmd->usbkbm_lastusbpacket[uindex];
++		usbkbmd->usbkbm_pendingemit[uindex] =
++		    usbkbmd->usbkbm_lastemit[uindex];
+ 
+ 		usbkbmd->usbkbm_lastusbpacket[uindex] = 0;
++		usbkbmd->usbkbm_lastemit[uindex] = 0;
+ 	}
+ 
+ 	hid_polled_handle =
+@@ -1716,8 +1867,12 @@ usbkbm_unpack_usb_packet(usbkbm_state_t *usbkbmd, process_key_callback_t func,
+ 	uchar_t		mkb;
+ 	uchar_t		lastmkb;
+ 	uchar_t		*lastusbpacket = usbkbmd->usbkbm_lastusbpacket;
++	uchar_t		*lastemit = usbkbmd->usbkbm_lastemit;
++	uchar_t		*pendingemit = usbkbmd->usbkbm_pendingemit;
++	usbkbm_report_format_t *fmt = &usbkbmd->usbkbm_report_format;
+ 	int		packet_size, kbstart, kbend;
+ 	int		uindex, lindex, rollover;
++	boolean_t	eject;
+ 
+ 	packet_size = usbkbmd->usbkbm_report_format.tlen;
+ 	kbstart = usbkbmd->usbkbm_report_format.kpos;
+@@ -1734,6 +1889,14 @@ usbkbm_unpack_usb_packet(usbkbm_state_t *usbkbmd, process_key_callback_t func,
+ 	USB_DPRINTF_L3(PRINT_MASK_PACKET, usbkbm_log_handle,
+ 	    " is the usbkeypacket");
+ 
++	/*
++	 * The fn key of an Apple keyboard: before the keys of the same
++	 * report, so that fn and a key pressed together are translated.
++	 */
++	if (usbkbmd->usbkbm_fn_table != NULL)
++		usbkbmd->usbkbm_fn_down = usbkbm_report_field(usbpacket,
++		    fmt->fnbit, fmt->fnsize);
++
+ 	/* check to see if modifier keys are different */
+ 	if (mkb != lastmkb) {
+ 
+@@ -1815,7 +1978,10 @@ usbkbm_unpack_usb_packet(usbkbm_state_t *usbkbmd, process_key_callback_t func,
+ 				break;
+ 			}
+ 		if (released) {
+-			(*func)(usbkbmd, lastusbpacket[lindex], KEY_RELEASED);
++			/* the station emitted at the press */
++			(*func)(usbkbmd, lastemit[lindex] != 0 ?
++			    lastemit[lindex] : lastusbpacket[lindex],
++			    KEY_RELEASED);
+ 		}
+ 	}
+ 
+@@ -1824,6 +1990,7 @@ usbkbm_unpack_usb_packet(usbkbm_state_t *usbkbmd, process_key_callback_t func,
+ 		int newkey = 1;
+ 
+ 		usbkbmd->usbkbm_pendingusbpacket[uindex] = usbpacket[uindex];
++		pendingemit[uindex] = 0;
+ 
+ 		if (usbpacket[uindex] == 0) {
+ 			continue;
+@@ -1832,6 +1999,8 @@ usbkbm_unpack_usb_packet(usbkbm_state_t *usbkbmd, process_key_callback_t func,
+ 		for (lindex = kbstart + 2; lindex < kbend; lindex++) {
+ 			if (usbpacket[uindex] == lastusbpacket[lindex]) {
+ 				newkey = 0;
++				/* still down: keeps its station */
++				pendingemit[uindex] = lastemit[lindex];
+ 				break;
+ 			}
+ 		}
+@@ -1844,7 +2013,9 @@ usbkbm_unpack_usb_packet(usbkbm_state_t *usbkbmd, process_key_callback_t func,
+ 			 */
+ 
+ 			if (!usbkbm_is_modkey(usbpacket[uindex])) {
+-				(*func)(usbkbmd, usbpacket[uindex],
++				pendingemit[uindex] = usbkbm_fn_xlate(usbkbmd,
++				    usbpacket[uindex]);
++				(*func)(usbkbmd, pendingemit[uindex],
+ 				    KEY_PRESSED);
+ 			} else {
+ 				usbkbmd->usbkbm_pendingusbpacket[uindex] = 0;
+@@ -1863,7 +2034,123 @@ usbkbm_unpack_usb_packet(usbkbm_state_t *usbkbmd, process_key_callback_t func,
+ 		lastusbpacket[uindex] =
+ 		    usbkbmd->usbkbm_pendingusbpacket[uindex];
+ 		usbkbmd->usbkbm_pendingusbpacket[uindex] = 0;
++		lastemit[uindex] = pendingemit[uindex];
++		pendingemit[uindex] = 0;
++	}
++
++	/* the Eject key of an Apple keyboard, a bit of the same report */
++	if (usbkbmd->usbkbm_fn_table != NULL && fmt->ejectbit >= 0) {
++		eject = usbkbm_report_field(usbpacket, fmt->ejectbit, 1);
++		if (eject != usbkbmd->usbkbm_eject_down) {
++			usbkbmd->usbkbm_eject_down = eject;
++			(*func)(usbkbmd, USBKBM_ST_EJECT,
++			    eject ? KEY_PRESSED : KEY_RELEASED);
++		}
++	}
++}
++
++/*
++ * usbkbm_report_field :
++ *	Whether a field of the input report (without the report id) is not
++ *	0: its first bit and size as usbkbm_get_input_format found them.
++ */
++static boolean_t
++usbkbm_report_field(uchar_t *usbpacket, int bit, uint_t size)
++{
++	uint_t i;
++
++	if (bit < 0)
++		return (B_FALSE);
++
++	for (i = (uint_t)bit; i < (uint_t)bit + size; i++) {
++		if ((usbpacket[i / 8] & (1 << (i % 8))) != 0)
++			return (B_TRUE);
++	}
++
++	return (B_FALSE);
++}
++
++/*
++ * usbkbm_fn_init :
++ *	Choose the fn translation table of an Apple keyboard: a keyboard of
++ *	usbkbm_fn_kbds whose keyboard report has a fn key.
++ */
++static void
++usbkbm_fn_init(usbkbm_state_t *usbkbmd)
++{
++	uint_t i;
++
++	usbkbmd->usbkbm_fn_table = NULL;
++	usbkbmd->usbkbm_fn_down = B_FALSE;
++	usbkbmd->usbkbm_eject_down = B_FALSE;
++
++	if (usbkbmd->usbkbm_report_format.fnbit < 0 ||
++	    usbkbmd->usbkbm_vid_pid.VendorId != USB_APPLE_VID)
++		return;
++
++	for (i = 0; i < sizeof (usbkbm_fn_kbds) / sizeof (usbkbm_fn_kbds[0]);
++	    i++) {
++		if (usbkbm_fn_kbds[i].pid ==
++		    usbkbmd->usbkbm_vid_pid.ProductId) {
++			usbkbmd->usbkbm_fn_table = usbkbm_fn_kbds[i].table;
++			break;
++		}
++	}
++
++	USB_DPRINTF_L3(PRINT_MASK_OPEN, usbkbm_log_handle,
++	    "usbkbm_fn_init: %04x:%04x fn bit %d (%u) eject bit %d: fn %s",
++	    usbkbmd->usbkbm_vid_pid.VendorId,
++	    usbkbmd->usbkbm_vid_pid.ProductId,
++	    usbkbmd->usbkbm_report_format.fnbit,
++	    usbkbmd->usbkbm_report_format.fnsize,
++	    usbkbmd->usbkbm_report_format.ejectbit,
++	    usbkbmd->usbkbm_fn_table != NULL ? "on" : "off");
++}
++
++/*
++ * usbkbm_fn_xlate :
++ *	The station a newly pressed key sends: its usage, or its fn layer
++ *	translation (Linux hid-apple, hidinput_apple_event()).
++ */
++static uchar_t
++usbkbm_fn_xlate(usbkbm_state_t *usbkbmd, uchar_t key)
++{
++	const usbkbm_fn_key_t *k;
++	boolean_t fn = usbkbmd->usbkbm_fn_down;
++	boolean_t xlate;
++	int mode = usbkbm_apple_fnmode;
++
++	if (usbkbmd->usbkbm_fn_table == NULL || mode == 0)
++		return (key);
++
++	/* auto, and values Linux does not know: Apple's own keyboards */
++	if (mode < 0 || mode > 4 || mode == 3)
++		mode = 1;
++
++	for (k = usbkbmd->usbkbm_fn_table; k->from != 0; k++) {
++		if (k->from != key)
++			continue;
++
++		if (k->flags & USBKBM_FN_FKEY) {
++			switch (mode) {
++			case 1:
++				xlate = !fn;
++				break;
++			case 2:
++				xlate = fn;
++				break;
++			default:
++				xlate = B_FALSE;
++				break;
++			}
++		} else {
++			xlate = fn;
++		}
++
++		return (xlate ? k->to : key);
+ 	}
++
++	return (key);
+ }
+ 
+ static boolean_t
+@@ -1966,13 +2253,18 @@ usbkbm_get_input_format(usbkbm_state_t *usbkbmd)
+ 	uint_t i, kbd_page = 0, kpos = 0, klen = 0, limit = 0;
+ 	uint32_t rptcnt, rptsz;
+ 	usbkbm_report_format_t *kbd_fmt = &usbkbmd->usbkbm_report_format;
+-	int rptid, rval;
++	hidparser_usage_info_t *ui;
++	int rptid, rval, fnbit = -1, ejectbit = -1;
++	uint_t fnsize = 0;
+ 
+ 	/* Setup default input report format */
+ 	kbd_fmt->keyid = HID_REPORT_ID_UNDEFINED;
+ 	kbd_fmt->tlen = USB_KBD_BOOT_PROTOCOL_PACKET_SIZE;
+ 	kbd_fmt->klen = kbd_fmt->tlen;
+ 	kbd_fmt->kpos = 0;
++	kbd_fmt->fnbit = -1;
++	kbd_fmt->fnsize = 0;
++	kbd_fmt->ejectbit = -1;
+ 
+ 	if (usbkbmd->usbkbm_report_descr == NULL) {
+ 		return (USB_FAILURE);
+@@ -2023,10 +2315,28 @@ usbkbm_get_input_format(usbkbm_state_t *usbkbmd)
+ 	}
+ 
+ 	for (i = 0; i < kb_rpt->no_of_usages; i++) {
+-		rptcnt = kb_rpt->usage_descr[i].rptcnt;
+-		rptsz = kb_rpt->usage_descr[i].rptsz;
++		ui = &kb_rpt->usage_descr[i];
++		rptcnt = ui->rptcnt;
++		rptsz = ui->rptsz;
++
++		/*
++		 * Keys beside the key array: the fn key of Apple keyboards
++		 * (the vendor usages Linux's hid-apple takes as fn; down
++		 * while its field is not 0, whatever its size: the Magic
++		 * Keyboard declares it 7 bits wide) and a one-bit Consumer
++		 * Eject key.
++		 */
++		if ((ui->usage_page == 0x00ff || ui->usage_page == 0xff00 ||
++		    ui->usage_page == 0xff01) && ui->usage_id == 0x03 &&
++		    rptsz >= 1 && rptsz <= 32 && rptcnt >= 1) {
++			fnbit = limit;
++			fnsize = rptsz;
++		} else if (ui->usage_page == HID_CONSUMER &&
++		    ui->usage_id == 0xb8 && rptsz == 1 && rptcnt >= 1) {
++			ejectbit = limit;
++		}
+ 
+-		switch (kb_rpt->usage_descr[i].usage_page) {
++		switch (ui->usage_page) {
+ 		case HID_KEYBOARD_KEYPAD_KEYS:
+ 			if (!kbd_page) {
+ 				kpos = limit;
+@@ -2057,6 +2367,9 @@ usbkbm_get_input_format(usbkbm_state_t *usbkbmd)
+ 	kbd_fmt->tlen = limit / 8 + 1;
+ 	kbd_fmt->klen = klen / 8;
+ 	kbd_fmt->kpos = kpos / 8;
++	kbd_fmt->fnbit = fnbit;
++	kbd_fmt->fnsize = fnsize;
++	kbd_fmt->ejectbit = ejectbit;
+ 
+ 	return (USB_SUCCESS);
+ }
+--- a/usr/src/uts/common/sys/usb/clients/usbkbm/usbkbm.h
++++ b/usr/src/uts/common/sys/usb/clients/usbkbm/usbkbm.h
+@@ -21,6 +21,7 @@
+ /*
+  * Copyright 2009 Sun Microsystems, Inc.  All rights reserved.
+  * Use is subject to license terms.
++ * Copyright 2026 isoriano1968
+  */
+ 
+ #ifndef _SYS_USB_USBKBM_H
+@@ -111,8 +112,24 @@ typedef struct usbkbm_report_format {
+ 	uint_t	kpos;	/* keycode offset in the keyboard data */
+ 	uint_t	klen;	/* length of keycodes */
+ 	uint_t	tlen;	/* length of the input report (inc. report id) */
++	int	fnbit;	/* first bit of the vendor fn key (Apple), or -1 */
++	uint_t	fnsize;	/* its size in bits: fn is down while it is not 0 */
++	int	ejectbit; /* bit of a Consumer Eject key in it, or -1 */
+ } usbkbm_report_format_t;
+ 
++/*
++ * fn layer of Apple keyboards: one entry of a translation table.  Keys with
++ * USBKBM_FN_FKEY are F-row keys whose media function and F-key swap by
++ * usbkbm_apple_fnmode; the others are translated while fn is held.
++ */
++typedef struct usbkbm_fn_key {
++	uchar_t	from;	/* USB usage the keyboard sends */
++	uchar_t	to;	/* station emitted instead */
++	uchar_t	flags;
++} usbkbm_fn_key_t;
++
++#define	USBKBM_FN_FKEY	0x01
++
+ /* state structure for usbkbm */
+ typedef struct  usbkbm_state {
+ 	struct kbtrans		*usbkbm_kbtrans;
+@@ -164,6 +181,18 @@ typedef struct  usbkbm_state {
+ 
+ 	/* Boot protocol or report protocol */
+ 	uint8_t	protocol;
++
++	/*
++	 * Apple fn layer: the translation table of this keyboard (NULL: no
++	 * fn layer), the fn and Eject keys as last seen, and per key slot
++	 * the station emitted at the press, so that the release matches it
++	 * whatever fn does meanwhile.
++	 */
++	const usbkbm_fn_key_t	*usbkbm_fn_table;
++	boolean_t		usbkbm_fn_down;
++	boolean_t		usbkbm_eject_down;
++	uchar_t			usbkbm_lastemit[USBKBM_MAXPKTSIZE];
++	uchar_t			usbkbm_pendingemit[USBKBM_MAXPKTSIZE];
+ } usbkbm_state_t;
+ 
+ #define	USB_PRESSED	0x00	/* key was pressed */

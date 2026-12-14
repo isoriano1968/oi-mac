@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:24:47 +0100
+Subject: [PATCH] build: no build host name in the USDT objects (dtrace -G
+ -xstrip)
+
+dtrace -G writes, unless the DOF is stripped (DTRACE_D_STRIP, option
+"strip"), a comments section and a utsname section with uname(2) of the
+build host into each USDT object.  So libc, mountd, nfsmapid, isnsd,
+libzpool, libfksmbsrv and the USDT test programs carry the build host's
+node name, release and version ("SunOS <host> 5.11 illumos-... sun4v";
+OpenIndiana's own packages carry its build host this way).  Neither
+section is loaded at run time.  Pass -xstrip in COMPILE.d and
+COMPILE64.d, the only places the gate runs dtrace -G.  A candidate for
+illumos-gate (reproducible builds).
+---
+ usr/src/Makefile.master | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/usr/src/Makefile.master b/usr/src/Makefile.master
+index 79b95592f1..6a9d035309 100644
+--- a/usr/src/Makefile.master
++++ b/usr/src/Makefile.master
+@@ -711,8 +711,13 @@ COMPILE.cc=	$(CCC) $(CCFLAGS) $(CPPFLAGS) -c
+ COMPILE64.cc=	$(CCC) $(CCFLAGS64) $(CPPFLAGS) -c
+ COMPILE.s=	$(AS) $(ASFLAGS) $(AS_CPPFLAGS) -c
+ COMPILE64.s=	$(AS) $(ASFLAGS64) $(AS_CPPFLAGS) -c
+-COMPILE.d=	$(DTRACE) -G -32
+-COMPILE64.d=	$(DTRACE) -G -64
++#
++# -xstrip: no DOF comments and utsname sections in the USDT objects; the
++# utsname section is uname(2) of the build host (its node name), which
++# would otherwise end up in libc, mountd, nfsmapid, isns, libzpool, ...
++#
++COMPILE.d=	$(DTRACE) -G -xstrip -32
++COMPILE64.d=	$(DTRACE) -G -xstrip -64
+ COMPILE.b=	$(ELFWRAP) $(ELFWRAP_FLAGS$(CLASS))
+ COMPILE64.b=	$(ELFWRAP) $(ELFWRAP_FLAGS$(CLASS))
+ 

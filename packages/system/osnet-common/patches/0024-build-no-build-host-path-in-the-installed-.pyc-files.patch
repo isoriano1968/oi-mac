@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: isoriano1968 <81116077+isoriano1968@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:00:55 +0100
+Subject: [PATCH] build: no build host path in the installed .pyc files
+
+lib/pyzfs and lib/pysolaris byte-compile their modules in the proto area
+with "python -mpy_compile $@", which records the proto path as the source
+name (co_filename): every .pyc of system/library/python/zfs-* and
+solaris-* carries the build workspace path (and with it the login name,
+for a build in a home directory).  Compile with the delivered path
+(/usr/lib/python3.x/vendor-packages/...) as the source name instead: a
+PY_COMPILE macro in Makefile.master calls py_compile.compile() with
+dfile = the path below $(ROOT).  A candidate for illumos-gate
+(reproducible builds).
+---
+ usr/src/Makefile.master             | 10 ++++++++++
+ usr/src/lib/pysolaris/py3/Makefile  |  2 +-
+ usr/src/lib/pysolaris/py3b/Makefile |  2 +-
+ usr/src/lib/pyzfs/py3/Makefile      |  2 +-
+ usr/src/lib/pyzfs/py3b/Makefile     |  2 +-
+ 5 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/usr/src/Makefile.master b/usr/src/Makefile.master
+index 6a9d035309..e73ef454d1 100644
+--- a/usr/src/Makefile.master
++++ b/usr/src/Makefile.master
+@@ -289,6 +289,16 @@ INS.symlink=	$(RM) $@; $(SYMLINK) $(INSLINKTARGET) $@
+ # select to the correct version.
+ PYSHEBANG=	$(PYTHON3)
+ 
++#
++# Byte-compile a Python file installed in the proto area as py_compile
++# does, but with the delivered path (/usr/lib/...) as its source name:
++# plain "-mpy_compile $@" records the proto path, so the build host's
++# workspace path ends up in every installed .pyc.
++#
++PY_COMPILE=	-c 'import py_compile, sys; \
++		    py_compile.compile(sys.argv[2], \
++		    dfile=sys.argv[2][len(sys.argv[1]):], doraise=True)' $(ROOT)
++
+ #
+ # Python bakes the mtime of the .py file into the compiled .pyc and
+ # rebuilds if the baked-in mtime != the mtime of the source file
+diff --git a/usr/src/lib/pysolaris/py3/Makefile b/usr/src/lib/pysolaris/py3/Makefile
+index 302ae473b3..1d010c0ab2 100644
+--- a/usr/src/lib/pysolaris/py3/Makefile
++++ b/usr/src/lib/pysolaris/py3/Makefile
+@@ -32,5 +32,5 @@ $(ROOTLIBDIR)/%.so: %.so
+ 
+ $(ROOTLIBDIR)/%: ../common/%
+ 	$(INS.pyfile)
+-	$(PYTHON3) -mpy_compile $@
++	$(PYTHON3) $(PY_COMPILE) $@
+ 
+diff --git a/usr/src/lib/pysolaris/py3b/Makefile b/usr/src/lib/pysolaris/py3b/Makefile
+index 0fb674b428..2336ff61ed 100644
+--- a/usr/src/lib/pysolaris/py3b/Makefile
++++ b/usr/src/lib/pysolaris/py3b/Makefile
+@@ -33,5 +33,5 @@ $(ROOTLIBDIR)/%.so: %.so
+ 
+ $(ROOTLIBDIR)/%: ../common/%
+ 	$(INS.pyfile)
+-	$(PYTHON3b) -mpy_compile $@
++	$(PYTHON3b) $(PY_COMPILE) $@
+ 
+diff --git a/usr/src/lib/pyzfs/py3/Makefile b/usr/src/lib/pyzfs/py3/Makefile
+index 8d9c82dcfb..f11e406e6e 100644
+--- a/usr/src/lib/pyzfs/py3/Makefile
++++ b/usr/src/lib/pyzfs/py3/Makefile
+@@ -35,5 +35,5 @@ $(ROOTLIBDIR)/%.so: %.so
+ 
+ $(ROOTLIBDIR)/%: ../common/%
+ 	$(INS.pyfile)
+-	$(PYTHON3) -mpy_compile $@
++	$(PYTHON3) $(PY_COMPILE) $@
+ 
+diff --git a/usr/src/lib/pyzfs/py3b/Makefile b/usr/src/lib/pyzfs/py3b/Makefile
+index f9c4d5d6cf..41262cc758 100644
+--- a/usr/src/lib/pyzfs/py3b/Makefile
++++ b/usr/src/lib/pyzfs/py3b/Makefile
+@@ -35,5 +35,5 @@ $(ROOTLIBDIR)/%.so: %.so
+ 
+ $(ROOTLIBDIR)/%: ../common/%
+ 	$(INS.pyfile)
+-	$(PYTHON3b) -mpy_compile $@
++	$(PYTHON3b) $(PY_COMPILE) $@
+ 

@@ -1,0 +1,442 @@
+From 8f6957ee66007d6bf673a4f210d78b16280a7f9a Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:12:07 +0100
+Subject: [PATCH 46/46] bhyve: hda holds sound for a slow viewer instead of
+ dropping it
+
+The sound channel to the viewer of a virtio-gpu display holds only some
+16 KB on illumos (about 100 ms of 48 kHz stereo), whatever SO_SNDBUF
+says.  A viewer whose sound thread was late by more than that lost
+samples, although the guest is paced by the viewer's clock and a short
+delay would have been made up.
+
+Messages that the channel does not take now wait in bhyve, in order,
+and go as soon as the channel has room: while something waits, the
+display watches a dup of its end of the channel for writing (an event
+port takes one association per fd, and that end is already watched for
+reading) and calls audio_display_writable().  Samples wait for up to
+the stream's lead, the queue the viewer asks for in VGD_AUDIO_POS; what
+would wait longer is dropped as before, and the viewer is never dropped
+for being slow.  Volume messages of one stream that wait are merged.
+---
+ usr/src/cmd/bhyve/common/audio_display.c      | 146 ++++++++++++++++--
+ usr/src/cmd/bhyve/common/audio_display.h      |   4 +-
+ usr/src/cmd/bhyve/common/pci_virtio_gpu.c     |  50 +++++-
+ usr/src/cmd/bhyve/common/virtio_gpu_display.h |   8 +-
+ 4 files changed, 187 insertions(+), 21 deletions(-)
+
+diff --git a/usr/src/cmd/bhyve/common/audio_display.c b/usr/src/cmd/bhyve/common/audio_display.c
+index f7636b6e..f874f75e 100644
+--- a/usr/src/cmd/bhyve/common/audio_display.c
++++ b/usr/src/cmd/bhyve/common/audio_display.c
+@@ -40,12 +40,15 @@
+  * useful (still prebuffering, or stuck) cannot stall it.
+  *
+  * The sound channel holds only a few periods.  A message that does not
+- * fit is not sent, so the viewer stays connected while it lags: dropped
+- * samples show as a jump of vgd_audio_data.pos, and a stream or volume
+- * message that did not go is sent again with the next period.  The viewer
+- * cannot play past samples it never got until the next period shows the
+- * jump, so after a drop its position is not the clock: the host's clock is,
+- * until the viewer reports a position past the dropped samples.
++ * fit waits here, in order with the ones after it, until the display says
++ * the channel takes more (audio_display_writable()).  Samples wait for up
++ * to the lead; beyond that they are dropped, so the viewer stays connected
++ * while it lags: dropped samples show as a jump of vgd_audio_data.pos.  A
++ * stream message that finds the queue full is sent again with the next
++ * period, and volume messages of one stream that wait are merged.  The
++ * viewer cannot play past samples it never got until the next period shows
++ * the jump, so after a drop its position is not the clock: the host's
++ * clock is, until the viewer reports a position past the dropped samples.
+  *
+  * Locks: ad_mtx protects everything here.  The display calls in with its
+  * own lock held (audio_display_connected()), and `send' takes only the
+@@ -54,8 +57,10 @@
+ 
+ #include <sys/param.h>
+ #include <sys/types.h>
++#include <sys/queue.h>
+ #include <sys/soundcard.h>
+ 
++#include <assert.h>
+ #include <errno.h>
+ #include <pthread.h>
+ #include <stdbool.h>
+@@ -74,6 +79,7 @@
+ #define	AD_LEAD_MAX_MS		500
+ #define	AD_BEHIND_MAX_MS	200	/* further behind: no catching up */
+ #define	AD_SLEW_PPM		10000	/* the viewer moves the clock 1% */
++#define	AD_QUEUE_MAX		128	/* messages waiting for the channel */
+ #define	NANOSEC			1000000000LL
+ 
+ struct audio_display_stream {
+@@ -101,6 +107,21 @@ struct audio_display_stream {
+ 	pthread_cond_t	as_cv;
+ };
+ 
++/* A message waiting for room in the sound channel. */
++struct ad_msg {
++	STAILQ_ENTRY(ad_msg)	am_next;
++	uint32_t		am_type;
++	size_t			am_len;		/* of am_h */
++	union {
++		struct vgd_audio_start	s;
++		struct vgd_audio_data	d;
++		struct vgd_audio_stream	e;
++		struct vgd_audio_volume	v;
++	} am_h;
++	uint8_t			*am_data;	/* VGD_AUDIO_DATA: samples */
++	size_t			am_dlen;
++};
++
+ static struct {
+ 	pthread_mutex_t			ad_mtx;
+ 	audio_display_send_t		ad_send;
+@@ -108,8 +129,12 @@ static struct {
+ 	bool				ad_connected;	/* viewer plays sound */
+ 	uint32_t			ad_next_id;
+ 	struct audio_display_stream	*ad_out;
++	STAILQ_HEAD(, ad_msg)		ad_q;		/* waiting, in order */
++	uint32_t			ad_qlen;
++	uint32_t			ad_qdata;	/* ... VGD_AUDIO_DATA */
+ } ad = {
+ 	.ad_mtx = PTHREAD_MUTEX_INITIALIZER,
++	.ad_q = STAILQ_HEAD_INITIALIZER(ad.ad_q),
+ };
+ 
+ static int64_t
+@@ -145,9 +170,23 @@ ad_set_clock(struct audio_display_stream *as, uint64_t pos, int64_t now)
+ 	as->as_clk_ns = now;
+ }
+ 
++static void
++ad_qclear(void)
++{
++	struct ad_msg *m;
++
++	while ((m = STAILQ_FIRST(&ad.ad_q)) != NULL) {
++		STAILQ_REMOVE_HEAD(&ad.ad_q, am_next);
++		free(m->am_data);
++		free(m);
++	}
++	ad.ad_qlen = 0;
++	ad.ad_qdata = 0;
++}
++
+ /*
+- * Send one message: 0 sent, 1 not sent (the socket is full), -1 no viewer
+- * (any more).
++ * Send one message now: 0 sent, 1 not sent (the channel is full), -1 no
++ * viewer (any more).
+  */
+ static int
+ ad_send(uint32_t type, const void *p1, size_t l1, const void *p2, size_t l2)
+@@ -161,10 +200,83 @@ ad_send(uint32_t type, const void *p1, size_t l1, const void *p2, size_t l2)
+ 		ad.ad_connected = false;
+ 		if (ad.ad_out != NULL)
+ 			ad.ad_out->as_id = 0;
++		ad_qclear();
+ 	}
+ 	return (err);
+ }
+ 
++/* Send what waits, in order, as far as the channel takes it. */
++static void
++ad_drain(void)
++{
++	struct ad_msg *m;
++
++	while ((m = STAILQ_FIRST(&ad.ad_q)) != NULL) {
++		if (ad_send(m->am_type, &m->am_h, m->am_len, m->am_data,
++		    m->am_dlen) != 0)
++			return;
++		STAILQ_REMOVE_HEAD(&ad.ad_q, am_next);
++		ad.ad_qlen--;
++		if (m->am_type == VGD_AUDIO_DATA)
++			ad.ad_qdata--;
++		free(m->am_data);
++		free(m);
++	}
++}
++
++/*
++ * Send a message after those that wait: 0 sent or queued, 1 not taken
++ * (samples beyond the lead, or the queue is full), -1 no viewer.
++ */
++static int
++ad_post(const struct audio_display_stream *as, uint32_t type, const void *h,
++    size_t hlen, const void *data, size_t dlen)
++{
++	struct ad_msg *m;
++	int err;
++
++	assert(hlen <= sizeof (m->am_h));
++	ad_drain();
++	if (!ad.ad_connected)
++		return (-1);
++	if (STAILQ_EMPTY(&ad.ad_q)) {
++		err = ad_send(type, h, hlen, data, dlen);
++		if (err <= 0)
++			return (err);
++	}
++	if (type == VGD_AUDIO_DATA &&
++	    ad.ad_qdata >= MAX(as->as_lead / as->as_period, 1))
++		return (1);
++	if (type == VGD_AUDIO_VOLUME) {
++		const struct vgd_audio_volume *v = h;
++
++		STAILQ_FOREACH(m, &ad.ad_q, am_next) {
++			if (m->am_type == VGD_AUDIO_VOLUME &&
++			    m->am_h.v.stream == v->stream) {
++				m->am_h.v = *v;
++				return (0);
++			}
++		}
++	}
++	if (ad.ad_qlen >= AD_QUEUE_MAX || (m = calloc(1, sizeof (*m))) == NULL)
++		return (1);
++	if (dlen > 0 && (m->am_data = malloc(dlen)) == NULL) {
++		free(m);
++		return (1);
++	}
++	m->am_type = type;
++	(void) memcpy(&m->am_h, h, hlen);
++	m->am_len = hlen;
++	if (dlen > 0)
++		(void) memcpy(m->am_data, data, dlen);
++	m->am_dlen = dlen;
++	STAILQ_INSERT_TAIL(&ad.ad_q, m, am_next);
++	ad.ad_qlen++;
++	if (type == VGD_AUDIO_DATA)
++		ad.ad_qdata++;
++	return (0);
++}
++
+ static void
+ ad_send_volume(struct audio_display_stream *as)
+ {
+@@ -178,7 +290,7 @@ ad_send_volume(struct audio_display_stream *as)
+ 	v.mute = as->as_mute;
+ 	v.left = as->as_gain[0];
+ 	v.right = as->as_gain[1];
+-	if (ad_send(VGD_AUDIO_VOLUME, &v, sizeof (v), NULL, 0) == 0)
++	if (ad_post(as, VGD_AUDIO_VOLUME, &v, sizeof (v), NULL, 0) == 0)
+ 		as->as_vol_due = false;
+ }
+ 
+@@ -199,7 +311,7 @@ ad_announce(struct audio_display_stream *as, uint64_t first)
+ 	s.rate = as->as_rate;
+ 	s.channels = as->as_channels;
+ 	s.period = as->as_period;
+-	if (ad_send(VGD_AUDIO_START, &s, sizeof (s), NULL, 0) != 0)
++	if (ad_post(as, VGD_AUDIO_START, &s, sizeof (s), NULL, 0) != 0)
+ 		return;		/* again with the next period */
+ 	as->as_id = s.stream;
+ 	as->as_vbase = first;
+@@ -217,7 +329,7 @@ ad_end(struct audio_display_stream *as)
+ 	e.stream = as->as_id;
+ 	as->as_id = 0;
+ 	/* Not sent: the viewer's stream runs dry, the next START ends it. */
+-	(void) ad_send(VGD_AUDIO_STOP, &e, sizeof (e), NULL, 0);
++	(void) ad_post(as, VGD_AUDIO_STOP, &e, sizeof (e), NULL, 0);
+ }
+ 
+ /* Send the gathered frames, which end at as_taken. */
+@@ -242,7 +354,7 @@ ad_flush(struct audio_display_stream *as)
+ 		(void) memset(&d, 0, sizeof (d));
+ 		d.stream = as->as_id;
+ 		d.pos = first - as->as_vbase;
+-		if (ad_send(VGD_AUDIO_DATA, &d, sizeof (d), as->as_buf,
++		if (ad_post(as, VGD_AUDIO_DATA, &d, sizeof (d), as->as_buf,
+ 		    as->as_blen) > 0) {
+ 			if (as->as_dropped == 0) {
+ 				EPRINTLN("hda: the viewer does not keep up, "
+@@ -294,6 +406,7 @@ audio_display_connected(bool on)
+ 
+ 	pthread_mutex_lock(&ad.ad_mtx);
+ 	ad.ad_connected = on && ad.ad_send != NULL;
++	ad_qclear();
+ 	as = ad.ad_out;
+ 	if (as != NULL) {
+ 		/* The next period opens a stream for the new viewer. */
+@@ -309,6 +422,15 @@ audio_display_connected(bool on)
+ 	pthread_mutex_unlock(&ad.ad_mtx);
+ }
+ 
++/* The sound channel takes more (mevent thread). */
++void
++audio_display_writable(void)
++{
++	pthread_mutex_lock(&ad.ad_mtx);
++	ad_drain();
++	pthread_mutex_unlock(&ad.ad_mtx);
++}
++
+ /* A message of the viewer (mevent thread). */
+ void
+ audio_display_msg(uint32_t type, const void *p, size_t len)
+diff --git a/usr/src/cmd/bhyve/common/audio_display.h b/usr/src/cmd/bhyve/common/audio_display.h
+index f53ae89a..7a19a95b 100644
+--- a/usr/src/cmd/bhyve/common/audio_display.h
++++ b/usr/src/cmd/bhyve/common/audio_display.h
+@@ -52,7 +52,8 @@ struct audio_display_stream;
+  * (struct vgd_hdr, then p1 and p2) to the viewer and returns 0; 1 if the
+  * socket is full and the message was not sent; -1 if the viewer is gone.
+  * It does not block, and it is called without any lock of the display
+- * held.  Only one display carries sound.
++ * held.  After a 1, the display calls audio_display_writable() once the
++ * socket takes more.  Only one display carries sound.
+  */
+ typedef int (*audio_display_send_t)(void *, uint32_t, const void *, size_t,
+     const void *, size_t);
+@@ -61,6 +62,7 @@ int audio_display_attach(audio_display_send_t, void *);
+ bool audio_display_present(void);
+ void audio_display_connected(bool);
+ void audio_display_msg(uint32_t, const void *, size_t);
++void audio_display_writable(void);
+ 
+ /* The audio backend side (audio.c). */
+ struct audio_display_stream *audio_display_open(uint8_t);
+diff --git a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+index 54933e64..7a507cd3 100644
+--- a/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
++++ b/usr/src/cmd/bhyve/common/pci_virtio_gpu.c
+@@ -432,8 +432,10 @@ struct pci_vtgpu_softc {
+ 	bool			vg_disp_audio;	/* this display has sound */
+ 	int			vg_disp_achan;	/* our end; -1: none */
+ 	struct mevent		*vg_disp_aevp;	/* ... read for VGD_AUDIO_POS */
+-	pthread_mutex_t		vg_disp_amtx;	/* protects vg_disp_afd */
++	pthread_mutex_t		vg_disp_amtx;	/* protects afd, awfd, awevp */
+ 	int			vg_disp_afd;	/* -1: no sound */
++	int			vg_disp_awfd;	/* a dup of it, watched ... */
++	struct mevent		*vg_disp_awevp;	/* ... for room, after EAGAIN */
+ 	uint8_t			*vg_disp_arbuf;	/* mevent thread: input */
+ 	size_t			vg_disp_arlen;
+ };
+@@ -2723,7 +2725,9 @@ vtgpu_disp_audio_send(void *arg, uint32_t type, const void *p1, size_t l1,
+ 		if (n >= 0 && (size_t)n == sizeof (hdr) + l1 + l2) {
+ 			err = 0;
+ 		} else if (n < 0 && errno == EAGAIN) {
++			/* audio_display_writable() when there is room */
+ 			err = 1;
++			(void) mevent_enable(sc->vg_disp_awevp);
+ 		} else {
+ 			(void) shutdown(sc->vg_disp_afd, SHUT_RDWR);
+ 			sc->vg_disp_afd = -1;
+@@ -2733,6 +2737,22 @@ vtgpu_disp_audio_send(void *arg, uint32_t type, const void *p1, size_t l1,
+ 	return (err);
+ }
+ 
++/* mevent thread: the sound channel takes more. */
++static void
++vtgpu_disp_awrite(int fd, enum ev_type type __unused, void *arg)
++{
++	struct pci_vtgpu_softc *sc = arg;
++	bool mine;
++
++	pthread_mutex_lock(&sc->vg_disp_amtx);
++	mine = (sc->vg_disp_awevp != NULL && fd == sc->vg_disp_awfd);
++	if (mine)
++		(void) mevent_disable(sc->vg_disp_awevp);
++	pthread_mutex_unlock(&sc->vg_disp_amtx);
++	if (mine)
++		audio_display_writable();
++}
++
+ /* mevent thread: the viewer wrote to the sound channel. */
+ static void
+ vtgpu_disp_aread(int fd, enum ev_type type __unused, void *arg)
+@@ -2798,12 +2818,15 @@ vtgpu_disp_aread(int fd, enum ev_type type __unused, void *arg)
+ 
+ /*
+  * Worker: give a viewer that plays sound its sound channel, the other end
+- * of a socket pair (VGD_AUDIO_CHANNEL).
++ * of a socket pair (VGD_AUDIO_CHANNEL).  Room in the channel is watched on
++ * a dup of our end: an event port takes one association per fd, and our
++ * end is already watched for reading.
+  */
+ static void
+ vtgpu_disp_audio_open(struct pci_vtgpu_softc *sc)
+ {
+-	int sv[2], flags;
++	struct mevent *wevp = NULL;
++	int sv[2], flags, wfd;
+ 
+ 	if (!sc->vg_disp_audio || !audio_display_present() ||
+ 	    (sc->vg_disp_caps & VGD_CAP_AUDIO) == 0 || !vtgpu_disp_on(sc))
+@@ -2819,14 +2842,23 @@ vtgpu_disp_audio_open(struct pci_vtgpu_softc *sc)
+ 	vtgpu_disp_send(sc, VGD_AUDIO_CHANNEL, NULL, 0, NULL, 0, sv[1]);
+ 	(void) close(sv[1]);
+ 	sc->vg_disp_arlen = 0;
+-	if (!vtgpu_disp_on(sc) || (sc->vg_disp_aevp = mevent_add(sv[0],
+-	    EVF_READ, vtgpu_disp_aread, sc)) == NULL) {
++	wfd = vtgpu_disp_on(sc) ? fcntl(sv[0], F_DUPFD_CLOEXEC, 0) : -1;
++	if (wfd < 0 || (wevp = mevent_add_disabled(wfd, EVF_WRITE,
++	    vtgpu_disp_awrite, sc)) == NULL ||
++	    (sc->vg_disp_aevp = mevent_add(sv[0], EVF_READ, vtgpu_disp_aread,
++	    sc)) == NULL) {
++		if (wevp != NULL)
++			(void) mevent_delete_close(wevp);
++		else if (wfd >= 0)
++			(void) close(wfd);
+ 		(void) close(sv[0]);
+ 		return;
+ 	}
+ 	sc->vg_disp_achan = sv[0];
+ 	pthread_mutex_lock(&sc->vg_disp_amtx);
+ 	sc->vg_disp_afd = sv[0];
++	sc->vg_disp_awfd = wfd;
++	sc->vg_disp_awevp = wevp;
+ 	pthread_mutex_unlock(&sc->vg_disp_amtx);
+ 	audio_display_connected(true);
+ }
+@@ -2835,12 +2867,18 @@ vtgpu_disp_audio_open(struct pci_vtgpu_softc *sc)
+ static void
+ vtgpu_disp_audio_close(struct pci_vtgpu_softc *sc)
+ {
++	struct mevent *wevp;
++
+ 	if (sc->vg_disp_aevp == NULL)
+ 		return;
+ 	pthread_mutex_lock(&sc->vg_disp_amtx);
+ 	sc->vg_disp_afd = -1;
++	sc->vg_disp_awfd = -1;
++	wevp = sc->vg_disp_awevp;
++	sc->vg_disp_awevp = NULL;
+ 	pthread_mutex_unlock(&sc->vg_disp_amtx);
+ 	audio_display_connected(false);
++	(void) mevent_delete_close(wevp);
+ 	(void) mevent_delete_close(sc->vg_disp_aevp);
+ 	sc->vg_disp_aevp = NULL;
+ 	sc->vg_disp_achan = -1;
+@@ -3112,6 +3150,8 @@ vtgpu_disp_init(struct pci_vtgpu_softc *sc, struct pci_devinst *pi)
+ 	sc->vg_disp_fd = -1;
+ 	sc->vg_disp_achan = -1;
+ 	sc->vg_disp_afd = -1;
++	sc->vg_disp_awfd = -1;
++	sc->vg_disp_awevp = NULL;
+ 	for (i = 0; i < VTGPU_MAX_HEADS; i++)
+ 		sc->vg_disp_shm_fd[i] = -1;
+ 	if (sc->vg_disp_path == NULL)
+diff --git a/usr/src/cmd/bhyve/common/virtio_gpu_display.h b/usr/src/cmd/bhyve/common/virtio_gpu_display.h
+index b376e10f..219fc250 100644
+--- a/usr/src/cmd/bhyve/common/virtio_gpu_display.h
++++ b/usr/src/cmd/bhyve/common/virtio_gpu_display.h
+@@ -247,9 +247,11 @@ struct vgd_head_size {
+  * display socket, and the display socket carries none.  The channel holds
+  * only a few periods (illumos queues some 16 KB on an AF_UNIX stream,
+  * whatever SO_SNDBUF says), so the viewer reads it in a thread of its own,
+- * apart from its drawing.  Sound that does not fit is dropped, not the
+- * viewer: the next VGD_AUDIO_DATA has a later pos, and the viewer fills the
+- * gap with silence (or skips it, if it is behind).  A viewer that closes
++ * apart from its drawing.  Sound that does not fit waits in bhyve, for up
++ * to the stream's lead, and goes in order when the channel takes it; what
++ * would wait longer is dropped, not the viewer: the next VGD_AUDIO_DATA has
++ * a later pos, and the viewer fills the gap with silence (or skips it, if
++ * it is behind).  A viewer that closes
+  * the channel is dropped; the channel ends with the display connection.
+  *
+  * bhyve opens a stream with VGD_AUDIO_START, then sends the samples in
+-- 
+2.56.1
+

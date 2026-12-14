@@ -1,0 +1,173 @@
+From 1c2486b07c98520833c58af55943a8008e31266d Mon Sep 17 00:00:00 2001
+From: isoriano1968 <isoriano1968@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:27:52 +0100
+Subject: [PATCH 1/2] bhyve: build the hda sound device
+
+The High Definition Audio controller (pci_hda.c), its codec
+(hda_codec.c) and the OSS audio backend (audio.c) come with the
+FreeBSD sync but were not built.  They build as they are, apart from
+the empty DPRINTF() after an else, which gcc refuses (-Wempty-body).
+
+illumos has the OSS interface (dsp(4I)), so play= and rec= take
+/dev/dsp as on FreeBSD.  Document the device in bhyve(8) and
+bhyve_config(5).
+---
+ usr/src/cmd/bhyve/Makefile.com     |  3 +++
+ usr/src/cmd/bhyve/README.sync      |  1 -
+ usr/src/cmd/bhyve/common/pci_hda.h |  2 +-
+ usr/src/man/man5/bhyve_config.5    | 14 ++++++++++++-
+ usr/src/man/man8/bhyve.8           | 32 +++++++++++++++++++++++++++++-
+ 5 files changed, 48 insertions(+), 4 deletions(-)
+
+diff --git a/usr/src/cmd/bhyve/Makefile.com b/usr/src/cmd/bhyve/Makefile.com
+index 036ef418..f30e9852 100644
+--- a/usr/src/cmd/bhyve/Makefile.com
++++ b/usr/src/cmd/bhyve/Makefile.com
+@@ -26,6 +26,7 @@ include $(SRC)/cmd/Makefile.ctf
+ COMMON_OBJS = \
+ 	acpi.o			\
+ 	acpi_device.o		\
++	audio.o			\
+ 	basl.o			\
+ 	bhyvegc.o		\
+ 	bhyverun.o		\
+@@ -35,6 +36,7 @@ COMMON_OBJS = \
+ 	console.o		\
+ 	crc16.o			\
+ 	gdb.o			\
++	hda_codec.o		\
+ 	hexdump.o		\
+ 	ilstr.o			\
+ 	iov.o			\
+@@ -45,6 +47,7 @@ COMMON_OBJS = \
+ 	net_utils.o		\
+ 	pci_ahci.o		\
+ 	pci_e82545.o		\
++	pci_hda.o		\
+ 	pci_emul.o		\
+ 	pci_hostbridge.o	\
+ 	pci_irq.o		\
+diff --git a/usr/src/cmd/bhyve/README.sync b/usr/src/cmd/bhyve/README.sync
+index 831e63d8..485d8d80 100644
+--- a/usr/src/cmd/bhyve/README.sync
++++ b/usr/src/cmd/bhyve/README.sync
+@@ -24,7 +24,6 @@ for more details:
+ 
+ 	kernemu_dev
+ 	virtio-scsi
+-	audio backend
+ 	virtio_input
+ 
+ The draft Save/Restore functionality, added in FreeBSD commit
+diff --git a/usr/src/cmd/bhyve/common/pci_hda.h b/usr/src/cmd/bhyve/common/pci_hda.h
+index 178dfdd9..ebc90150 100644
+--- a/usr/src/cmd/bhyve/common/pci_hda.h
++++ b/usr/src/cmd/bhyve/common/pci_hda.h
+@@ -53,7 +53,7 @@ fflush(dbg); } while (0)
+ #define DEBUG_HDA_FILE "/tmp/bhyve_hda.log"
+ #endif
+ #else
+-#define DPRINTF(fmt, arg...)
++#define DPRINTF(fmt, arg...)	do { } while (0)
+ #endif
+ 
+ #define HDA_FIFO_SIZE			0x100
+diff --git a/usr/src/man/man5/bhyve_config.5 b/usr/src/man/man5/bhyve_config.5
+index 7f02efdf..fca46ee2 100644
+--- a/usr/src/man/man5/bhyve_config.5
++++ b/usr/src/man/man5/bhyve_config.5
+@@ -27,7 +27,7 @@
+ .\" Portions Copyright 2023 OmniOS Community Edition (OmniOSce) Association.
+ .\" Portions Copyright 2026 Oxide Computer Company
+ .\"
+-.Dd December 1, 2026
++.Dd December 14, 2026
+ .Dt BHYVE_CONFIG 5
+ .Os
+ .Sh NAME
+@@ -362,6 +362,8 @@ AHCI storage controller.
+ Intel e82545 network interface.
+ .It Li fbuf
+ VGA framebuffer device attached to VNC server.
++.It Li hda
++High Definition Audio controller.
+ .It Li lpc
+ LPC PCI-ISA bridge with COM1-COM4 16550 serial ports,
+ a boot ROM, and, optionally, a TPM module, a fwcfg type and a debug/test device.
+@@ -623,6 +625,16 @@ Password to use for VNC authentication.
+ This type of authentication is known to be cryptographically weak and is not
+ intended for use on untrusted networks.
+ .El
++.Ss High Definition Audio Settings
++.Bl -column "Name" "Format" "Default"
++.It Sy Name Ta Sy Format Ta Sy Default Ta Sy Description
++.It Va play Ta path Ta Ta
++Host playback device, such as
++.Pa /dev/dsp .
++.It Va rec Ta path Ta Ta
++Host recording device, such as
++.Pa /dev/dsp .
++.El
+ .Ss LPC Device Settings
+ The LPC bridge stores its configuration under a top-level
+ .Va lpc
+diff --git a/usr/src/man/man8/bhyve.8 b/usr/src/man/man8/bhyve.8
+index 46e0be7b..40ec2e54 100644
+--- a/usr/src/man/man8/bhyve.8
++++ b/usr/src/man/man8/bhyve.8
+@@ -26,7 +26,7 @@
+ .\" Portions Copyright 2022 OmniOS Community Edition (OmniOSce) Association.
+ .\" Copyright 2026 Oxide Computer Company
+ .\"
+-.Dd December 2, 2026
++.Dd December 14, 2026
+ .Dt BHYVE 8
+ .Os
+ .Sh NAME
+@@ -391,6 +391,8 @@ Raw framebuffer device attached to VNC server.
+ eXtensible Host Controller Interface (xHCI) USB controller.
+ .It Cm nvme
+ NVM Express (NVMe) controller.
++.It Cm hda
++High Definition Audio controller, with a codec for playback and recording.
+ .El
+ .Pp
+ The optional parameter
+@@ -894,6 +896,34 @@ A USB tablet device which provides precise cursor synchronization
+ when using VNC.
+ .El
+ .Pp
++.Sy Sound device backends :
++.Bl -bullet
++.Sm off
++.It
++.Cm play= Ar playback
++.Op Cm ,rec= Ar recording
++.Sm on
++.El
++.Pp
++Configuration options are defined as follows:
++.Bl -tag -width 10n
++.It Cm play
++The host device that plays the guest's sound, such as
++.Pa /dev/dsp ;
++see
++.Xr dsp 4I .
++.It Cm rec
++The host device that the guest records from, such as
++.Pa /dev/dsp .
++.El
++.Pp
++At least one of
++.Cm play
++and
++.Cm rec
++must be given.
++The codec offers 16-bit stereo playback at 16 to 192 kHz.
++.Pp
+ .Sy NVMe device backends :
+ .Bl -bullet
+ .Sm off
+-- 
+2.56.1
+
