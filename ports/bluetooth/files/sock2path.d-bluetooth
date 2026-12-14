@@ -1,0 +1,8 @@
+#
+# AF_BLUETOOTH (33) sockets: socketmod/bluetooth.
+# SOCK_RAW (4) BTPROTO_HCI (1), SOCK_SEQPACKET (6) BTPROTO_L2CAP (2).
+#
+#     Family   Type  Protocol	Dev|Module
+
+	33	4	1	bluetooth
+	33	6	2	bluetooth

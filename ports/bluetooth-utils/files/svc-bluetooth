@@ -1,0 +1,209 @@
+#!/sbin/sh
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright 2026 isoriano1968
+#
+
+#
+# svc:/system/bluetooth:default
+#
+# start:   the serial Bluetooth controller becomes an HCI unit (btattach),
+#          the unit goes up with page scan (paired devices may connect to
+#          us), bthcid serves link keys and PINs, and every device paired
+#          to this controller in /var/db/btdevctl.plist is attached
+#          (btdevctl -A: bthid connects, and reconnects, by itself).
+# refresh: attach the paired devices again (new pairings; attached ones
+#          are left alone).
+# stop:    detach the devices (their channels are closed properly, the
+#          devices are free for the next start), then end the contract
+#          (bthcid, btattach: the unit goes with its line).
+#
+# The controller: config/device, config/type, config/speed,
+# config/init_speed and config/flags (btattach(8)) if config/device is
+# set; else the first serial line whose device is a known Bluetooth UART
+# (table below).  Without a controller the service disables itself until
+# the next boot.
+#
+# config/ssp (default true): bthcid -S, Secure Simple Pairing.  Devices of
+# Bluetooth 2.1 and later (the Magic Mouse 2, any NoInputNoOutput device)
+# pair with SSP only, Just Works; without it the controller offers them
+# legacy PIN pairing alone, they never get a link key, and every
+# connection of theirs ends in a failed authentication (bthid:
+# "disconnected (130)").  Devices paired with a PIN keep their link keys.
+#
+
+. /lib/svc/share/smf_include.sh
+
+PATH=/usr/sbin:/usr/bin:/sbin
+export PATH
+
+PLIST=/var/db/btdevctl.plist
+UNITFILE=/var/run/svc-bluetooth.unit
+
+#
+# Bluetooth UARTs: devinfo "compatible" entry, btattach type, speed,
+# init speed (the line's speed before the vendor setup), btattach flags.
+# -f: RTS/CTS flow control (the UART stops the controller before its
+# receive FIFO overflows at 3 Mbaud).
+#   pci8086,a328  MacBook Pro 16,1: Broadcom BCM4364 on the Intel LPSS
+#                 UART (asy); -a powers it through ACPI
+#   pci8086,a127  MacBook Pro 14,3: the Broadcom controller on the Sunrise
+#                 Point-H LPSS UART 0 (ACPI URT0.BLTH, BCM2E7C, 3 Mbaud
+#                 in its _DSM; power BTPU/BTPD as on the 16,1)
+#
+KNOWN_UARTS="
+pci8086,a328 bcm43xx 3000000 3000000 -a -f
+pci8086,a127 bcm43xx 3000000 3000000 -a -f
+"
+
+getprop()
+{
+	val=$(svcprop -p "config/$1" "$SMF_FMRI" 2>/dev/null)
+	[ "$val" = '""' ] && val=
+	echo "$val"
+}
+
+# the /devices node of a /dev/term line, without minor
+devnode()
+{
+	ls -l "$1" 2>/dev/null | sed -n 's|.*\.\./devices\(/[^:]*\):.*|\1|p'
+}
+
+# "tty type speed init_speed flags" of the controller, or nothing
+find_controller()
+{
+	dev=$(getprop device)
+	if [ -n "$dev" ]; then
+		init=$(getprop init_speed)
+		echo "$dev $(getprop type) $(getprop speed) ${init:-$(getprop speed)} $(getprop flags)"
+		return
+	fi
+	for tty in /dev/term/*; do
+		[ -c "$tty" ] || continue
+		node=$(devnode "$tty")
+		[ -n "$node" ] || continue
+		compat=$(prtconf -v "/devices$node" 2>/dev/null | \
+		    sed -n '/name=.compatible./{n;p;}')
+		echo "$KNOWN_UARTS" | while read -r c type speed init flags; do
+			[ -n "$c" ] || continue
+			case "$compat" in
+			*"'$c'"*)
+				echo "$tty $type $speed $init $flags"
+				break
+				;;
+			esac
+		done | head -1 | grep . && return
+	done
+}
+
+# the bdaddr of a unit
+unit_bdaddr()
+{
+	btconfig "$1" 2>/dev/null | \
+	    sed -n 's/.*bdaddr \([0-9a-f:]*\).*/\1/p' | head -1
+}
+
+#
+# "raddr service" of every device paired to local address $1: the
+# plist is { laddr = { raddr = { service = {...} } } }.
+#
+paired_devices()
+{
+	[ -f "$PLIST" ] || return
+	nawk -v laddr="$1" '
+	/<dict>/	{ depth++; next }
+	/<\/dict>/	{ depth--; next }
+	/<key>/ {
+		k = $0
+		sub(/.*<key>/, "", k)
+		sub(/<\/key>.*/, "", k)
+		if (depth == 1) l = k
+		else if (depth == 2) r = k
+		else if (depth == 3 && l == laddr)
+			print r, k
+	}' "$PLIST"
+}
+
+attach_devices()
+{
+	unit=$1
+	laddr=$(unit_bdaddr "$unit")
+	[ -n "$laddr" ] || return
+	paired_devices "$laddr" | while read -r raddr service; do
+		out=$(btdevctl -A -d "$unit" -a "$raddr" -s "$service" 2>&1)
+		case "$out" in
+		""|*"File exists"*)
+			;;
+		*)
+			echo "btdevctl $raddr $service: $out"
+			;;
+		esac
+	done
+}
+
+detach_devices()
+{
+	unit=$1
+	laddr=$(unit_bdaddr "$unit")
+	[ -n "$laddr" ] || return
+	paired_devices "$laddr" | while read -r raddr service; do
+		btdevctl -D -d "$unit" -a "$raddr" -s "$service" \
+		    > /dev/null 2>&1
+	done
+}
+
+case "$1" in
+start)
+	set -- $(find_controller)
+	if [ $# -lt 4 ]; then
+		echo "no Bluetooth controller found"
+		smf_method_exit $SMF_EXIT_TEMP_DISABLE no_controller \
+		    "no Bluetooth controller found"
+	fi
+	tty=$1 type=$2 speed=$3 init=$4
+	shift 4
+
+	# btattach goes to the background once the unit exists
+	line=$(btattach "$@" -i "$init" "$type" "$tty" "$speed" 2>&1 | \
+	    tee /dev/stderr | grep "^$tty: ")
+	unit=${line##*: }
+	[ -n "$unit" ] || exit $SMF_EXIT_ERR_FATAL
+	echo "$unit" > $UNITFILE
+
+	btconfig "$unit" up pscan || exit $SMF_EXIT_ERR_FATAL
+	ssp=-S
+	[ "$(getprop ssp)" = false ] && ssp=
+	bthcid $ssp -d "$unit" || exit $SMF_EXIT_ERR_FATAL
+	attach_devices "$unit"
+	;;
+
+refresh)
+	[ -f $UNITFILE ] && attach_devices "$(cat $UNITFILE)"
+	;;
+
+stop)
+	if [ -f $UNITFILE ]; then
+		detach_devices "$(cat $UNITFILE)"
+		rm -f $UNITFILE
+	fi
+	smf_kill_contract "$2" TERM 1 30
+	[ $? -ne 0 ] && exit 1
+	;;
+
+*)
+	echo "usage: $0 start|refresh|stop"
+	exit $SMF_EXIT_ERR_CONFIG
+	;;
+esac
+
+exit $SMF_EXIT_OK

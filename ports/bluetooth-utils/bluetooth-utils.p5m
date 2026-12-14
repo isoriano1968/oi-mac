@@ -1,0 +1,74 @@
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright 2026 isoriano1968
+#
+
+# system/bluetooth: NetBSD's Bluetooth tools and the service that runs
+# them at boot (svc:/system/bluetooth: btattach on the controller's UART,
+# page scan, bthcid, btdevctl -A for every paired device).  The kernel side
+# is driver/bluetooth.  bt-firmware-fetch(8) installs a Broadcom patch
+# RAM file from the user's own copy (macOS); none is shipped.  Pairing records: /var/db/bthcid.keys (link keys)
+# and /var/db/btdevctl.plist (attached devices), written at run time.
+
+set name=pkg.fmri value=pkg:/system/bluetooth@$(PKG_VERSION)
+set name=pkg.summary value="Bluetooth tools and service"
+set name=pkg.description \
+    value="NetBSD's Bluetooth tools ported to illumos: btattach(8) (a serial controller becomes an HCI unit, Broadcom setup, ACPI power), btconfig(8) (unit settings, inquiry), bthcid(8) (link keys and PINs), btpin(1) and btdevctl(8) (SDP query, attach a keyboard or mouse); the SMF service system/bluetooth brings the controller up at boot and attaches the paired devices (OpenIndiana project)"
+set name=pkg.human-version value="$(COMPONENT_VERSION) (NetBSD $(NBSD_SHORT))"
+set name=info.classification \
+    value=org.opensolaris.category.2008:System/Hardware
+set name=info.upstream-url value=https://github.com/NetBSD/src
+set name=org.opensolaris.consolidation value=userland
+set name=org.opensolaris.smf.fmri value=svc:/system/bluetooth \
+    value=svc:/system/bluetooth:default
+set name=variant.arch value=$(MACH)
+set name=variant.opensolaris.zone value=global value=nonglobal
+
+<transform dir file -> default owner root>
+<transform dir file -> default group bin>
+<transform dir -> default mode 0755>
+<transform file -> default mode 0444>
+
+file path=lib/svc/manifest/system/bluetooth.xml group=sys \
+    restart_fmri=svc:/system/manifest-import:default \
+    variant.opensolaris.zone=global
+file path=lib/svc/method/svc-bluetooth mode=0555 \
+    variant.opensolaris.zone=global
+file path=usr/bin/btpin mode=0555
+file path=usr/sbin/bt-firmware-fetch mode=0555 \
+    variant.opensolaris.zone=global
+file path=usr/sbin/btattach mode=0555 variant.opensolaris.zone=global
+file path=usr/sbin/btconfig mode=0555
+file path=usr/sbin/btdevctl mode=0555 variant.opensolaris.zone=global
+file path=usr/sbin/bthcid mode=0555
+file path=usr/share/man/man1/btpin.1
+file path=usr/share/man/man8/bt-firmware-fetch.8
+file path=usr/share/man/man8/btattach.8
+file path=usr/share/man/man8/btconfig.8
+file path=usr/share/man/man8/btdevctl.8
+file path=usr/share/man/man8/bthcid.8
+# Broadcom patch RAM files the user installs (bt-firmware-fetch); none
+# shipped
+dir path=usr/lib/bluetooth variant.opensolaris.zone=global
+dir path=usr/lib/bluetooth/firmware variant.opensolaris.zone=global
+dir path=usr/lib/bluetooth/firmware/bcm43xx variant.opensolaris.zone=global
+# bthcid.keys and btdevctl.plist (as network/ipfilter's /var/db)
+dir path=var/db group=sys
+
+license bluetooth-utils.license license="$(COMPONENT_LICENSE)"
+
+depend type=require fmri=driver/bluetooth
+depend type=require fmri=library/bluetooth@$(PKG_VERSION)
+depend type=require fmri=library/libevent2
+depend type=require fmri=system/library
+depend type=require fmri=system/library/usb/libusbhid

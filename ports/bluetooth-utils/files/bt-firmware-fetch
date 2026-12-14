@@ -1,0 +1,183 @@
+#!/bin/sh
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright 2026 isoriano1968
+#
+
+#
+# bt-firmware-fetch: install the patch RAM file (.hcd) of a Broadcom
+# Bluetooth controller from a copy the user owns: macOS on the same Mac
+# (a mounted macOS volume, or a tar archive made on macOS), a Linux
+# firmware directory, or any directory.  No firmware comes with the
+# package: Apple's and Broadcom's files may not be redistributed.
+#
+#   bt-firmware-fetch [-n] [-c chip] [-f file] source...
+#
+# chip: the controller's chip name, e.g. BCM4364B3; by default the first
+# word of the local name of every HCI unit (btconfig -v).  The candidates
+# are the files under each source (a directory or a tar archive) whose
+# name contains the chip name and that are valid HCD files: only Broadcom
+# Write_RAM (0xfc4c) and Launch_RAM (0xfc4e) commands, ending with
+# Launch_RAM.  One candidate is installed as
+# /usr/lib/bluetooth/firmware/bcm43xx/<chip>.hcd, where btattach(8)
+# looks for it; with several, -f names the one.  -n: show, install
+# nothing.  Restart svc:/system/bluetooth for the controller to load it.
+#
+# On macOS, a tar archive of its firmware directories:
+#   tar -cf bt-firmware.tar /usr/share/firmware \
+#       /System/Library/Extensions/IOBluetoothFamily.kext
+#
+
+PATH=/usr/sbin:/usr/bin:/sbin
+export PATH
+
+FWDIR=/usr/lib/bluetooth/firmware/bcm43xx
+prog=bt-firmware-fetch
+
+usage()
+{
+	echo "usage: $prog [-n] [-c chip] [-f file] source..." >&2
+	exit 2
+}
+
+die()
+{
+	echo "$prog: $*" >&2
+	exit 1
+}
+
+# the chip names of the HCI units: the first word of each local name
+unit_chips()
+{
+	for unit in $(btconfig -l 2>/dev/null); do
+		btconfig -v "$unit" 2>/dev/null | \
+		    sed -n 's/^[	 ]*name: "\([^ "]*\).*/\1/p'
+	done | sort -u
+}
+
+# 0 if $1 is an HCD file: Write_RAM records, then Launch_RAM, nothing more
+is_hcd()
+{
+	od -An -tu1 -v "$1" 2>/dev/null | nawk '
+	{ for (i = 1; i <= NF; i++) b[n++] = $i }
+	END {
+		if (n < 3)
+			exit 1
+		p = 0; launch = 0
+		while (p < n) {
+			if (p + 3 > n || launch)
+				exit 1
+			op = b[p] + 256 * b[p + 1]
+			len = b[p + 2]
+			if (op == 64588)		# 0xfc4c Write_RAM
+				;
+			else if (op == 64590)		# 0xfc4e Launch_RAM
+				launch = 1
+			else
+				exit 1
+			p += 3 + len
+		}
+		exit (p == n && launch) ? 0 : 1
+	}'
+}
+
+nflag=0
+chip=
+pick=
+while getopts nc:f: c; do
+	case $c in
+	n)	nflag=1 ;;
+	c)	chip=$OPTARG ;;
+	f)	pick=$OPTARG ;;
+	*)	usage ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -ge 1 ] || usage
+
+if [ -z "$chip" ]; then
+	chip=$(unit_chips)
+	[ -n "$chip" ] || die "no HCI unit up: name the chip with -c"
+	[ $(echo "$chip" | wc -l) -eq 1 ] ||
+	    die "several chips ($(echo $chip)): name one with -c"
+fi
+case $chip in
+BCM*)	;;
+*)	die "$chip: not a Broadcom chip name (BCMnnnnXn)" ;;
+esac
+echo "chip $chip"
+
+work=$(mktemp -d /tmp/$prog.XXXXXX) || die "mktemp"
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+# the sources as directories: tar archives unpacked into $work
+n=0
+for src in "$@"; do
+	if [ -d "$src" ]; then
+		echo "$src" >> "$work/dirs"
+	elif [ -f "$src" ]; then
+		n=$((n + 1))
+		mkdir "$work/src$n"
+		gtar -xf "$src" -C "$work/src$n" 2>/dev/null ||
+		    die "$src: not a tar archive"
+		echo "$work/src$n" >> "$work/dirs"
+	else
+		die "$src: no such file or directory"
+	fi
+done
+
+# candidates: file names with the chip name (any case), valid HCD files
+lc=$(echo "$chip" | tr 'A-Z' 'a-z')
+while read -r d; do
+	find "$d" -type f 2>/dev/null
+done < "$work/dirs" | while read -r f; do
+	b=$(basename "$f" | tr 'A-Z' 'a-z')
+	case $b in
+	*"$lc"*)
+		is_hcd "$f" && echo "$f"
+		;;
+	esac
+done > "$work/cand"
+
+count=$(wc -l < "$work/cand")
+[ "$count" -gt 0 ] || die "no valid HCD file for $chip in $*"
+echo "candidates:"
+while read -r f; do
+	echo "  $f ($(wc -c < "$f" | tr -d ' ') bytes," \
+	    "sha256 $(digest -a sha256 "$f"))"
+done < "$work/cand"
+
+if [ -n "$pick" ]; then
+	file=$(grep -Fx -- "$pick" "$work/cand") ||
+	    die "$pick is not one of the candidates"
+elif [ "$count" -eq 1 ]; then
+	file=$(cat "$work/cand")
+else
+	die "several candidates: choose one with -f"
+fi
+
+dest=$FWDIR/$chip.hcd
+if [ $nflag = 1 ]; then
+	echo "would install $file as $dest"
+	exit 0
+fi
+[ "$(id -u)" = 0 ] || die "installing needs root"
+mkdir -p "$FWDIR" || die "mkdir $FWDIR"
+cp "$file" "$dest.new" || die "copy to $dest.new"
+chmod 444 "$dest.new"
+[ "$(digest -a sha256 "$dest.new")" = "$(digest -a sha256 "$file")" ] ||
+    { rm -f "$dest.new"; die "$dest.new: sha256 differs after copy"; }
+mv -f "$dest.new" "$dest" || die "mv $dest"
+echo "installed $dest"
+echo "load it: svcadm restart system/bluetooth"
+exit 0

@@ -1,0 +1,61 @@
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright 2026 isoriano1968
+#
+
+# library/bluetooth: NetBSD's libbluetooth (Bluetooth addresses and host
+# names, HCI devices and requests, inquiry, the SDP client) and the
+# Bluetooth headers, for the stack of driver/bluetooth.  <bluetooth.h> and
+# <sdp.h> are in /usr/include/libbluetooth (libbluetooth.pc):
+# /usr/include/sdp.h is system/header's Session Description Protocol.
+
+set name=pkg.fmri value=pkg:/library/bluetooth@$(PKG_VERSION)
+set name=pkg.summary value="Bluetooth library and headers"
+set name=pkg.description \
+    value="libbluetooth: NetBSD's Bluetooth library (bt_aton/bt_ntoa, /etc/bluetooth/hosts, bt_dev* HCI device enumeration, requests and inquiry, the SDP client sdp_*) and the headers of the Bluetooth sockets (<netbt/*.h>), the H4 STREAMS module (<netbt/bth4.h>) and the device hub (<netbt/bthub_io.h>), ported to illumos (OpenIndiana project)"
+set name=pkg.human-version value="$(COMPONENT_VERSION) (NetBSD $(NBSD_SHORT))"
+set name=info.classification \
+    value=org.opensolaris.category.2008:System/Libraries
+set name=info.upstream-url value=https://github.com/NetBSD/src
+set name=org.opensolaris.consolidation value=userland
+set name=variant.arch value=$(MACH)
+
+<transform dir file -> default owner root>
+<transform dir file -> default group bin>
+<transform dir -> default mode 0755>
+<transform file -> default mode 0444>
+
+dir path=usr/include/libbluetooth
+dir path=usr/include/netbt
+dir path=usr/share/man/man3bluetooth
+file path=usr/include/libbluetooth/bluetooth.h
+file path=usr/include/libbluetooth/sdp.h
+file path=usr/include/netbt/bluetooth.h
+file path=usr/include/netbt/bt_uuid.h
+file path=usr/include/netbt/bth4.h
+file path=usr/include/netbt/bthub_io.h
+file path=usr/include/netbt/hci.h
+file path=usr/include/netbt/l2cap.h
+file path=usr/include/netbt/rfcomm.h
+file path=usr/include/netbt/sco.h
+link path=usr/lib/$(ARCH64)/libbluetooth.so target=libbluetooth.so.4
+file path=usr/lib/$(ARCH64)/libbluetooth.so.4 mode=0555
+file path=usr/lib/$(ARCH64)/pkgconfig/libbluetooth.pc
+file path=usr/share/man/man3bluetooth/bluetooth.3bluetooth
+file path=usr/share/man/man3bluetooth/bt_dev.3bluetooth
+file path=usr/share/man/man3bluetooth/sdp.3bluetooth
+file path=usr/share/man/man3bluetooth/sdp_data.3bluetooth
+
+license libbluetooth.license license="$(COMPONENT_LICENSE)"
+
+depend type=require fmri=system/library

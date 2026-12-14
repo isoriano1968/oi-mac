@@ -1,0 +1,60 @@
+illumos: AF_BLUETOOTH (33) and __packed where <sys/socket.h> and
+<sys/cdefs.h> lack them; struct sockaddr_bt with the 16-bit family at
+offset 0 (sockfs reads it there), bt_len kept after it.
+
+--- a/sys/netbt/bluetooth.h	2026-12-12 16:17:20.029019080 +0100
++++ b/sys/netbt/bluetooth.h	2026-12-12 16:17:38.992437621 +0100
+@@ -36,6 +36,22 @@
+ #include <sys/socket.h>
+ #include <sys/types.h>
+ 
++#if defined(__illumos__) || defined(__sun)
++/*
++ * illumos: the socket family is not in <sys/socket.h> yet (33 = the next
++ * free number after AF_PACKET); <sys/cdefs.h>'s __packed is not there.
++ */
++#ifndef AF_BLUETOOTH
++#define	AF_BLUETOOTH	33
++#endif
++#ifndef PF_BLUETOOTH
++#define	PF_BLUETOOTH	AF_BLUETOOTH
++#endif
++#ifndef __packed
++#define	__packed	__attribute__((__packed__))
++#endif
++#endif
++
+ /*
+  * Bluetooth Address Family Protocol Numbers
+  */
+@@ -89,6 +105,22 @@
+ /*
+  * Socket address used by Bluetooth protocols
+  */
++#if defined(__illumos__) || defined(__sun)
++/*
++ * illumos: a socket address starts with a 16-bit sa_family_t and has no
++ * length byte (sockfs reads the family at offset 0); bt_len stays, after
++ * the family, for the code that checks it.
++ */
++struct sockaddr_bt {
++	sa_family_t	bt_family;
++	uint8_t		bt_len;
++	uint8_t		bt_pad;
++	bdaddr_t	bt_bdaddr;
++	uint16_t	bt_psm;
++	uint8_t		bt_channel;
++	uint8_t		bt_zero[5];
++};
++#else
+ struct sockaddr_bt {
+ 	uint8_t		bt_len;
+ 	sa_family_t	bt_family;
+@@ -97,6 +129,7 @@
+ 	uint8_t		bt_channel;
+ 	uint8_t		bt_zero[5];
+ };
++#endif
+ 
+ /* Note: this is actually 6 bytes including terminator */
+ #define BDADDR_ANY	((const bdaddr_t *) "\000\000\000\000\000")

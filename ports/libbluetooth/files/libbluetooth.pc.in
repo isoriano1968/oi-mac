@@ -1,0 +1,10 @@
+prefix=/usr
+libdir=${prefix}/lib/amd64
+includedir=${prefix}/include
+
+Name: libbluetooth
+Description: NetBSD's Bluetooth library: HCI devices, inquiry, SDP client
+Version: @VERSION@
+Cflags: -I${includedir}/libbluetooth
+Libs: -L${libdir} -lbluetooth
+Libs.private: -lsocket -lnsl

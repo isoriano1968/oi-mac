@@ -1,0 +1,552 @@
+btattach and btconfig on illumos.
+
+btattach: no line disciplines on illumos.  The tty's STREAMS modules
+(ldterm, ttcompat) are popped and bth4 pushed, which passes data through
+for the vendor setup until BTH4_ATTACH (I_STR) makes the line an HCI unit,
+where NetBSD sets TIOCSLINED.  New option -a: power the controller on and
+off with BTH4_POWER (ACPI methods of Apple Macs).  A 30 s limit for the
+vendor setup (a silent controller blocked forever).  The tty is opened
+with O_NONBLOCK (a /dev/term open waits for carrier otherwise) and made
+blocking once CLOCAL is set; I_FLUSH replaces tcflush (ldterm is gone);
+stdout is line-buffered for the unit line.  -a power-cycles the controller
+with RTS deasserted (Broadcom samples it at power-on), as Linux hci_bcm.  cfmakeraw,
+cfsetspeed (baud numbers to illumos' B-constants) and pidfile here;
+O_EXLOCK unused.  The device types' default speeds are baud numbers (the
+B-constants are not, on illumos), and the types whose init needs what
+illumos lacks are left out (bcsp, bth5, bcsp.h, B-constants as numbers).
+Firmware from /usr/lib/bluetooth/firmware (no hw.firmware.path sysctl);
+init_bcm43xx looks for <chip>.hcd (the first word of the local name, as
+Linux' brcm/<chip>.hcd) before NetBSD's <local name>.hcd.
+init_bcm43xx: MIN from <sys/sysmacros.h>.
+
+btconfig: no <util.h>.
+
+--- a/usr.sbin/btattach/btattach.c
++++ b/usr.sbin/btattach/btattach.c
+@@ -43,10 +43,35 @@
+ #include <signal.h>
+ #include <termios.h>
+ #include <unistd.h>
++#ifdef __sun
++#include <stropts.h>
++#include <netbt/bth4.h>
++#else
+ #include <util.h>
++#endif
+ 
+ #include "btattach.h"
+ 
++#ifdef __sun
++/*
++ * illumos: no line disciplines.  The tty's STREAMS modules are replaced
++ * by bth4, which passes data through until BTH4_ATTACH makes the line an
++ * HCI unit; the vendor setup runs before that, as here before TIOCSLINED.
++ */
++#define	O_EXLOCK	0
++static void bt_cfmakeraw(struct termios *);
++static int bt_cfsetspeed(struct termios *, unsigned int);
++static int bt_pidfile(const char *);
++#define	cfmakeraw(t)		bt_cfmakeraw((t))
++#define	cfsetspeed(t, s)	bt_cfsetspeed((t), (s))
++#define	pidfile(n)		bt_pidfile((n))
++static int opt_power = 0;	/* -a: power the controller on (ACPI) */
++static void bt_attach(int, const char *);
++static void bt_power(int, int);
++static void bt_power_on(int);
++static void init_timeout(int);
++#endif
++
+ static void sighandler(int);
+ __dead static void usage(void);
+ static void test(const char *, tcflag_t, tcflag_t);
+@@ -55,111 +80,138 @@
+ static int opt_debug = 0;	/* global? */
+ 
+ static const struct devtype types[] = {
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "bcm2035",
+ 	.line = "btuart",
+ 	.descr = "Broadcom BCM2035",
+ 	.init = &init_bcm2035,
+-	.speed = B115200,
++	.speed = 115200,	/* a baud number (B115200 on NetBSD) */
+     },
++#endif
+     {
+ 	.name = "bcm43xx",
+ 	.line = "btuart",
+ 	.descr = "Broadcom BCM43xx",
+ 	.init = &init_bcm43xx,
+-	.speed = B115200,
++	.speed = 115200,	/* a baud number (B115200 on NetBSD) */
+     },
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "bcm43xx-3wire",
+ 	.line = "bth5",
+ 	.descr = "Broadcom BCM43xx (3-wire)",
+ 	.init = &init_bcm43xx,
+-	.speed = B115200,
++	.speed = 115200,	/* a baud number (B115200 on NetBSD) */
+     },
++#endif
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "bcsp",
+ 	.line = "bcsp",
+ 	.descr = "Generic BlueCore Serial Protocol",
+ 	.cflag = CRTSCTS | PARENB,
+-	.speed = B57600,
++	.speed = 57600,	/* a baud number (B57600 on NetBSD) */
+     },
++#endif
+     {
+ 	.name = "bgb2xx",
+ 	.line = "btuart",
+ 	.descr = "Philips BGB2xx module",
+ 	.init = &init_bgb2xx,
+ 	.cflag = CRTSCTS,
+-	.speed = B115200,
++	.speed = 115200,	/* a baud number (B115200 on NetBSD) */
+     },
+     {
+ 	.name = "btuart",
+ 	.line = "btuart",
+ 	.descr = "Generic UART (the default)",
+     },
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "csr",
+ 	.line = "btuart",
+ 	.descr = "Cambridge Silicon Radio based modules (not BCSP)",
+ 	.init = &init_csr,
+ 	.cflag = CRTSCTS,
+-	.speed = B57600,
++	.speed = 57600,	/* a baud number (B57600 on NetBSD) */
+     },
++#endif
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "digi",
+ 	.line = "btuart",
+ 	.descr = "Digianswer based cards",
+ 	.init = &init_digi,
+ 	.cflag = CRTSCTS,
+-	.speed = B9600,
++	.speed = 9600,	/* a baud number (B9600 on NetBSD) */
+     },
++#endif
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "ericsson",
+ 	.line = "btuart",
+ 	.descr = "Ericsson based modules",
+ 	.init = &init_ericsson,
+ 	.cflag = CRTSCTS,
+-	.speed = B57600,
++	.speed = 57600,	/* a baud number (B57600 on NetBSD) */
+     },
++#endif
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "st",
+ 	.line = "btuart",
+ 	.descr = "ST Microelectronics minikits based on STLC2410/STLC2415",
+ 	.init = &init_st,
+ 	.cflag = CRTSCTS,
+-	.speed = B57600,
++	.speed = 57600,	/* a baud number (B57600 on NetBSD) */
+     },
++#endif
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "stlc2500",
+ 	.descr = "ST Microelectronics minikits based on STLC2500",
+ 	.init = &init_stlc2500,
+ 	.cflag = CRTSCTS,
+-	.speed = B115200,
++	.speed = 115200,	/* a baud number (B115200 on NetBSD) */
+     },
++#endif
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "swave",
+ 	.line = "btuart",
+ 	.descr = "Silicon Wave kits",
+ 	.init = &init_swave,
+ 	.cflag = CRTSCTS,
+-	.speed = B57600,
++	.speed = 57600,	/* a baud number (B57600 on NetBSD) */
+     },
++#endif
+     {
+ 	.name = "texas",
+ 	.line = "btuart",
+ 	.descr = "Texas Instruments",
+ 	.cflag = CRTSCTS,
+-	.speed = B115200,
++	.speed = 115200,	/* a baud number (B115200 on NetBSD) */
+     },
++#ifndef __sun	/* see the illumos note above main() */
+     {
+ 	.name = "unistone",
+ 	.line = "btuart",
+ 	.descr = "Infineon UniStone",
+ 	.init = &init_unistone,
+ 	.cflag = CRTSCTS,
+-	.speed = B115200,
++	.speed = 115200,	/* a baud number (B115200 on NetBSD) */
+     },
++#endif
+ };
+ 
++/*
++ * illumos note: the types left out above need what illumos lacks: the
++ * bcsp and bth5 line disciplines, NetBSD's bcsp.h, or termios speeds that
++ * are baud numbers (their init functions switch on B57600 etc. as
++ * numbers; illumos' B-constants are indices).
++ */
++
+ int
+ main(int argc, char *argv[])
+ {
+@@ -177,8 +229,18 @@
+ 	tflag = 0;
+ 	name = "btuart";
+ 
++#ifdef __sun
++	while ((ch = getopt(argc, argv, "adFfi:oPpt")) != -1) {
++#else
+ 	while ((ch = getopt(argc, argv, "dFfi:oPpt")) != -1) {
++#endif
+ 		switch (ch) {
++#ifdef __sun
++		case 'a':
++			opt_power = 1;
++			break;
++
++#endif
+ 		case 'd':
+ 			opt_debug++;
+ 			break;
+@@ -255,9 +317,33 @@
+ 	if (init_speed == 0)
+ 		init_speed = (type->speed ? type->speed : speed);
+ 
++#ifdef __sun
++	if (type->line == NULL || strcmp(type->line, "btuart") != 0)
++		errx(EXIT_FAILURE, "%s: only H4 (btuart) controllers", name);
++
++	/* the "tty: unit" line and the debug dump, also into a file */
++	setvbuf(stdout, NULL, _IOLBF, 0);
++
++	/*
++	 * open tty: without O_NONBLOCK, open(2) of a /dev/term node waits
++	 * for carrier, which a Bluetooth controller never raises; CLOCAL
++	 * is set below, then the descriptor is made blocking again
++	 */
++	if ((fd = open(argv[0], O_RDWR | O_NOCTTY | O_NONBLOCK, 0)) < 0)
++		err(EXIT_FAILURE, "%s", argv[0]);
++
++	/* no ldterm/ttcompat, but bth4 (pass-through until attached) */
++	while (ioctl(fd, I_POP, 0) == 0)
++		continue;
++	if (ioctl(fd, I_PUSH, BTH4_MODNAME) < 0)
++		err(EXIT_FAILURE, "I_PUSH %s", BTH4_MODNAME);
++	if (opt_power)
++		bt_power_on(fd);
++#else
+ 	/* open tty */
+ 	if ((fd = open(argv[0], O_RDWR | O_EXLOCK, 0)) < 0)
+ 		err(EXIT_FAILURE, "%s", argv[0]);
++#endif
+ 
+ 	/* setup tty */
+ 	if (tcgetattr(fd, &tio) < 0)
+@@ -267,14 +353,37 @@
+ 	tio.c_cflag |= (cflag | type->cflag);
+ 	tio.c_cflag &= ~Cflag;
+ 
++#ifdef __sun
++	/* tcflush is ldterm's; the stream head flushes through I_FLUSH */
++	if (cfsetspeed(&tio, init_speed) < 0)
++		err(EXIT_FAILURE, "cfsetspeed %d", init_speed);
++	if (tcsetattr(fd, TCSANOW, &tio) < 0)
++		err(EXIT_FAILURE, "tcsetattr");
++	if (ioctl(fd, I_FLUSH, FLUSHRW) < 0)
++		err(EXIT_FAILURE, "I_FLUSH");
++#else
+ 	if (cfsetspeed(&tio, init_speed) < 0
+ 	    || tcsetattr(fd, TCSANOW, &tio) < 0
+ 	    || tcflush(fd, TCIOFLUSH) < 0)
+ 		err(EXIT_FAILURE, "tty setup failed");
++#endif
++
++#ifdef __sun
++	if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK) < 0)
++		err(EXIT_FAILURE, "fcntl");
++#endif
+ 
+ 	/* initialize device */
++#ifdef __sun
++	/* a controller that does not answer would block forever */
++	(void)signal(SIGALRM, init_timeout);
++	alarm(30);
++#endif
+ 	if (type->init != NULL)
+ 		(*type->init)(fd, speed);
++#ifdef __sun
++	alarm(0);
++#endif
+ 
+ 	if (speed != init_speed) {
+ 		if (cfsetspeed(&tio, speed) < 0
+@@ -283,8 +392,12 @@
+ 	}
+ 
+ 	/* start line discipline */
++#ifdef __sun
++	bt_attach(fd, argv[0]);
++#else
+ 	if (ioctl(fd, TIOCSLINED, type->line) < 0)
+ 		err(EXIT_FAILURE, "%s", type->line);
++#endif
+ 
+ 	if (opt_debug == 0 && daemon(0, 0) < 0)
+ 		warn("detach failed!");
+@@ -307,9 +420,150 @@
+ 	while (sigcount == 0)
+ 		select(0, NULL, NULL, NULL, NULL);
+ 
++#ifdef __sun
++	/* closing the tty detaches the unit; the controller goes off */
++	if (opt_power)
++		bt_power(fd, 0);
++#endif
+ 	return EXIT_SUCCESS;
+ }
+ 
++#ifdef __sun
++static void
++bt_cfmakeraw(struct termios *t)
++{
++
++	t->c_iflag &= ~(IMAXBEL | IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR |
++	    IGNCR | ICRNL | IXON);
++	t->c_oflag &= ~OPOST;
++	t->c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
++	t->c_cflag &= ~(CSIZE | PARENB);
++	t->c_cflag |= CS8;
++	t->c_cc[VMIN] = 1;
++	t->c_cc[VTIME] = 0;
++}
++
++/* termios speeds are B-constants on illumos */
++static int
++bt_cfsetspeed(struct termios *t, unsigned int bps)
++{
++	static const struct {
++		unsigned int	bps;
++		speed_t		b;
++	} bauds[] = {
++		{ 50, B50 }, { 75, B75 }, { 110, B110 }, { 134, B134 },
++		{ 150, B150 }, { 200, B200 }, { 300, B300 }, { 600, B600 },
++		{ 1200, B1200 }, { 1800, B1800 }, { 2400, B2400 },
++		{ 4800, B4800 }, { 9600, B9600 }, { 19200, B19200 },
++		{ 38400, B38400 }, { 57600, B57600 }, { 76800, B76800 },
++		{ 115200, B115200 }, { 153600, B153600 }, { 230400, B230400 },
++		{ 307200, B307200 }, { 460800, B460800 }, { 921600, B921600 },
++		{ 1000000, B1000000 }, { 1152000, B1152000 },
++		{ 1500000, B1500000 }, { 2000000, B2000000 },
++		{ 2500000, B2500000 }, { 3000000, B3000000 },
++		{ 3500000, B3500000 }, { 4000000, B4000000 },
++	};
++	size_t i;
++
++	for (i = 0; i < __arraycount(bauds); i++) {
++		if (bauds[i].bps == bps)
++			return (cfsetispeed(t, bauds[i].b) == 0 &&
++			    cfsetospeed(t, bauds[i].b) == 0) ? 0 : -1;
++	}
++	errno = EINVAL;
++	return -1;
++}
++
++static char *pidfile_path;
++
++static void
++pidfile_remove(void)
++{
++
++	if (pidfile_path != NULL)
++		(void)unlink(pidfile_path);
++}
++
++static int
++bt_pidfile(const char *name)
++{
++	FILE *f;
++
++	if (asprintf(&pidfile_path, "/var/run/%s.pid", name) < 0)
++		return -1;
++	if ((f = fopen(pidfile_path, "w")) == NULL)
++		return -1;
++	fprintf(f, "%ld\n", (long)getpid());
++	fclose(f);
++	atexit(pidfile_remove);
++	return 0;
++}
++
++static void
++init_timeout(int s)
++{
++
++	errx(EXIT_FAILURE, "the controller does not answer");
++}
++
++/* the controller's power, where the platform switches it (Apple: ACPI) */
++static void
++bt_power(int fd, int on)
++{
++	struct strioctl ic;
++
++	ic.ic_cmd = BTH4_POWER;
++	ic.ic_timout = 0;
++	ic.ic_len = sizeof(on);
++	ic.ic_dp = (char *)&on;
++	if (ioctl(fd, I_STR, &ic) < 0) {
++		if (on)
++			err(EXIT_FAILURE, "power on");
++		warn("power off");
++		return;
++	}
++}
++
++/*
++ * A clean start, as Linux hci_bcm: the controller off (it may still run
++ * as the firmware or an earlier attach left it), then on with RTS
++ * deasserted, which Broadcom controllers sample at power-on.
++ */
++static void
++bt_power_on(int fd)
++{
++	int rts = TIOCM_RTS;
++
++	if (ioctl(fd, TIOCMBIC, &rts) < 0)
++		warn("RTS off");
++	bt_power(fd, 0);
++	sleep(1);			/* off for long enough */
++	bt_power(fd, 1);
++	usleep(500000);			/* the controller boots: 250 ms lost
++					   the first HCI_Reset on the 16,1 */
++	if (ioctl(fd, TIOCMBIS, &rts) < 0)
++		warn("RTS on");
++}
++
++/* the line becomes an HCI unit */
++static void
++bt_attach(int fd, const char *tty)
++{
++	struct bth4_attach ba;
++	struct strioctl ic;
++
++	memset(&ba, 0, sizeof(ba));
++	ic.ic_cmd = BTH4_ATTACH;
++	ic.ic_timout = 0;
++	ic.ic_len = sizeof(ba);
++	ic.ic_dp = (char *)&ba;
++	if (ioctl(fd, I_STR, &ic) < 0)
++		err(EXIT_FAILURE, "%s: attach", tty);
++	printf("%s: %s\n", tty, ba.ba_name);
++	fflush(stdout);
++}
++#endif
++
+ static void
+ usage(void)
+ {
+@@ -320,6 +574,9 @@
+ 		"       %s -t [-dFfoPp] tty\n"
+ 		"\n"
+ 		"Where:\n"
++#ifdef __sun
++		"\t-a          power the controller on (ACPI, Apple Macs)\n"
++#endif
+ 		"\t-d          debug mode (no detach, dump io)\n"
+ 		"\t-F          disable flow control\n"
+ 		"\t-f          enable flow control\n"
+--- a/usr.sbin/btattach/firmload.c
++++ b/usr.sbin/btattach/firmload.c
+@@ -27,7 +27,9 @@
+  */
+ 
+ #include <sys/param.h>
++#ifndef __sun
+ #include <sys/sysctl.h>
++#endif
+ #include <fcntl.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -72,7 +74,13 @@
+ 	char *paths;
+ 	int fd;
+ 
++#ifdef __sun
++	/* no hw.firmware.path: the system's Bluetooth firmware directory */
++	(void)len;
++	paths = strdup("/usr/lib/bluetooth/firmware");
++#else
+ 	paths = asysctlbyname(HW_FIRMWARE_PATH, &len);
++#endif
+ 	if (paths == NULL)
+ 		return -1;
+ 
+--- a/usr.sbin/btattach/init_bcm43xx.c
++++ b/usr.sbin/btattach/init_bcm43xx.c
+@@ -37,6 +37,9 @@
+ __RCSID("$NetBSD: init_bcm43xx.c,v 1.6 2023/02/07 20:45:44 mlelstv Exp $");
+ 
+ #include <sys/param.h>
++#ifdef __sun
++#include <sys/sysmacros.h>
++#endif
+ 
+ #include <bluetooth.h>
+ #include <err.h>
+@@ -111,9 +114,23 @@
+ 		fprintf(stderr, "Couldn't read local name\n");
+ 		return;
+ 	}
++#ifdef __sun
++	/*
++	 * illumos: first the chip's name, the first word of the local name
++	 * ("BCM4364B3 Trinidad Olympic GEN (MFG)": BCM4364B3.hcd, as Linux'
++	 * brcm/<chip>.hcd; bt-firmware-fetch(8) installs it so), then
++	 * NetBSD's whole local name.
++	 */
++	snprintf(fw, sizeof(fw), "%.*s.hcd", (int)strcspn(local_name, " "),
++	    local_name);
++	fwfd = firmware_open("bcm43xx", fw);
++	if (fwfd < 0)
++#endif
++	{
+ 	snprintf(fw, sizeof(fw), "%s.hcd", local_name);
+ 
+ 	fwfd = firmware_open("bcm43xx", fw);
++	}
+ 	if (fwfd < 0) {
+ 		fprintf(stderr, "Unable to open firmware bcm43xx/%s: %s\n",
+ 		    fw, strerror(errno));
+--- a/usr.sbin/btconfig/btconfig.c
++++ b/usr.sbin/btconfig/btconfig.c
+@@ -47,7 +47,9 @@
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
++#ifndef __sun
+ #include <util.h>
++#endif
+ 
+ __dead static void badarg(const char *);
+ __dead static void badparam(const char *);

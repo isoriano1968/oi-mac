@@ -1,0 +1,542 @@
+asy: Intel LPSS UARTs (memory-mapped DesignWare APB UART)
+
+The UART of Intel PCHs since Sunrise Point is a Synopsys DesignWare APB
+UART in the PCH's Low Power Subsystem: 32-bit registers 4 bytes apart in
+a memory BAR, private LPSS registers at 0x200 (resets, a fractional
+divider for the 120 MHz input clock).  Apple wires the Bluetooth
+controller of its Intel Macs to one of them (MacBookPro16,1: 8086:a328).
+
+- PCI functions with an LPSS UART device id use their memory BAR, with
+  32-bit accesses and register shift 2 (asy_put_raw/asy_get_raw).
+- asy_lpss_init: D0, memory decoding, out of reset, clock 1.8432 MHz
+  (M/N 192/12500), so asy_baud_tab applies unchanged; again on resume.
+- Rates above 115200 (Bluetooth controllers run at 3 Mbaud): clock
+  16 * rate from M/N, divisor 1, every termios rate up to 4000000.
+- DesignWare: LCR writes are retried until taken (busy UART), and the
+  busy detect interrupt (ISR 0x07, which has the "no interrupt" bit set)
+  is cleared by reading USR.
+- DesignWare auto flow control with CRTSCTS (MCR AFCE in every MCR
+  write): the UART deasserts RTS at its receive trigger level itself.
+  At 3 Mbaud the 64-byte FIFO overflows in about 200 us of interrupt
+  latency ("silo overflow" on the MacBookPro14,3 with a Bluetooth burst);
+  asy's own RTS flow control follows its ring only.
+
+The driver binds to these functions only through an alias
+(update_drv -a -i '"pci8086,a328"' asy).
+
+--- a/usr/src/uts/common/io/asy.c
++++ b/usr/src/uts/common/io/asy.c
+@@ -63,6 +63,7 @@
+ #include <sys/ddi.h>
+ #include <sys/sunddi.h>
+ #include <sys/pci.h>
++#include <sys/pci_cap.h>
+ #include <sys/asy.h>
+ #include <sys/policy.h>
+ #include <sys/sysmacros.h>
+@@ -234,6 +235,7 @@ static void	async_hold_utbrk(void *arg);
+ static void	async_resume_utbrk(struct asyncline *async);
+ static void	async_dtr_free(struct asyncline *async);
+ static int	asy_identify_chip(dev_info_t *devi, struct asycom *asy);
++static int	asy_lpss_init(struct asycom *asy);
+ static void	asy_reset_fifo(struct asycom *asy, uchar_t flags);
+ static void	asy_carrier_check(struct asycom *);
+ static int	asy_getproperty(dev_info_t *devi, struct asycom *asy,
+@@ -698,13 +700,66 @@ asy_get_ext(const struct asycom *asy, asy_reg_t reg)
+ 	return (val);
+ }
+ 
++/*
++ * Raw register access by register index: 8-bit registers one byte apart
++ * (I/O space), or 32-bit registers 1 << asy_regshift bytes apart
++ * (memory-mapped UARTs such as Intel LPSS).
++ */
++static void
++asy_put_raw(const struct asycom *asy, uint_t off, uint8_t val)
++{
++	uint8_t *addr = asy->asy_ioaddr + (off << asy->asy_regshift);
++
++	if ((asy->asy_flags2 & ASY2_MMIO32) != 0)
++		ddi_put32(asy->asy_iohandle, (uint32_t *)addr, val);
++	else
++		ddi_put8(asy->asy_iohandle, addr, val);
++}
++
++static uint8_t
++asy_get_raw(const struct asycom *asy, uint_t off)
++{
++	uint8_t *addr = asy->asy_ioaddr + (off << asy->asy_regshift);
++
++	if ((asy->asy_flags2 & ASY2_MMIO32) != 0)
++		return ((uint8_t)ddi_get32(asy->asy_iohandle,
++		    (uint32_t *)addr));
++	return (ddi_get8(asy->asy_iohandle, addr));
++}
++
++/*
++ * A DesignWare UART ignores an LCR write while it is busy (receiving or
++ * sending) and raises a busy detect interrupt instead.  Write again until
++ * LCR reads back as written, with the receiver drained and, as a last
++ * resort, the FIFOs cleared (as Linux' 8250_dw does).
++ */
++static void
++asy_dw_put_lcr(const struct asycom *asy, uint8_t val)
++{
++	for (uint_t tries = 0; tries < 1000; tries++) {
++		if ((asy_get_raw(asy, asy_reg_table[ASY_LCR].asy_reg_off) &
++		    ~ASY_LCR_SPS) == (val & ~ASY_LCR_SPS))
++			return;
++		(void) asy_get_raw(asy, ASY_DW_USR);
++		(void) asy_get_raw(asy, asy_reg_table[ASY_RHR].asy_reg_off);
++		if (tries >= 100) {
++			asy_put_raw(asy, asy_reg_table[ASY_FCR].asy_reg_off,
++			    asy->asy_use_fifo | ASY_FCR_RHR_FL |
++			    ASY_FCR_THR_FL);
++		}
++		asy_put_raw(asy, asy_reg_table[ASY_LCR].asy_reg_off, val);
++	}
++	dev_err(asy->asy_dip, CE_WARN, "!LCR write 0x%x not taken", val);
++}
++
+ static void
+ asy_put_reg(const struct asycom *asy, asy_reg_t reg, uint8_t val)
+ {
+ 	ASSERT(asy->asy_hwtype >= asy_reg_table[reg].asy_min_hwtype);
+ 
+-	ddi_put8(asy->asy_iohandle,
+-	    asy->asy_ioaddr + asy_reg_table[reg].asy_reg_off, val);
++	asy_put_raw(asy, asy_reg_table[reg].asy_reg_off, val);
++	if (reg == ASY_LCR && (asy->asy_flags2 & ASY2_DW_APB) != 0)
++		asy_dw_put_lcr(asy, val);
+ }
+ 
+ static uint8_t
+@@ -712,8 +767,22 @@ asy_get_reg(const struct asycom *asy, asy_reg_t reg)
+ {
+ 	ASSERT(asy->asy_hwtype >= asy_reg_table[reg].asy_min_hwtype);
+ 
+-	return (ddi_get8(asy->asy_iohandle,
+-	    asy->asy_ioaddr + asy_reg_table[reg].asy_reg_off));
++	return (asy_get_raw(asy, asy_reg_table[reg].asy_reg_off));
++}
++
++/*
++ * A DesignWare busy detect interrupt reads as ISR 0x07, which has the
++ * "no interrupt" bit set: clear it by reading USR, else the level-
++ * triggered interrupt stays asserted.  B_TRUE if it was one.
++ */
++static boolean_t
++asy_dw_busy_intr(const struct asycom *asy, uint8_t intr_id)
++{
++	if ((asy->asy_flags2 & ASY2_DW_APB) == 0 ||
++	    (intr_id & 0x0f) != ASY_DW_ISR_BUSY)
++		return (B_FALSE);
++	(void) asy_get_raw(asy, ASY_DW_USR);
++	return (B_TRUE);
+ }
+ 
+ static void
+@@ -727,6 +796,10 @@ asy_put(const struct asycom *asy, asy_reg_t reg, uint8_t val)
+ 	ASSERT(asy->asy_hwtype >= asy_reg_table[reg].asy_min_hwtype);
+ 	ASSERT(asy_reg_table[reg].asy_put_reg != NULL);
+ 
++	/* DesignWare: keep auto flow control in every MCR write */
++	if (reg == ASY_MCR && (asy->asy_flags2 & ASY2_DW_AFCE) != 0)
++		val |= ASY_DW_MCR_AFCE;
++
+ 	asy_reg_table[reg].asy_put_reg(asy, reg, val);
+ }
+ 
+@@ -782,10 +855,90 @@ asy_disable_interrupts(const struct asycom *asy, uint8_t intr)
+ 	asy_clr(asy, ASY_IER, intr);
+ }
+ 
++/*
++ * Intel LPSS: the UART clock comes from a fractional M/N divider of the
++ * 120 MHz LPSS clock.  The rates of the table above run at 1.8432 MHz;
++ * any other termios rate up to 4 Mbaud gets a clock of 16 * rate and a
++ * divisor of 1 (Bluetooth controllers run at 3 Mbaud).
++ */
++static const uint32_t asy_lpss_bps[] = {
++	[B76800] =	76800,
++	[B153600] =	153600,
++	[B230400] =	230400,
++	[B307200] =	307200,
++	[B460800] =	460800,
++	[B921600] =	921600,
++	[B1000000] =	1000000,
++	[B1152000] =	1152000,
++	[B1500000] =	1500000,
++	[B2000000] =	2000000,
++	[B2500000] =	2500000,
++	[B3000000] =	3000000,
++	[B3500000] =	3500000,
++	[B4000000] =	4000000,
++};
++
++static uint32_t
++asy_gcd(uint32_t a, uint32_t b)
++{
++	while (b != 0) {
++		uint32_t t = a % b;
++
++		a = b;
++		b = t;
++	}
++	return (a);
++}
++
++/* the rate for asy_lpss_bps, 0 for the table's rates */
++static uint32_t
++asy_lpss_rate(const struct asycom *asy, int baudrate)
++{
++	if ((asy->asy_flags2 & ASY2_LPSS) == 0 || baudrate <= 0 ||
++	    baudrate >= ARRAY_SIZE(asy_lpss_bps))
++		return (0);
++	return (asy_lpss_bps[baudrate]);
++}
++
++static void
++asy_lpss_set_clock(const struct asycom *asy, uint32_t m, uint32_t n)
++{
++	uint32_t *reg = (uint32_t *)(asy->asy_ioaddr + ASY_LPSS_PRIV +
++	    ASY_LPSS_CLOCK_PARAMS);
++	uint32_t v = ASY_LPSS_CLOCK_EN | (m << ASY_LPSS_CLOCK_M_SHIFT) |
++	    (n << ASY_LPSS_CLOCK_N_SHIFT);
++
++	ddi_put32(asy->asy_iohandle, reg, v);
++	ddi_put32(asy->asy_iohandle, reg, v | ASY_LPSS_CLOCK_UPDATE);
++}
++
++/* clock 16 * bps = ASY_LPSS_CLOCK_HZ * m / n */
++static void
++asy_lpss_set_rate(const struct asycom *asy, uint32_t bps)
++{
++	uint32_t m = 2 * bps, n = ASY_LPSS_CLOCK_HZ / 8, g = asy_gcd(m, n);
++
++	m /= g;
++	n /= g;
++	while (m > ASY_LPSS_CLOCK_MN_MAX || n > ASY_LPSS_CLOCK_MN_MAX) {
++		m = (m + 1) / 2;
++		n = (n + 1) / 2;
++	}
++	asy_lpss_set_clock(asy, m, n);
++	ASY_DPRINTF(asy, ASY_DEBUG_IOCTL, "LPSS %u baud: clock M/N %u/%u",
++	    bps, m, n);
++
++	asy_set(asy, ASY_LCR, ASY_LCR_DLAB);
++	asy_put(asy, ASY_DLL, 1);
++	asy_put(asy, ASY_DLH, 0);
++	asy_clr(asy, ASY_LCR, ASY_LCR_DLAB);
++}
++
+ static void
+ asy_set_baudrate(const struct asycom *asy, int baudrate)
+ {
+ 	uint8_t tcr;
++	uint32_t bps;
+ 
+ 	if (baudrate == 0)
+ 		return;
+@@ -793,6 +946,13 @@ asy_set_baudrate(const struct asycom *asy, int baudrate)
+ 	if (baudrate >= ARRAY_SIZE(asy_baud_tab))
+ 		return;
+ 
++	if ((bps = asy_lpss_rate(asy, baudrate)) != 0) {
++		asy_lpss_set_rate(asy, bps);
++		return;
++	}
++	if ((asy->asy_flags2 & ASY2_LPSS) != 0)
++		asy_lpss_set_clock(asy, ASY_LPSS_CLOCK_M, ASY_LPSS_CLOCK_N);
++
+ 	tcr = asy_baud_tab[baudrate].asy_tcr;
+ 
+ 	if (tcr != 0 && asy->asy_hwtype < ASY_16950)
+@@ -843,6 +1003,9 @@ asy_wait_baudrate(struct asycom *asy)
+ 	    ((((clock_t)asy_baud_tab[rate].asy_dlh) << 8) |
+ 	    ((clock_t)asy_baud_tab[rate].asy_dll)) * 16 * 2;
+ 
++	if (asy_lpss_rate(asy, rate) != 0)
++		usec = 1;	/* a character takes a few microseconds */
++
+ 	ASSERT(mutex_owned(&asy->asy_excl));
+ 	ASSERT(mutex_owned(&asy->asy_excl_hi));
+ 
+@@ -938,6 +1101,41 @@ asy_get_bus_type(dev_info_t *devinfo)
+ 	return (bustype);
+ }
+ 
++/*
++ * Intel LPSS UARTs (Sunrise Point and later PCHs with a 120 MHz LPSS
++ * clock): PCI device ids.
++ */
++static const uint16_t asy_lpss_ids[] = {
++	0x9d27, 0x9d28, 0x9d66,		/* Sunrise Point-LP */
++	0xa127, 0xa128, 0xa166,		/* Sunrise Point-H */
++	0xa2a7, 0xa2a8, 0xa2e6,		/* Kaby Lake-H (Union Point) */
++	0x9da8, 0x9da9, 0x9dc7,		/* Cannon Lake-LP */
++	0xa328, 0xa329, 0xa347,		/* Cannon Lake-H */
++	0x02a8, 0x02a9, 0x02c7,		/* Comet Lake-LP */
++	0x06a8, 0x06a9, 0x06c7,		/* Comet Lake-H */
++	0x34a8, 0x34a9, 0x34c7,		/* Ice Lake-LP */
++	0xa0a8, 0xa0a9, 0xa0c7,		/* Tiger Lake-LP */
++	0x43a8, 0x43a9, 0x43c7,		/* Tiger Lake-H */
++};
++
++static boolean_t
++asy_is_lpss(dev_info_t *devi)
++{
++	int ven, dev;
++
++	ven = ddi_prop_get_int(DDI_DEV_T_ANY, devi, DDI_PROP_DONTPASS,
++	    "vendor-id", -1);
++	dev = ddi_prop_get_int(DDI_DEV_T_ANY, devi, DDI_PROP_DONTPASS,
++	    "device-id", -1);
++	if (ven != 0x8086)
++		return (B_FALSE);
++	for (uint_t i = 0; i < ARRAY_SIZE(asy_lpss_ids); i++) {
++		if (dev == asy_lpss_ids[i])
++			return (B_TRUE);
++	}
++	return (B_FALSE);
++}
++
+ static int
+ asy_get_io_regnum_pci(dev_info_t *devi, struct asycom *asy)
+ {
+@@ -945,6 +1143,7 @@ asy_get_io_regnum_pci(dev_info_t *devi, struct asycom *asy)
+ 	int regnum, i;
+ 	uint64_t size;
+ 	struct pci_phys_spec *reglist;
++	boolean_t lpss = asy_is_lpss(devi);
+ 
+ 	if (ddi_getlongprop(DDI_DEV_T_ANY, devi, DDI_PROP_DONTPASS,
+ 	    "reg", (caddr_t)&reglist, &reglen) != DDI_PROP_SUCCESS) {
+@@ -958,7 +1157,13 @@ asy_get_io_regnum_pci(dev_info_t *devi, struct asycom *asy)
+ 	for (i = 0; i < nregs; i++) {
+ 		switch (reglist[i].pci_phys_hi & PCI_ADDR_MASK) {
+ 		case PCI_ADDR_IO:		/* I/O bus reg property */
+-			if (regnum == -1) /* use only the first one */
++			if (regnum == -1 && !lpss) /* use only the first one */
++				regnum = i;
++			break;
++
++		case PCI_ADDR_MEM32:		/* LPSS: the memory BAR */
++		case PCI_ADDR_MEM64:
++			if (regnum == -1 && lpss)
+ 				regnum = i;
+ 			break;
+ 
+@@ -967,6 +1172,11 @@ asy_get_io_regnum_pci(dev_info_t *devi, struct asycom *asy)
+ 		}
+ 	}
+ 
++	if (regnum >= 0 && lpss && asy != NULL) {
++		asy->asy_flags2 |= ASY2_MMIO32 | ASY2_DW_APB | ASY2_LPSS;
++		asy->asy_regshift = 2;
++	}
++
+ 	/* check for valid count of registers */
+ 	if (regnum >= 0) {
+ 		size = ((uint64_t)reglist[regnum].pci_size_low) |
+@@ -1216,6 +1426,8 @@ asy_resume(dev_info_t *devi)
+ 	mutex_enter(&asy->asy_excl_hi);
+ 
+ 	async = asy->asy_priv;
++	if ((asy->asy_flags2 & ASY2_DW_APB) != 0)
++		(void) asy_lpss_init(asy);
+ 	asy_disable_interrupts(asy, ASY_IER_ALL);
+ 	if (asy_identify_chip(devi, asy) != DDI_SUCCESS) {
+ 		mutex_exit(&asy->asy_excl_hi);
+@@ -1418,6 +1630,59 @@ asyprobe(dev_info_t *devi)
+ 	    DDI_PROBE_FAILURE : DDI_PROBE_DONTCARE);
+ }
+ 
++/*
++ * Intel LPSS: take the UART out of reset and set its clock to 1.8432 MHz,
++ * which the baud rate table is for.  The PCI function must be in D0 with
++ * memory decoding on (the firmware of some machines, e.g. Apple's, leaves
++ * the BAR unassigned; the PCI enumeration assigns it).
++ */
++static int
++asy_lpss_init(struct asycom *asy)
++{
++	ddi_acc_handle_t pcih;
++	uint32_t *priv = (uint32_t *)(asy->asy_ioaddr + ASY_LPSS_PRIV);
++	uint32_t caps;
++	uint16_t cmd;
++	uint16_t pmcap;
++
++	if (pci_config_setup(asy->asy_dip, &pcih) != DDI_SUCCESS)
++		return (DDI_FAILURE);
++	if (PCI_CAP_LOCATE(pcih, PCI_CAP_ID_PM, &pmcap) == DDI_SUCCESS) {
++		uint16_t pmcsr = PCI_CAP_GET16(pcih, 0, pmcap, PCI_PMCSR);
++
++		if ((pmcsr & PCI_PMCSR_STATE_MASK) != PCI_PMCSR_D0) {
++			PCI_CAP_PUT16(pcih, 0, pmcap, PCI_PMCSR,
++			    (pmcsr & ~PCI_PMCSR_STATE_MASK) | PCI_PMCSR_D0);
++			delay(drv_usectohz(10000));	/* D3hot -> D0 */
++		}
++	}
++	cmd = pci_config_get16(pcih, PCI_CONF_COMM);
++	if ((cmd & PCI_COMM_MAE) == 0)
++		pci_config_put16(pcih, PCI_CONF_COMM, cmd | PCI_COMM_MAE);
++	pci_config_teardown(&pcih);
++
++	caps = ddi_get32(asy->asy_iohandle,
++	    priv + ASY_LPSS_CAPS / sizeof (uint32_t));
++	if (caps != 0 && caps != 0xffffffff &&
++	    ASY_LPSS_CAPS_TYPE(caps) != ASY_LPSS_CAPS_UART) {
++		dev_err(asy->asy_dip, CE_WARN, "!LPSS function is not a UART "
++		    "(capabilities 0x%x)", caps);
++		return (DDI_FAILURE);
++	}
++
++	ddi_put32(asy->asy_iohandle, priv + ASY_LPSS_RESETS / sizeof (uint32_t),
++	    0);
++	ddi_put32(asy->asy_iohandle, priv + ASY_LPSS_RESETS / sizeof (uint32_t),
++	    ASY_LPSS_RESETS_FUNC | ASY_LPSS_RESETS_IDMA);
++
++	asy_lpss_set_clock(asy, ASY_LPSS_CLOCK_M, ASY_LPSS_CLOCK_N);
++
++	ASY_DPRINTF(asy, ASY_DEBUG_INIT, "LPSS caps 0x%x clock 0x%x", caps,
++	    ddi_get32(asy->asy_iohandle,
++	    priv + ASY_LPSS_CLOCK_PARAMS / sizeof (uint32_t)));
++	return (DDI_SUCCESS);
++}
++
+ static int
+ asyattach(dev_info_t *devi, ddi_attach_cmd_t cmd)
+ {
+@@ -1494,6 +1759,12 @@ asyattach(dev_info_t *devi, ddi_attach_cmd_t cmd)
+ 
+ 	ASY_DPRINTF(asy, ASY_DEBUG_INIT, "UART @ %p", (void *)asy->asy_ioaddr);
+ 
++	if ((asy->asy_flags2 & ASY2_DW_APB) != 0 &&
++	    asy_lpss_init(asy) != DDI_SUCCESS) {
++		asyerror(asy, CE_WARN, "could not set up the LPSS UART");
++		goto fail;
++	}
++
+ 	/*
+ 	 * Lookup the i/o address to see if this is a standard COM port
+ 	 * in which case we assign it the correct tty[a-d] to match the
+@@ -1516,8 +1787,7 @@ asyattach(dev_info_t *devi, ddi_attach_cmd_t cmd)
+ 	 * Don't use asy_disable_interrupts() as the mutexes haven't been
+ 	 * initialized yet.
+ 	 */
+-	ddi_put8(asy->asy_iohandle,
+-	    asy->asy_ioaddr + asy_reg_table[ASY_IER].asy_reg_off, 0);
++	asy_put_raw(asy, asy_reg_table[ASY_IER].asy_reg_off, 0);
+ 
+ 	/*
+ 	 * Establish default settings:
+@@ -2820,6 +3090,20 @@ asy_program(struct asycom *asy, int mode)
+ 		asy->asy_ocflag = c_flag & ~CLOCAL;
+ 	}
+ 
++	/*
++	 * DesignWare UARTs with CRTSCTS: the UART itself deasserts RTS when
++	 * its receive FIFO reaches the trigger level (auto flow control),
++	 * as Linux' 8250_dw does.  asy's own RTS flow control follows its
++	 * ring only: at 3 Mbaud the 64-byte FIFO overflows within ~200 us
++	 * of interrupt latency (a Bluetooth controller's bursts).
++	 */
++	if ((asy->asy_flags2 & ASY2_DW_APB) != 0) {
++		if ((async->async_ttycommon.t_cflag & CRTSCTS) != 0)
++			asy->asy_flags2 |= ASY2_DW_AFCE;
++		else
++			asy->asy_flags2 &= ~ASY2_DW_AFCE;
++	}
++
+ 	if (baudrate == 0)
+ 		asy_put(asy, ASY_MCR,
+ 		    (asy->asy_mcr & ASY_MCR_RTS) | ASY_MCR_OUT2);
+@@ -2869,7 +3153,7 @@ asy_baudok(struct asycom *asy)
+ 	if (baudrate >= ARRAY_SIZE(asy_baud_tab))
+ 		return (0);
+ 
+-	return (baudrate == 0 ||
++	return (baudrate == 0 || asy_lpss_rate(asy, baudrate) != 0 ||
+ 	    asy_baud_tab[baudrate].asy_dll != 0 ||
+ 	    asy_baud_tab[baudrate].asy_dlh != 0);
+ }
+@@ -2902,7 +3186,9 @@ asyintr(caddr_t argasy, caddr_t argunused __unused)
+ 		    "not open async=%p flags=0x%x interrupt_id=0x%x",
+ 		    async, async == NULL ? 0 : async->async_flags, intr_id);
+ 
+-		if ((intr_id & ASY_ISR_NOINTR) == 0) {
++		if (asy_dw_busy_intr(asy, intr_id)) {
++			ret_status = DDI_INTR_CLAIMED;
++		} else if ((intr_id & ASY_ISR_NOINTR) == 0) {
+ 			/*
+ 			 * reset the device by:
+ 			 *	reading line status
+@@ -2951,6 +3237,8 @@ asyintr(caddr_t argasy, caddr_t argunused __unused)
+ 		    "interrupt_id=0x%x LSR=0x%x",
+ 		    intr_id, lsr);
+ 
++		if (asy_dw_busy_intr(asy, intr_id))
++			continue;
+ 		if (intr_id & ASY_ISR_NOINTR)
+ 			break;
+ 
+--- a/usr/src/uts/common/sys/asy.h
++++ b/usr/src/uts/common/sys/asy.h
+@@ -355,9 +355,47 @@ typedef enum {
+ 
+ /* definitions for asy_flags2 field */
+ typedef enum {
+-	ASY2_NO_LOOPBACK = 1 << 0	/* Device doesn't support loopback */
++	ASY2_NO_LOOPBACK = 1 << 0,	/* Device doesn't support loopback */
++	ASY2_MMIO32 =	1 << 1,		/* 32-bit memory-mapped registers */
++	ASY2_DW_APB =	1 << 2,		/* Synopsys DesignWare APB UART */
++	ASY2_LPSS =	1 << 3,		/* Intel LPSS: M/N clock divider */
++	ASY2_DW_AFCE =	1 << 4		/* DesignWare auto flow control on */
+ } asy_flags2_t;
+ 
++/*
++ * Synopsys DesignWare APB UART (Intel LPSS): the UART Status Register, and
++ * the "busy detect" interrupt the UART raises for an LCR write while it is
++ * busy; reading USR clears it.
++ */
++#define	ASY_DW_USR		0x1f	/* register index, before reg shift */
++#define	ASY_DW_USR_BUSY		0x01
++#define	ASY_DW_ISR_BUSY		0x07	/* ISR[3:0] of a busy detect */
++#define	ASY_DW_MCR_AFCE		0x20	/* MCR: auto flow control (RTS/CTS) */
++
++/*
++ * Intel LPSS (Low Power Subsystem) UARTs: a DesignWare UART in a 32-bit
++ * memory BAR, registers 4 bytes apart, and LPSS private registers at
++ * 0x200: resets and a fractional divider (M/N) for the 120 MHz input
++ * clock.
++ */
++#define	ASY_LPSS_PRIV		0x200
++#define	ASY_LPSS_CLOCK_PARAMS	0x00	/* offsets in the private space */
++#define	ASY_LPSS_CLOCK_EN	0x00000001
++#define	ASY_LPSS_CLOCK_M_SHIFT	1
++#define	ASY_LPSS_CLOCK_N_SHIFT	16
++#define	ASY_LPSS_CLOCK_UPDATE	0x80000000
++#define	ASY_LPSS_RESETS		0x04
++#define	ASY_LPSS_RESETS_FUNC	0x00000003
++#define	ASY_LPSS_RESETS_IDMA	0x00000004
++#define	ASY_LPSS_CAPS		0xfc
++#define	ASY_LPSS_CAPS_TYPE(c)	(((c) >> 4) & 0xf)
++#define	ASY_LPSS_CAPS_UART	1
++/* 120 MHz * 192 / 12500 = 1.8432 MHz, the clock asy_baud_tab is for */
++#define	ASY_LPSS_CLOCK_M	192
++#define	ASY_LPSS_CLOCK_N	12500
++#define	ASY_LPSS_CLOCK_HZ	120000000	/* input of the M/N divider */
++#define	ASY_LPSS_CLOCK_MN_MAX	0x7fff		/* 15-bit M and N */
++
+ /*
+  * Hardware channel common data. One structure per port.
+  * Each of the fields in this structure is required to be protected by a
+@@ -380,6 +418,7 @@ struct asycom {
+ 	uint_t		asy_fifo_buf;	/* With FIFO = 16, otherwise = 1 */
+ 	asy_flags2_t	asy_flags2;	/* flags which don't change, no lock */
+ 	uint8_t		*asy_ioaddr;	/* i/o address of ASY port */
++	uint_t		asy_regshift;	/* log2 of the register spacing */
+ 	struct asyncline *asy_priv;	/* protocol private data -- asyncline */
+ 	dev_info_t	*asy_dip;	/* dev_info */
+ 	int		asy_unit;	/* which port */

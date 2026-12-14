@@ -1,0 +1,579 @@
+btdevctl, bthcid and btpin on illumos.
+
+btdevctl: bthub(4D) takes a struct bthub_dev (<netbt/bthub_io.h>) in
+BTDEV_ATTACH/BTDEV_DETACH instead of an externalized proplib dictionary;
+the HID constants of <dev/usb/usbhid.h> it uses are defined locally
+(illumos' libusbhid has the parser, not the kernel headers).  It opens
+bthub by its devfs path, /devices/pseudo/bthub@0:bthub (BTHUB_PATH of
+<netbt/bthub_io.h>): the node is fixed, so no /dev link is needed.
+
+bthcid, btpin: no sun_len in struct sockaddr_un; FIONBIO from
+<sys/filio.h>; no O_EXLOCK (one bthcid writes the key file, rename()
+replaces it whole); pidfile(3) of NetBSD's libutil in bthcid.c; no
+LOG_PERROR (bthcid logs to syslog only).
+
+bthcid -S: Secure Simple Pairing, which NetBSD's bthcid lacks.  bthcid
+unmasks the SSP events, sets Simple Pairing Mode and answers them as a
+DisplayYesNo host: passkey notifications (a keyboard types the passkey)
+go to syslog and /var/run/bthcid.passkey, confirmations are accepted,
+passkey requests refused.  IO_Capability_Request_Reply is sent as the
+spec's 0x042b (NetBSD's <netbt/hci.h> has 0x042a).
+
+--- a/sys/dev/bluetooth/btdev.h
++++ b/sys/dev/bluetooth/btdev.h
+@@ -34,11 +34,19 @@
+ #ifndef _DEV_BLUETOOTH_BTDEV_H_
+ #define _DEV_BLUETOOTH_BTDEV_H_
+ 
++#ifdef __sun
++/* illumos: a struct bthub_dev instead of a dictionary (struct plistref) */
++#include <netbt/bthub_io.h>
++
++#define BTDEV_ATTACH		BTHUB_ATTACH
++#define BTDEV_DETACH		BTHUB_DETACH
++#else
+ #include <sys/ioccom.h>
+ 
+ /* btdev attach/detach ioctl's */
+ #define BTDEV_ATTACH		_IOW('b', 14, struct plistref)
+ #define BTDEV_DETACH		_IOW('b', 15, struct plistref)
++#endif
+ 
+ /* btdev properties */
+ #define BTDEVvendor		"vendor-id"
+--- a/usr.bin/btpin/btpin.c
++++ b/usr.bin/btpin/btpin.c
+@@ -61,7 +61,9 @@
+ 	pair = 0;
+ 
+ 	memset(&un, 0, sizeof(un));
++#ifndef __sun
+ 	un.sun_len = sizeof(un);
++#endif
+ 	un.sun_family = AF_LOCAL;
+ 	strlcpy(un.sun_path, BTHCID_SOCKET_NAME, sizeof(un.sun_path));
+ 
+--- a/usr.sbin/btdevctl/btdevctl.c
++++ b/usr.sbin/btdevctl/btdevctl.c
+@@ -49,10 +49,16 @@
+ #include <unistd.h>
+ 
+ #include <dev/bluetooth/btdev.h>
++#ifdef __sun
++#include <dev/bluetooth/bthidev.h>
++#include <dev/bluetooth/btsco.h>
++#endif
+ 
+ #include "btdevctl.h"
+ 
++#ifndef __sun	/* illumos: <netbt/bthub_io.h>, the devfs node */
+ #define BTHUB_PATH		"/dev/bthub"
++#endif
+ 
+ __dead static void usage(void);
+ static char *uppercase(const char *);
+@@ -232,6 +238,7 @@
+ 	return str;
+ }
+ 
++#ifndef __sun
+ static int
+ bthub_pioctl(unsigned long cmd, prop_dictionary_t dict)
+ {
+@@ -247,3 +254,85 @@
+ 	close(fd);
+ 	return EXIT_SUCCESS;
+ }
++#else
++/*
++ * illumos: bthub(4D) takes the properties in a struct bthub_dev
++ * (<netbt/bthub_io.h>) instead of an externalized dictionary.
++ */
++static int
++bthub_pioctl(unsigned long cmd, prop_dictionary_t dict)
++{
++	struct bthub_dev bd;
++	prop_object_t obj;
++	uint16_t v;
++	int fd;
++
++	memset(&bd, 0, sizeof(bd));
++	bd.bd_version = BTHUB_VERSION;
++
++	obj = prop_dictionary_get(dict, BTDEVladdr);
++	if (prop_data_size(obj) != sizeof(bdaddr_t))
++		errx(EXIT_FAILURE, "no %s", BTDEVladdr);
++	bdaddr_copy(&bd.bd_laddr, prop_data_value(obj));
++
++	obj = prop_dictionary_get(dict, BTDEVraddr);
++	if (prop_data_size(obj) != sizeof(bdaddr_t))
++		errx(EXIT_FAILURE, "no %s", BTDEVraddr);
++	bdaddr_copy(&bd.bd_raddr, prop_data_value(obj));
++
++	obj = prop_dictionary_get(dict, BTDEVservice);
++	if (prop_string_value(obj) != NULL)
++		strlcpy(bd.bd_service, prop_string_value(obj),
++		    sizeof(bd.bd_service));
++
++	obj = prop_dictionary_get(dict, BTDEVmode);
++	if (prop_string_equals_string(obj, BTDEVauth))
++		bd.bd_mode = BTHUB_MODE_AUTH;
++	else if (prop_string_equals_string(obj, BTDEVencrypt))
++		bd.bd_mode = BTHUB_MODE_ENCRYPT;
++	else if (prop_string_equals_string(obj, BTDEVsecure))
++		bd.bd_mode = BTHUB_MODE_SECURE;
++
++	if (prop_dictionary_get_uint16(dict, BTDEVvendor, &v)) {
++		bd.bd_vendor = v;
++		if (prop_dictionary_get_uint16(dict, BTDEVproduct, &v))
++			bd.bd_product = v;
++		bd.bd_flags |= BTHUB_F_VENDOR;
++	}
++
++	obj = prop_dictionary_get(dict, BTDEVtype);
++	if (prop_string_equals_string(obj, "bthidev")) {
++		bd.bd_type = BTHUB_TYPE_HID;
++		bd.bd_ctl_psm = (int32_t)prop_number_signed_value(
++		    prop_dictionary_get(dict, BTHIDEVcontrolpsm));
++		bd.bd_int_psm = (int32_t)prop_number_signed_value(
++		    prop_dictionary_get(dict, BTHIDEVinterruptpsm));
++		if (prop_bool_true(prop_dictionary_get(dict, BTHIDEVreconnect)))
++			bd.bd_flags |= BTHUB_F_RECONNECT;
++		obj = prop_dictionary_get(dict, BTHIDEVdescriptor);
++		if (prop_data_size(obj) == 0 ||
++		    prop_data_size(obj) > BTHUB_DESC_MAX)
++			errx(EXIT_FAILURE, "bad %s", BTHIDEVdescriptor);
++		bd.bd_desclen = (uint32_t)prop_data_size(obj);
++		bd.bd_desc = (uint64_t)(uintptr_t)prop_data_value(obj);
++	} else if (prop_string_equals_string(obj, "btsco")) {
++		bd.bd_type = BTHUB_TYPE_SCO;
++		bd.bd_channel = (int32_t)prop_number_signed_value(
++		    prop_dictionary_get(dict, BTSCOchannel));
++		if (prop_bool_true(prop_dictionary_get(dict, BTSCOlisten)))
++			bd.bd_flags |= BTHUB_F_LISTEN;
++	} else {
++		errx(EXIT_FAILURE, "unknown %s", BTDEVtype);
++	}
++
++	fd = open(BTHUB_PATH, O_WRONLY, 0);
++	if (fd < 0)
++		err(EXIT_FAILURE, "%s", BTHUB_PATH);
++
++	if (ioctl(fd, cmd, &bd) == -1)
++		err(EXIT_FAILURE, "%s", BTHUB_PATH);
++
++	close(fd);
++	return EXIT_SUCCESS;
++}
++#endif
+--- a/usr.sbin/btdevctl/print.c
++++ b/usr.sbin/btdevctl/print.c
+@@ -65,8 +65,26 @@
+ #include <dev/bluetooth/btdev.h>
+ #include <dev/bluetooth/bthidev.h>
+ #include <dev/bluetooth/btsco.h>
++#ifdef __sun
++/* <dev/usb/usbhid.h>, <dev/hid/hid.h>: what btdevctl uses of them */
++#define	HUP_GENERIC_DESKTOP	0x0001
++#define	HUG_KEYBOARD		0x0006
++#define	HIO_CONST		0x001
++#define	HIO_VARIABLE		0x002
++#define	HIO_RELATIVE		0x004
++#define	HIO_WRAP		0x008
++#define	HIO_NONLINEAR		0x010
++#define	HIO_NOPREF		0x020
++#define	HIO_NULLSTATE		0x040
++#define	HIO_VOLATILE		0x080
++#define	HIO_BUFBYTES		0x100
++#ifndef ENOATTR
++#define	ENOATTR			ENOENT
++#endif
++#else
+ #include <dev/usb/usb.h>
+ #include <dev/hid/hid.h>
++#endif
+ 
+ #include <prop/proplib.h>
+ 
+@@ -177,7 +195,7 @@
+ 
+ 	hid_init(NULL);
+ 
+-	r = hid_use_report_desc(prop_data_value(desc),
++	r = hid_use_report_desc(__UNCONST(prop_data_value(desc)),
+ 				prop_data_size(desc));
+ 	if (r == NULL)
+ 		return;
+--- a/usr.sbin/btdevctl/sdp.c
++++ b/usr.sbin/btdevctl/sdp.c
+@@ -63,9 +63,28 @@
+ #include <dev/bluetooth/btdev.h>
+ #include <dev/bluetooth/bthidev.h>
+ #include <dev/bluetooth/btsco.h>
++#ifdef __sun
++/* <dev/usb/usbhid.h>, <dev/hid/hid.h>: what btdevctl uses of them */
++#define	HUP_GENERIC_DESKTOP	0x0001
++#define	HUG_KEYBOARD		0x0006
++#define	UDESC_REPORT		0x22
++#define	HIO_CONST		0x001
++#define	HIO_VARIABLE		0x002
++#define	HIO_RELATIVE		0x004
++#define	HIO_WRAP		0x008
++#define	HIO_NONLINEAR		0x010
++#define	HIO_NOPREF		0x020
++#define	HIO_NULLSTATE		0x040
++#define	HIO_VOLATILE		0x080
++#define	HIO_BUFBYTES		0x100
++#ifndef ENOATTR
++#define	ENOATTR			ENOENT
++#endif
++#else
+ #include <dev/usb/usb.h>
+ #include <dev/usb/usbhid.h>
+ #include <dev/hid/hid.h>
++#endif
+ 
+ #include <prop/proplib.h>
+ 
+@@ -253,6 +272,18 @@
+ 	if (vendor == -1 || product == -1)
+ 		return ENOATTR;
+ 
++#ifdef __sun
++	/*
++	 * Apple's Bluetooth keyboards give their Bluetooth SIG company id
++	 * (0x004c) with the product ids of their USB models, as Linux
++	 * hid-apple matches them: hand on the USB vendor id, so usbkbm
++	 * finds its fn layer for them as for the USB keyboards.
++	 */
++	if (source == 0x0001 && vendor == 0x004c) {
++		source = 0x0002;
++		vendor = 0x05ac;
++	}
++#endif
+ 	if (source != 0x0002)	/* "USB Implementers Forum" */
+ 		return ENOATTR;
+ 
+@@ -567,7 +598,7 @@
+ 
+ 	mode = BTDEVauth;	/* default */
+ 
+-	r = hid_use_report_desc(prop_data_value(desc),
++	r = hid_use_report_desc(__UNCONST(prop_data_value(desc)),
+ 				prop_data_size(desc));
+ 	if (r == NULL)
+ 		err(EXIT_FAILURE, "hid_use_report_desc");
+--- a/usr.sbin/bthcid/bthcid.c
++++ b/usr.sbin/bthcid/bthcid.c
+@@ -45,10 +45,33 @@
+ #include <string.h>
+ #include <syslog.h>
+ #include <unistd.h>
++#ifndef __sun
+ #include <util.h>
++#else
++#include <stdio.h>
++
++/* NetBSD libutil's pidfile(NULL): /var/run/<progname>.pid */
++static int
++pidfile(const char *base)
++{
++	char path[MAXPATHLEN];
++	FILE *f;
++
++	(void)snprintf(path, sizeof(path), "/var/run/%s.pid",
++	    base != NULL ? base : getprogname());
++	if ((f = fopen(path, "w")) == NULL)
++		return -1;
++	fprintf(f, "%ld\n", (long)getpid());
++	return fclose(f) == 0 ? 0 : -1;
++}
++#endif
+ 
+ #include "bthcid.h"
+ 
++#ifndef LOG_PERROR
++#define LOG_PERROR	0	/* illumos: syslog only */
++#endif
++
+ static const char	*socket_name = BTHCID_SOCKET_NAME;
+ static int		 detach = 1;
+ 
+@@ -69,7 +92,11 @@
+ 	device = NULL;
+ 	mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP;
+ 
++#ifdef __sun
++	while ((ch = getopt(argc, argv, "d:fm:ns:Sh")) != -1) {
++#else
+ 	while ((ch = getopt(argc, argv, "d:fm:ns:h")) != -1) {
++#endif
+ 		switch (ch) {
+ 		case 'd':
+ 			device = optarg;
+@@ -91,6 +118,12 @@
+ 			socket_name = optarg;
+ 			break;
+ 
++#ifdef __sun
++		case 'S':
++			ssp_mode = 1;
++			break;
++#endif
++
+ 		case 'h':
+ 		default:
+ 			usage();
+@@ -171,7 +204,7 @@
+ {
+ 
+ 	fprintf(stderr,
+-	    "Usage: %s [-fhn] [-c config] [-d device] [-m mode] [-s path]\n"
++	    "Usage: %s [-fhnS] [-c config] [-d device] [-m mode] [-s path]\n"
+ 	    "Where:\n"
+ 	    "\t-c config   specify config filename\n"
+ 	    "\t-d device   specify device address\n"
+@@ -179,6 +212,9 @@
+ 	    "\t-m mode     specify socket permissions\n"
+ 	    "\t-n          do not listen for clients\n"
+ 	    "\t-s path     specify client socket pathname\n"
++#ifdef __sun
++	    "\t-S          Secure Simple Pairing (passkey shown in syslog)\n"
++#endif
+ 	    "\t-h          display this message\n",
+ 	    getprogname());
+ 
+--- a/usr.sbin/bthcid/bthcid.h
++++ b/usr.sbin/bthcid/bthcid.h
+@@ -43,6 +43,9 @@
+ 
+ /* hci.c */
+ int		 init_hci		(const char *);
++#ifdef __sun
++extern int	 ssp_mode;		/* -S: Secure Simple Pairing */
++#endif
+ int		 send_pin_code_reply	(int, struct sockaddr_bt *, bdaddr_t *, uint8_t *);
+ 
+ #endif	/* _BTHCID_H_ */
+--- a/usr.sbin/bthcid/client.c
++++ b/usr.sbin/bthcid/client.c
+@@ -33,6 +33,9 @@
+ __RCSID("$NetBSD: client.c,v 1.6 2024/09/07 13:57:25 mlelstv Exp $");
+ 
+ #include <sys/ioctl.h>
++#ifdef __sun
++#include <sys/filio.h>
++#endif
+ #include <sys/queue.h>
+ #include <sys/time.h>
+ #include <sys/stat.h>
+@@ -103,7 +106,9 @@
+ 		return -1;
+ 
+ 	memset(&un, 0, sizeof(un));
++#ifndef __sun
+ 	un.sun_len = sizeof(un);
++#endif
+ 	un.sun_family = AF_LOCAL;
+ 	strlcpy(un.sun_path, name, sizeof(un.sun_path));
+ 	if (bind(ctl, (struct sockaddr *)&un, sizeof(un)) < 0) {
+--- a/usr.sbin/bthcid/config.c
++++ b/usr.sbin/bthcid/config.c
+@@ -181,7 +181,12 @@
+ 
+ 	prop_object_release(cfg);
+ 
++#ifdef O_EXLOCK
+ 	fd = open(new_key_file, O_WRONLY|O_TRUNC|O_CREAT|O_EXLOCK, 0600);
++#else
++	/* one bthcid writes the file, and rename() replaces it whole */
++	fd = open(new_key_file, O_WRONLY|O_TRUNC|O_CREAT, 0600);
++#endif
+ 	if (fd < 0) {
+ 		syslog(LOG_ERR, "Cannot open new keyfile %s: %m", key_file);
+ 		free(xml);
+--- a/usr.sbin/bthcid/hci.c
++++ b/usr.sbin/bthcid/hci.c
+@@ -87,6 +87,30 @@
+ 
+ static char dev_name[HCI_DEVNAME_SIZE];
+ 
++#ifdef __sun
++/*
++ * Secure Simple Pairing (-S).  NetBSD's kernel and bthcid only know
++ * legacy pairing with a PIN: the controller keeps SSP off after a reset.
++ * With -S bthcid switches it on and answers the SSP events itself:
++ * we are DisplayYesNo, so a keyboard (KeyboardOnly) gets Passkey Entry:
++ * the passkey goes to syslog (daemon.notice) and to BTHCID_PASSKEY_FILE,
++ * the user types it on the device followed by Enter.  Numeric
++ * comparison and Just Works are confirmed without asking.
++ */
++int ssp_mode;
++
++#define BTHCID_PASSKEY_FILE	"/var/run/bthcid.passkey"
++/* the Bluetooth spec's opcode; NetBSD's <netbt/hci.h> has 0x042a */
++#define BTHCID_IO_CAPABILITY_REP	0x042b
++#define BTHCID_IO_DISPLAY_YESNO		0x01
++#define BTHCID_AUTH_MITM_GENERAL_BOND	0x05
++
++static int send_hci_cmd
++		(int, struct sockaddr_bt *, uint16_t, size_t, void *);
++static int init_ssp(int, const char *);
++static void process_ssp_event(int, struct sockaddr_bt *, hci_event_hdr_t *);
++#endif
++
+ /* Initialise HCI Events */
+ int
+ init_hci(const char *device)
+@@ -103,10 +127,27 @@
+ 	bt_devfilter_evt_set(&filter, HCI_EVENT_PIN_CODE_REQ);
+ 	bt_devfilter_evt_set(&filter, HCI_EVENT_LINK_KEY_REQ);
+ 	bt_devfilter_evt_set(&filter, HCI_EVENT_LINK_KEY_NOTIFICATION);
++#ifdef __sun
++	if (ssp_mode) {
++		bt_devfilter_evt_set(&filter, HCI_EVENT_IO_CAPABILITY_REQ);
++		bt_devfilter_evt_set(&filter, HCI_EVENT_IO_CAPABILITY_RSP);
++		bt_devfilter_evt_set(&filter, HCI_EVENT_USER_CONFIRM_REQ);
++		bt_devfilter_evt_set(&filter, HCI_EVENT_USER_PASSKEY_REQ);
++		bt_devfilter_evt_set(&filter, HCI_EVENT_SIMPLE_PAIRING_COMPL);
++		bt_devfilter_evt_set(&filter,
++		    HCI_EVENT_USER_PASSKEY_NOTIFICATION);
++	}
++#endif
+ 	if (bt_devfilter(hci, &filter, NULL) < 0) {
+ 		close(hci);
+ 		return -1;
+ 	}
++#ifdef __sun
++	if (ssp_mode && init_ssp(hci, device) < 0) {
++		close(hci);
++		return -1;
++	}
++#endif
+ 
+ 	event_set(&hci_ev, hci, EV_READ | EV_PERSIST, process_hci, NULL);
+ 	if (event_add(&hci_ev, NULL) < 0) {
+@@ -162,6 +203,12 @@
+ 		break;
+ 
+ 	default:
++#ifdef __sun
++		if (ssp_mode) {
++			process_ssp_event(sock, &addr, event);
++			break;
++		}
++#endif
+ 		syslog(LOG_ERR, "Received unexpected HCI event, "
+ 				"event=%#x", event->event);
+ 		break;
+@@ -170,6 +217,110 @@
+ 	return;
+ }
+ 
++#ifdef __sun
++/* switch SSP on: all events (but LE) unmasked, Simple Pairing Mode 1 */
++static int
++init_ssp(int hci, const char *device)
++{
++	struct sockaddr_bt sa;
++	uint8_t mask[8] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f };
++	uint8_t on = 1;
++	socklen_t len = sizeof(sa);
++
++	memset(&sa, 0, sizeof(sa));
++	if (getsockname(hci, (struct sockaddr *)&sa, &len) < 0)
++		return -1;
++	if (bdaddr_any(&sa.bt_bdaddr) && device != NULL &&
++	    !bt_devaddr(device, &sa.bt_bdaddr))
++		return -1;
++	sa.bt_len = sizeof(sa);
++	sa.bt_family = AF_BLUETOOTH;
++
++	if (send_hci_cmd(hci, &sa, HCI_CMD_SET_EVENT_MASK,
++	    sizeof(mask), mask) < 0 ||
++	    send_hci_cmd(hci, &sa, HCI_CMD_WRITE_SIMPLE_PAIRING_MODE,
++	    sizeof(on), &on) < 0) {
++		syslog(LOG_ERR, "Could not switch Simple Pairing on: %m");
++		return -1;
++	}
++	syslog(LOG_NOTICE, "Secure Simple Pairing on (%s)",
++	    device != NULL ? device : "all units");
++	return 0;
++}
++
++static void
++process_ssp_event(int sock, struct sockaddr_bt *addr, hci_event_hdr_t *event)
++{
++	bdaddr_t *bdaddr = (bdaddr_t *)(event + 1);
++	uint8_t *p = (uint8_t *)(event + 1);
++	uint8_t cp[9];
++	uint32_t passkey;
++	FILE *f;
++
++	switch (event->event) {
++	case HCI_EVENT_IO_CAPABILITY_REQ:
++		/* bdaddr, IO capability, OOB data present, auth requirements */
++		bdaddr_copy((bdaddr_t *)cp, bdaddr);
++		cp[6] = BTHCID_IO_DISPLAY_YESNO;
++		cp[7] = 0;
++		cp[8] = BTHCID_AUTH_MITM_GENERAL_BOND;
++		syslog(LOG_NOTICE, "IO_Capability_Request from %s: "
++		    "DisplayYesNo, MITM, general bonding",
++		    bt_ntoa(bdaddr, NULL));
++		if (send_hci_cmd(sock, addr, BTHCID_IO_CAPABILITY_REP, 9,
++		    cp) < 0)
++			syslog(LOG_ERR, "IO_Capability_Reply: %m");
++		break;
++
++	case HCI_EVENT_IO_CAPABILITY_RSP:
++		syslog(LOG_NOTICE, "IO_Capability_Response from %s: "
++		    "io %u oob %u auth %#x", bt_ntoa(bdaddr, NULL),
++		    p[6], p[7], p[8]);
++		break;
++
++	case HCI_EVENT_USER_CONFIRM_REQ:
++		passkey = le32dec(p + 6);
++		syslog(LOG_NOTICE, "User_Confirmation_Request from %s: "
++		    "%06u, confirmed", bt_ntoa(bdaddr, NULL), passkey);
++		if (send_hci_cmd(sock, addr, HCI_CMD_USER_CONFIRM_REP,
++		    sizeof(bdaddr_t), bdaddr) < 0)
++			syslog(LOG_ERR, "User_Confirmation_Reply: %m");
++		break;
++
++	case HCI_EVENT_USER_PASSKEY_REQ:
++		/* we have no keyboard of our own to type a passkey with */
++		syslog(LOG_NOTICE, "User_Passkey_Request from %s: refused",
++		    bt_ntoa(bdaddr, NULL));
++		if (send_hci_cmd(sock, addr, HCI_CMD_USER_PASSKEY_NEG_REP,
++		    sizeof(bdaddr_t), bdaddr) < 0)
++			syslog(LOG_ERR, "User_Passkey_Negative_Reply: %m");
++		break;
++
++	case HCI_EVENT_USER_PASSKEY_NOTIFICATION:
++		passkey = le32dec(p + 6);
++		syslog(LOG_NOTICE, "PASSKEY for %s: type %06u and Enter on "
++		    "the device", bt_ntoa(bdaddr, NULL), passkey);
++		if ((f = fopen(BTHCID_PASSKEY_FILE, "w")) != NULL) {
++			fprintf(f, "%s %06u\n", bt_ntoa(bdaddr, NULL),
++			    passkey);
++			fclose(f);
++		}
++		break;
++
++	case HCI_EVENT_SIMPLE_PAIRING_COMPL:
++		syslog(LOG_NOTICE, "Simple_Pairing_Complete with %s: "
++		    "status %#x", bt_ntoa((bdaddr_t *)(p + 1), NULL), p[0]);
++		(void)unlink(BTHCID_PASSKEY_FILE);
++		break;
++
++	default:
++		syslog(LOG_ERR, "Received unexpected HCI event, "
++				"event=%#x", event->event);
++		break;
++	}
++}
++#endif
++
+ /* Process PIN_Code_Request event */
+ static int
+ process_pin_code_request_event(int sock, struct sockaddr_bt *addr,

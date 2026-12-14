@@ -1,0 +1,90 @@
+<?xml version="1.0"?>
+<!DOCTYPE service_bundle SYSTEM "/usr/share/lib/xml/dtd/service_bundle.dtd.1">
+<!--
+ This file and its contents are supplied under the terms of the
+ Common Development and Distribution License ("CDDL"), version 1.0.
+ You may only use this file in accordance with the terms of version
+ 1.0 of the CDDL.
+
+ A full copy of the text of the CDDL should have accompanied this
+ source.  A copy of the CDDL is also available via the Internet at
+ http://www.illumos.org/license/CDDL.
+
+ Copyright 2026 isoriano1968
+-->
+
+<service_bundle type="manifest" name="system/bluetooth">
+
+<service name="system/bluetooth" type="service" version="1">
+
+	<create_default_instance enabled="true" />
+	<single_instance />
+
+	<!-- /var/db, /var/run -->
+	<dependency name="filesystem" grouping="require_all"
+	    restart_on="none" type="service">
+		<service_fmri value="svc:/system/filesystem/local" />
+	</dependency>
+
+	<!-- the serial lines and /devices -->
+	<dependency name="devices" grouping="require_all"
+	    restart_on="none" type="service">
+		<service_fmri value="svc:/milestone/devices" />
+	</dependency>
+
+	<!-- the Bluetooth sockets: soconfig of /etc/sock2path.d -->
+	<dependency name="device-local" grouping="require_all"
+	    restart_on="none" type="service">
+		<service_fmri value="svc:/system/device/local" />
+	</dependency>
+
+	<exec_method type="method" name="start"
+	    exec="/lib/svc/method/svc-bluetooth start" timeout_seconds="90" />
+
+	<exec_method type="method" name="refresh"
+	    exec="/lib/svc/method/svc-bluetooth refresh" timeout_seconds="60" />
+
+	<exec_method type="method" name="stop"
+	    exec="/lib/svc/method/svc-bluetooth stop %{restarter/contract}"
+	    timeout_seconds="60" />
+
+	<property_group name="startd" type="framework">
+		<!-- a core dump of bthcid is no reason to restart the unit -->
+		<propval name="ignore_error" type="astring" value="core" />
+	</property_group>
+
+	<!--
+	 The controller.  Empty device: the first serial line that is a known
+	 Bluetooth UART (see the method).  Else btattach(8) is run as
+	 btattach <flags> -i <init_speed> <type> <device> <speed>.
+	-->
+	<property_group name="config" type="application">
+		<propval name="device" type="astring" value="" />
+		<propval name="type" type="astring" value="" />
+		<propval name="speed" type="astring" value="" />
+		<propval name="init_speed" type="astring" value="" />
+		<propval name="flags" type="astring" value="" />
+		<propval name="ssp" type="boolean" value="true" />
+	</property_group>
+
+	<stability value="Unstable" />
+
+	<template>
+		<common_name>
+			<loctext xml:lang="C">Bluetooth</loctext>
+		</common_name>
+		<description>
+			<loctext xml:lang="C">The Bluetooth controller as an HCI unit (btattach), link keys and PINs (bthcid), and the paired devices attached (btdevctl)</loctext>
+		</description>
+		<documentation>
+			<manpage title="btattach" section="8"
+			    manpath="/usr/share/man" />
+			<manpage title="bthcid" section="8"
+			    manpath="/usr/share/man" />
+			<manpage title="btdevctl" section="8"
+			    manpath="/usr/share/man" />
+		</documentation>
+	</template>
+</service>
+
+</service_bundle>

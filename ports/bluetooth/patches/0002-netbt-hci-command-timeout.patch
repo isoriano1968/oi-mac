@@ -1,0 +1,127 @@
+netbt: a command timeout, as Linux' HCI_CMD_TIMEOUT.  The unit gives a
+command credit back when a Command Complete or Command Status arrives;
+one lost event (a UART receive overrun) stalled the unit for good: every
+later command waited in hci_cmdwait.  Now a command not answered in
+hci_cmd_expiry (2) seconds logs "command timeout", the credit comes
+back and the next waiting command goes out.  hci_disable() halts the
+timer once the unit is not running (callout_halt waits for a queued
+handler, which then does nothing).
+
+--- a/sys/netbt/hci.h
++++ b/sys/netbt/hci.h
+@@ -2432,6 +2432,7 @@
+ /* sysctl variables */
+ extern int hci_memo_expiry;
+ extern int hci_acl_expiry;
++extern int hci_cmd_expiry;
+ extern int hci_sendspace, hci_recvspace;
+ extern int hci_eventq_max, hci_aclrxq_max, hci_scorxq_max;
+ 
+@@ -2542,6 +2543,7 @@
+ 	uint16_t	 hci_num_acl_pkts;	/* free ACL packet buffers */
+ 	uint16_t	 hci_max_acl_pkts;	/* max ACL packet buffers */
+ 	uint8_t		 hci_num_cmd_pkts;	/* free CMD packet buffers */
++	callout_t	 hci_cmdtimer;		/* command answer timeout */
+ 	uint8_t		 hci_max_sco_size;	/* SCO payload mtu */
+ 	uint16_t	 hci_num_sco_pkts;	/* free SCO packet buffers */
+ 	uint16_t	 hci_max_sco_pkts;	/* max SCO packet buffers */
+@@ -2614,6 +2616,7 @@
+ struct hci_unit *hci_attach_pcb(const struct hci_if *, device_t, uint16_t);
+ void hci_detach_pcb(struct hci_unit *);
+ int hci_enable(struct hci_unit *);
++void hci_cmd_timeout(void *);
+ void hci_disable(struct hci_unit *);
+ struct hci_unit *hci_unit_lookup(const bdaddr_t *);
+ int hci_send_cmd(struct hci_unit *, uint16_t, void *, uint8_t);
+--- a/sys/netbt/hci_unit.c
++++ b/sys/netbt/hci_unit.c
+@@ -60,6 +60,13 @@
+ int hci_scorxq_max = 50;
+ 
+ /*
++ * Seconds a controller has to answer a command (Command Complete or
++ * Command Status) before the command credit comes back anyway, as in
++ * Linux (HCI_CMD_TIMEOUT); without it one lost event stalls the unit.
++ */
++int hci_cmd_expiry = 2;
++
++/*
+  * This is the default minimum command set supported by older
+  * devices. Anything conforming to 1.2 spec or later will get
+  * updated during init.
+@@ -109,6 +116,9 @@
+ 	MBUFQ_INIT(&unit->hci_cmdwait);
+ 	MBUFQ_INIT(&unit->hci_scodone);
+ 
++	callout_init(&unit->hci_cmdtimer, 0);
++	callout_setfunc(&unit->hci_cmdtimer, hci_cmd_timeout, unit);
++
+ 	TAILQ_INIT(&unit->hci_links);
+ 	LIST_INIT(&unit->hci_memos);
+ 
+@@ -129,6 +139,7 @@
+ 	SIMPLEQ_REMOVE(&hci_unit_list, unit, hci_unit, hci_next);
+ 	mutex_exit(bt_lock);
+ 
++	callout_destroy(&unit->hci_cmdtimer);
+ 	cv_destroy(&unit->hci_init);
+ 	mutex_destroy(&unit->hci_devlock);
+ 	free(unit, M_BLUETOOTH);
+@@ -234,6 +245,9 @@
+ 	(*unit->hci_if->disable)(unit->hci_dev);
+ 	unit->hci_flags &= ~BTF_RUNNING;
+ 
++	/* the timeout does nothing now that the unit is not running */
++	callout_halt(&unit->hci_cmdtimer, bt_lock);
++
+ 	/*
+ 	 * close down any links, take care to close SCO first since
+ 	 * they may depend on ACL links.
+@@ -289,6 +303,7 @@
+ {
+ 	struct mbuf *m;
+ 
++	callout_stop(&unit->hci_cmdtimer);
+ 	unit->hci_num_cmd_pkts = num;
+ 
+ 	while (unit->hci_num_cmd_pkts > 0 && MBUFQ_FIRST(&unit->hci_cmdwait)) {
+@@ -298,6 +313,29 @@
+ }
+ 
+ /*
++ * A command got no answer in hci_cmd_expiry seconds: take the credit
++ * back and send what waits, as Linux does.
++ */
++void
++hci_cmd_timeout(void *arg)
++{
++	struct hci_unit *unit = arg;
++
++	mutex_enter(bt_lock);
++	callout_ack(&unit->hci_cmdtimer);
++
++	if (callout_pending(&unit->hci_cmdtimer)
++	    || (unit->hci_flags & BTF_RUNNING) == 0
++	    || unit->hci_num_cmd_pkts > 0)
++		goto out;
++
++	aprint_error_dev(unit->hci_dev, "command timeout\n");
++	hci_num_cmds(unit, 1);
++out:
++	mutex_exit(bt_lock);
++}
++
++/*
+  * construct and queue a HCI command packet
+  */
+ int
+@@ -522,6 +560,9 @@
+ 
+ 	unit->hci_num_cmd_pkts--;
+ 
++	if (hci_cmd_expiry > 0)
++		callout_schedule(&unit->hci_cmdtimer, hci_cmd_expiry * hz);
++
+ 	/*
+ 	 * If context is set, this was from a HCI raw socket
+ 	 * and a record needs to be dropped from the sockbuf.

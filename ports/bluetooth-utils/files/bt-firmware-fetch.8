@@ -1,0 +1,93 @@
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" http://www.illumos.org/license/CDDL.
+.\"
+.\" Copyright 2026 isoriano1968
+.\"
+.Dd December 13, 2026
+.Dt BT-FIRMWARE-FETCH 8
+.Os
+.Sh NAME
+.Nm bt-firmware-fetch
+.Nd install a Broadcom Bluetooth patch RAM file from a copy you own
+.Sh SYNOPSIS
+.Nm
+.Op Fl n
+.Op Fl c Ar chip
+.Op Fl f Ar file
+.Ar source ...
+.Sh DESCRIPTION
+Broadcom Bluetooth controllers run from ROM and accept a patch RAM file
+.Pq Pa .hcd
+at start, which
+.Xr btattach 8
+sends when it finds one.
+These files belong to Broadcom and the computer makers and are not
+distributed with the system.
+.Nm
+installs one from a copy the user owns: a mounted macOS volume of the
+same Mac, a tar archive made on macOS, a Linux firmware directory, or
+any other directory.
+.Pp
+The chip name is the first word of the controller's local name, as
+.Xr btconfig 8
+.Fl v
+shows it (for example
+.Sy BCM4364B3
+or
+.Sy BCM20703A2 ) ;
+by default that of the HCI unit that is up.
+Each
+.Ar source ,
+a directory or a tar archive, is searched for files whose name contains
+the chip name and that are valid HCD files: Broadcom Write_RAM commands,
+then one Launch_RAM.
+A single candidate is installed as
+.Pa /usr/lib/bluetooth/firmware/bcm43xx/ Ns Ar chip Ns Pa .hcd ;
+the controller loads it when
+.Sy svc:/system/bluetooth
+restarts.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl c Ar chip
+The chip name, instead of the one of the running unit.
+.It Fl f Ar file
+The candidate to install when there are several.
+.It Fl n
+Show the candidates and what would be installed; install nothing.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /usr/lib/bluetooth/firmware/bcm43xx
+Patch RAM files, looked up by
+.Xr btattach 8
+as
+.Ar chip Ns Pa .hcd ,
+then as the whole local name.
+.El
+.Sh EXAMPLES
+On macOS, an archive of its firmware directories:
+.Bd -literal -offset indent
+tar -cf bt-firmware.tar /usr/share/firmware \e
+    /System/Library/Extensions/IOBluetoothFamily.kext
+.Ed
+.Pp
+Then, on illumos:
+.Bd -literal -offset indent
+bt-firmware-fetch -n bt-firmware.tar
+bt-firmware-fetch bt-firmware.tar
+svcadm restart system/bluetooth
+.Ed
+.Sh EXIT STATUS
+0 when a file was installed (or, with
+.Fl n ,
+found), 1 on errors, 2 on usage errors.
+.Sh SEE ALSO
+.Xr btattach 8 ,
+.Xr btconfig 8
