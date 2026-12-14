@@ -22,7 +22,7 @@
 
 depend type=require fmri=pkg:/system/boot/loader pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/SUNWcs pkg.linted.pkglint.action005=true
-depend type=require fmri=pkg:/system/oi-apple-live pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/oi-apple-live@1.0-2026.0.0.3 pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/system/apple/oi-apple-updater pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/system/apple/macbookpro-2017 pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/system/apple/hidpi pkg.linted.pkglint.action005=true
@@ -53,12 +53,10 @@ depend type=require fmri=pkg:/system/hal/storage-fuse pkg.linted.pkglint.action0
 depend type=require fmri=pkg:/system/hal/probe-storage-gpt pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/library/desktop/gnome-video-effects pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/system/library/accountsservice pkg.linted.pkglint.action005=true
-depend type=require fmri=pkg:/desktop/gnome/apple-media-keys pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/system/file-system/fstyp-ntfs pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/system/hal/removable-media-policy pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/desktop/preference/mac-input pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/library/desktop/gsound pkg.linted.pkglint.action005=true
-depend type=require fmri=pkg:/system/applesmc-fancurve pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/editor/vscodium pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/library/audio/gstreamer pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/library/audio/gstreamer/plugin/good pkg.linted.pkglint.action005=true
@@ -77,6 +75,7 @@ depend type=require fmri=pkg:/library/duktape pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/library/desktop/geoclue pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/x11/library/spirv-tools pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/system/file-system/ntfsprogs pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/file-system/ntfs-automount@1.0-2026.0.0.2 pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/system/firmware/amdgpu-polaris pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/system/firmware/urtwn pkg.linted.pkglint.action005=true
 depend type=require fmri=pkg:/x11/server/xephyr pkg.linted.pkglint.action005=true

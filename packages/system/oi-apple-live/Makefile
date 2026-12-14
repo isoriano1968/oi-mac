@@ -30,7 +30,8 @@ COMPONENT_NAME=		oi-apple-live
 COMPONENT_VERSION=	1.0
 # 1: rebuilt without the real name in the delivered files
 # 2: live /var/pkg on a tmpfs (pkg refresh filled the live root)
-COMPONENT_REVISION=	2
+# 3: the console mouse's horizontal wheel as buttons 6 and 7 (WAxisMapping)
+COMPONENT_REVISION=	3
 COMPONENT_SUMMARY=	OI-Apple live media setup and first-boot fixes
 COMPONENT_PROJECT_URL=	https://www.openindiana.org/
 COMPONENT_FMRI=		system/oi-apple-live

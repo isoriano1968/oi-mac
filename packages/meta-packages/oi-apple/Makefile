@@ -27,6 +27,12 @@ include ../../../make-rules/shared-macros.mk
 
 COMPONENT_NAME =	oi-apple
 COMPONENT_VERSION =	1.0
+# Revision 1: group/apple/smc no longer requires system/applesmc-fancurve
+# (fans stay on SMC automatic; the curve is opt-in).  Only group/apple/smc
+# was republished at this revision; the other packages are unchanged.
+# Revision 2: group/apple/desktop no longer requires apple-media-keys (fn
+# layer in usbkbm, Touch Bar media keys on MacBooks)
+COMPONENT_REVISION =	2
 COMPONENT_SUMMARY =	OpenIndiana on Intel Macs: the OI-Apple package set
 COMPONENT_CLASSIFICATION = Meta Packages/Group Packages
 COMPONENT_FMRI =	metapackages/oi-apple

@@ -16,9 +16,8 @@
 
 set name=pkg.fmri value=pkg:/group/apple/smc@$(IPS_COMPONENT_VERSION),$(BUILD_VERSION)
 set name=pkg.summary value="OI-Apple: Apple SMC (sensors, fans)"
-set name=pkg.description value="applesmc with smcstat, and the fan curve service."
+set name=pkg.description value="applesmc with smcstat and smcfan; the fans stay on the SMC automatic control (applesmc-fancurve is opt-in)."
 set name=info.classification value="org.opensolaris.category.2008:$(COMPONENT_CLASSIFICATION)"
 set name=info.upstream-url value=$(COMPONENT_PROJECT_URL)
 set name=org.opensolaris.consolidation value=$(CONSOLIDATION)
 depend type=require fmri=pkg:/driver/sensor/applesmc
-depend type=require fmri=pkg:/system/applesmc-fancurve

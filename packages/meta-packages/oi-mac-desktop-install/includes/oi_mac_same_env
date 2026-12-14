@@ -1,0 +1,156 @@
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright 2026 isoriano1968
+#
+
+# The same environment on every OI machine (user 2026-12-13): the union
+# of the package sets of the MacBook Pro 16,1 and 14,3 (2026-12-13), as
+# the packages of that union neither this group's other includes nor
+# their dependencies bring in already.  Hardware drivers and firmware
+# are in it too: each binds only by its PCI/USB alias and stays silent
+# where its hardware is absent (appletb-dock exits at once without a
+# Touch Bar, appletp's Xorg snippet only with /dev/appletp/mouse).
+# Bluetooth (driver/library/system bluetooth) is left out for now
+# (2026-12-13): bthid pages paired devices out of range every 15 s, and
+# on the MacBook Pro 16,1's BCM4364 combo chip that starves Wi-Fi; it
+# comes back with the revision that backs off.
+# x11/server/xorg/config/amdgpu-kms from revision 1 on: its Device section
+# is linked at boot only while /dev/dri/card0 exists.  Left out: entire
+# (an incorporation, the machine's own choice).
+# Names oi-local delivers (hipster has none, or only obsolete ones)
+# carry pkg.linted (action005), as in oi_mac_gnome.
+
+depend type=require fmri=pkg:/archiver/innoextract pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/audio/lame/32
+depend type=require fmri=pkg:/audio/pt2-clone
+depend type=require fmri=pkg:/benchmark/x11perf
+depend type=require fmri=pkg:/communication/im/pidgin
+depend type=require fmri=pkg:/desktop/amix-installer pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/desktop/appletb-dock pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/desktop/archive-manager/engrampa
+depend type=require fmri=pkg:/desktop/archive-manager/file-roller
+depend type=require fmri=pkg:/desktop/bhyve-viewer@0.1.3-2026.0.0.0 pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/desktop/cd-ripping/sound-juicer
+depend type=require fmri=pkg:/desktop/emulators/vice pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/desktop/pdf-viewer/atril
+depend type=require fmri=pkg:/desktop/pdf-viewer/evince
+depend type=require fmri=pkg:/desktop/remote-desktop/tigervnc
+depend type=require fmri=pkg:/desktop/xdg/menu-editor/mozo
+depend type=require fmri=pkg:/developer/build/autoconf
+depend type=require fmri=pkg:/developer/build/automake
+depend type=require fmri=pkg:/developer/build/cmake
+depend type=require fmri=pkg:/developer/build/gnu-make
+depend type=require fmri=pkg:/developer/build/libtool
+depend type=require fmri=pkg:/developer/build/meson
+depend type=require fmri=pkg:/developer/build/ninja
+depend type=require fmri=pkg:/developer/build/pkg-config
+depend type=require fmri=pkg:/developer/debug/mdb/module/module-fibre-channel
+depend type=require fmri=pkg:/developer/debug/mdb/module/module-qlc
+depend type=require fmri=pkg:/developer/electron-43 pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/developer/gcc-14
+depend type=require fmri=pkg:/developer/gperf
+depend type=require fmri=pkg:/developer/idevicerestore pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/developer/lexer/flex
+depend type=require fmri=pkg:/developer/parser/bison
+depend type=require fmri=pkg:/developer/versioning/git
+depend type=require fmri=pkg:/developer/xa65 pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/driver/audio/appleaudio pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/driver/input/appletp pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/driver/network/bwfm pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/driver/xvm/pv
+depend type=require fmri=pkg:/editor/pluma
+depend type=require fmri=pkg:/emulators/fs-uae-launcher
+depend type=require fmri=pkg:/emulators/previous pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/0ad pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/aisleriot pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/five-or-more pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/four-in-a-row pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/gnome-2048 pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/gnome-chess pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/gnome-klotski pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/gnome-mahjongg pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/gnome-mines pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/gnome-nibbles pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/gnome-robots pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/gnome-sudoku pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/gnome-tetravex pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/hitori pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/iagno pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/ioquake3
+depend type=require fmri=pkg:/games/iortcw
+depend type=require fmri=pkg:/games/lightsoff pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/openttd
+depend type=require fmri=pkg:/games/swell-foop pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/games/tali pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/gnome/gnome-shell/extensions pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/image/dcraw
+depend type=require fmri=pkg:/image/graphviz/graphviz-guile
+depend type=require fmri=pkg:/image/graphviz/graphviz-perl-542
+depend type=require fmri=pkg:/image/graphviz/graphviz-tcl
+depend type=require fmri=pkg:/image/scanner/xsane/sane-backends
+depend type=require fmri=pkg:/image/viewer/eom
+depend type=require fmri=pkg:/library/audio/gstreamer/plugin/bad@1.28.9-2026.0.0.2 \
+    pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/library/audio/gstreamer/plugin/libav@1.28.9-2026.0.0.2 \
+    pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/library/audio/gstreamer/plugin/ugly
+depend type=require fmri=pkg:/library/desktop/gtk-vnc
+depend type=require fmri=pkg:/library/desktop/gweather-locations
+depend type=require fmri=pkg:/library/desktop/libglade
+depend type=require fmri=pkg:/library/desktop/xdg/xdg-desktop-portal-gnome pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/library/popt
+depend type=require fmri=pkg:/library/python/cython-39
+depend type=require fmri=pkg:/library/video/frei0r-plugins pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/library/video/libdvdcss
+depend type=require fmri=pkg:/library/video/x265-41
+depend type=require fmri=pkg:/mail/thunderbird
+depend type=require fmri=pkg:/media/handbrake pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/media/handbrake/cli pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/media/moviecat pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/media/vlc@3.0.23-2026.0.0.9 pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/metapackages/amix-cross-dev-desktop pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/network/ssh-askpass/zenity
+depend type=require fmri=pkg:/runtime/java/openjdk21
+depend type=require fmri=pkg:/service/network/dnsmasq
+depend type=require fmri=pkg:/shell/expect
+depend type=require fmri=pkg:/system/bhyve/tests
+depend type=require fmri=pkg:/system/display-manager/desktop-startup
+depend type=require fmri=pkg:/system/file-system/fstyp-apfs pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/firmware/amdgpu-navi14 pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/firmware/bwfm-43602 pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/hal/removable-gpt pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/header/header-usb
+depend type=require fmri=pkg:/system/library/g++-7-runtime
+depend type=require fmri=pkg:/system/library/python/zfs-39
+depend type=require fmri=pkg:/system/network/avahi/gui
+depend type=require fmri=pkg:/system/site/oi-mac-wifi-de@1.0-2026.0.0.0 pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/usbmuxd pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/vt-hotkeys pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/zones/brand/bhyve@0.5.11-2026.0.0.5641.1 \
+    pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/system/zones/brand/ipkg
+depend type=require fmri=pkg:/x11/server/xorg/config/amdgpu-kms@1.0-2026.0.0.1 pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/sysutils/e2fsprogs
+depend type=require fmri=pkg:/video/ffmpeg@9.0.2-2026.0.0.0
+depend type=require fmri=pkg:/web/browser/firefox
+depend type=require fmri=pkg:/x11/demo
+depend type=require fmri=pkg:/x11/demo/kmscube pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/x11/demo/mesa-demos
+depend type=require fmri=pkg:/x11/demo/vkmark pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/x11/demo/vulkan-examples pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/x11/demo/vulkan-tools pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/x11/library/glslang
+depend type=require fmri=pkg:/x11/library/virglrenderer pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/x11/library/vulkan-headers pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/x11/library/vulkan-utility-libraries pkg.linted.pkglint.action005=true
+depend type=require fmri=pkg:/x11/library/vulkan-validation-layers pkg.linted.pkglint.action005=true
