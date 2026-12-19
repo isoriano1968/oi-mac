@@ -133,4 +133,13 @@ extern int bwfm_rate_log;
 extern int bwfm_pm2_sleep_ret;
 extern int bwfm_btc_mode;
 """)
+# join scan dwell times of Linux brcmfmac (cfg80211.c)
+e.rep("""#define BWFM_DEFAULT_SCAN_PASSIVE_TIME	120
+""", """#define BWFM_DEFAULT_SCAN_PASSIVE_TIME	120
+/* join scan on the BSS's channel, as Linux brcmf_cfg80211_connect */
+#define BWFM_JOIN_ACTIVE_DWELL_MS	320
+#define BWFM_JOIN_PASSIVE_DWELL_MS	400
+#define BWFM_JOIN_PROBE_INTERVAL_MS	20
+""")
+
 e.save()

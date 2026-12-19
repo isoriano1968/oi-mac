@@ -438,27 +438,58 @@ bwfm_connect(struct bwfm_softc *sc)
 		ssidlen = in->in_esslen;
 	}
 	if (ssidlen > 0 && ssidlen <= BWFM_MAX_SSID_LEN) {
-		params = malloc(sizeof(*params), M_TEMP, M_WAITOK | M_ZERO);
+		struct bwfm_join_params *join;
+		size_t len, jlen;
+		uint16_t cs = 0;
+
+		/*
+		 * As Linux brcmf_cfg80211_connect: when the BSS's channel is
+		 * known, the firmware's join scan covers only that chanspec,
+		 * with long dwell times; without it the firmware sweeps every
+		 * channel with its short default dwell, which takes many
+		 * seconds and misses 5 GHz BSSs.
+		 */
+		if (in->in_chan != NULL && in->in_chan != IEEE80211_CHAN_ANYC)
+			cs = bwfm_chan2spec(sc, in->in_chan);
+		len = sizeof(*params) + (cs != 0 ? sizeof(uint16_t) : 0);
+		params = malloc(len, M_TEMP, M_WAITOK | M_ZERO);
 		memcpy(params->ssid.ssid, ssid, ssidlen);
 		params->ssid.len = htole32(ssidlen);
 		memcpy(params->assoc.bssid, in->in_bssid,
 		    sizeof(params->assoc.bssid));
 		params->scan.scan_type = -1;
-		params->scan.nprobes = htole32(-1);
-		params->scan.active_time = htole32(-1);
-		params->scan.passive_time = htole32(-1);
 		params->scan.home_time = htole32(-1);
-		if (bwfm_fwvar_var_set_data(sc, "join", params, sizeof(*params))) {
-			struct bwfm_join_params join;
-			memset(&join, 0, sizeof(join));
-			memcpy(join.ssid.ssid, ssid, ssidlen);
-			join.ssid.len = htole32(ssidlen);
-			memcpy(join.assoc.bssid, in->in_bssid,
-			    sizeof(join.assoc.bssid));
-			bwfm_fwvar_cmd_set_data(sc, BWFM_C_SET_SSID, &join,
-			    sizeof(join));
+		if (cs != 0) {
+			params->assoc.chanspec_num = htole32(1);
+			params->assoc.chanspec_list[0] = htole16(cs);
+			params->scan.active_time =
+			    htole32(BWFM_JOIN_ACTIVE_DWELL_MS);
+			params->scan.passive_time =
+			    htole32(BWFM_JOIN_PASSIVE_DWELL_MS);
+			params->scan.nprobes = htole32(
+			    BWFM_JOIN_ACTIVE_DWELL_MS / BWFM_JOIN_PROBE_INTERVAL_MS);
+		} else {
+			params->scan.nprobes = htole32(-1);
+			params->scan.active_time = htole32(-1);
+			params->scan.passive_time = htole32(-1);
 		}
-		free(params, M_TEMP, sizeof(*params));
+		if (bwfm_fwvar_var_set_data(sc, "join", params, len)) {
+			/* no "join" iovar: SET_SSID, as Linux's fallback */
+			jlen = sizeof(*join) + (cs != 0 ? sizeof(uint16_t) : 0);
+			join = malloc(jlen, M_TEMP, M_WAITOK | M_ZERO);
+			memcpy(join->ssid.ssid, ssid, ssidlen);
+			join->ssid.len = htole32(ssidlen);
+			memcpy(join->assoc.bssid, in->in_bssid,
+			    sizeof(join->assoc.bssid));
+			if (cs != 0) {
+				join->assoc.chanspec_num = htole32(1);
+				join->assoc.chanspec_list[0] = htole16(cs);
+			}
+			bwfm_fwvar_cmd_set_data(sc, BWFM_C_SET_SSID, join,
+			    jlen);
+			free(join, M_TEMP, jlen);
+		}
+		free(params, M_TEMP, len);
 	}
 }""")
 

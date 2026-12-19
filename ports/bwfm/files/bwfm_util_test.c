@@ -671,17 +671,8 @@ test_cis(void)
 	    "multicast MAC dropped");
 }
 
-/*
- * revision 12: the device checks need a real SROM image as a C table
- * (files/bwfm_srom12_mbp143.h, uint16_t srom12_mbp143[512], MAC address
- * replaced by 00:00:5e:00:53:01).  The image is board data of one machine
- * and is not in this repository: dump your own with the driver's shadow
- * dump to run them.  Without it only the format checks run.
- */
-#if __has_include("bwfm_srom12_mbp143.h")
+/* revision 12: the MacBook Pro 14,3 image (MAC address replaced) */
 #include "bwfm_srom12_mbp143.h"
-#define	HAVE_SROM12_IMAGE	1
-#endif
 
 static void
 test_srom12(void)
@@ -690,7 +681,6 @@ test_srom12(void)
 	uint8_t s[BWFM_SROM12_BYTES], mac[6];
 	int i, n;
 
-#ifdef HAVE_SROM12_IMAGE
 	for (i = 0; i < 512; i++)
 		srom_put16(s, 2 * i, srom12_mbp143[i]);
 	CHECK(bwfm_srom_check(s, BWFM_SROM11_BYTES) != 11, "not revision 11");
@@ -835,18 +825,6 @@ test_srom12(void)
 		    strcmp(t2, "aa2g=3\naa5g=3") == 0, "unterminated line");
 	}
 
-	srom_seal(s, sizeof (s));
-	CHECK(bwfm_srom12_nvram(s, sizeof (s), 0x14e4, txt, 2000, mac) == -1,
-	    "small buffer");
-#else
-	(void) memset(s, 0, sizeof (s));
-	srom_put16(s, 2 * 64, 0x9999);			/* signature */
-	srom_put16(s, sizeof (s) - 2, 0x000c);		/* revision 12 */
-	(void) printf("bwfm_util_test: no revision 12 SROM image, "
-	    "device checks skipped\n");
-	(void) i; (void) n; (void) txt;
-#endif
-
 	s[2 * 64] = 0x77;
 	CHECK(bwfm_srom12_check(s, sizeof (s)) == -1, "wrong signature");
 	srom_put16(s, 2 * 64, 0x9999);
@@ -854,10 +832,49 @@ test_srom12(void)
 	CHECK(bwfm_srom12_check(s, sizeof (s)) == -1, "bad CRC");
 	srom_seal(s, sizeof (s));
 	CHECK(bwfm_srom12_check(s, sizeof (s)) == 1, "good CRC");
+	CHECK(bwfm_srom12_nvram(s, sizeof (s), 0x14e4, txt, 2000, mac) == -1,
+	    "small buffer");
 	srom_put16(s, 2 * 72, 0x0100);			/* multicast */
 	srom_seal(s, sizeof (s));
 	CHECK(bwfm_srom12_nvram(s, sizeof (s), 0x14e4, txt, sizeof (txt),
 	    mac) == -1, "multicast MAC refused");
+}
+
+/* bwfm_nvram_board: a file for another board, values from this SROM */
+static void
+test_nvram_board(void)
+{
+	static char txt[BWFM_SROM_NVRAM_MAX], out[512];
+	/* converted form: NUL-separated, as bwfm_nvram_convert leaves it */
+	static const char file[] = "sromrev=11\0boardflags3=0x00000300\0"
+	    "femctrl=2\0maxp2ga1=60\0\0\0";
+	uint8_t s[BWFM_SROM12_BYTES], mac[6];
+	int i, n, m;
+
+	for (i = 0; i < 512; i++)
+		srom_put16(s, 2 * i, srom12_mbp143[i]);
+	n = bwfm_srom12_nvram(s, sizeof (s), 0x14e4, txt, sizeof (txt), mac);
+	CHECK(n > 0, "SROM text");
+	CHECK(has_line(txt, "boardflags3=0xa000005"), "SROM boardflags3");
+	m = bwfm_nvram_board((const uint8_t *)file, sizeof (file) - 1, txt, n,
+	    out, sizeof (out));
+	CHECK(m > 0 && m == (int)strlen(out), "merged");
+	CHECK(has_line(out, "sromrev=11"), "file variables kept");
+	CHECK(has_line(out, "femctrl=2"), "femctrl kept");
+	/* only the subtype bits: 0x0a000000 stops the firmware */
+	CHECK(has_line(out, "boardflags3=0x305"), "FEM subtype from SROM");
+	CHECK(has_line(out, "maxp2ga0=80") && has_line(out, "maxp2ga2=80"),
+	    "maxp2ga from SROM");
+	CHECK(has_line(out, "maxp2ga1=60") && !has_line(out, "maxp2ga1=80"),
+	    "the file's maxp2ga1 kept");
+	CHECK(has_line(out, "maxp5ga0=72,72,72,72") &&
+	    has_line(out, "maxp5ga2=72,72,72,72"), "maxp5ga from SROM");
+	CHECK(bwfm_nvram_board((const uint8_t *)file, sizeof (file) - 1, txt,
+	    n, out, 40) == -1, "too small");
+	m = bwfm_nvram_board((const uint8_t *)file, sizeof (file) - 1, "", 0,
+	    out, sizeof (out));
+	CHECK(m > 0 && has_line(out, "boardflags3=0x00000300") &&
+	    !has_line(out, "maxp2ga0=80"), "no SROM text: the file as it is");
 }
 
 int
@@ -872,6 +889,7 @@ main(void)
 	test_srom();
 	test_cis();
 	test_srom12();
+	test_nvram_board();
 
 	(void) printf("bwfm_util_test: %d checks, %d failed\n", checks,
 	    failures);

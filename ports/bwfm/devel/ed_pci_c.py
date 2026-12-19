@@ -1062,7 +1062,7 @@ e.rep("""		host_cap = sc->sc_shared_version;
 e.rep("""int		 bwfm_pci_read_otp(struct bwfm_pci_softc *);
 """, """int		 bwfm_pci_read_otp(struct bwfm_pci_softc *);
 int		 bwfm_pci_srom_nvram(struct bwfm_pci_softc *, u_char **,
-		    size_t *, size_t *, uint8_t *);
+		    size_t *, size_t *, uint8_t *, char **, int *);
 extern int	 bwfm_nvram_mode;
 """)
 e.rep("""	    &nvram, &nvsize, &nvlen) != 0)
@@ -1071,21 +1071,62 @@ e.rep("""	    &nvram, &nvsize, &nvlen) != 0)
 		return 1;
 	if (bwfm->sc_chip.ch_chip == BRCM_CC_43602_CHIP_ID &&
 	    bwfm_nvram_mode == BWFM_NVRAM_FILE) {
-		/* the installed NVRAM file with the board's MAC address */
+		/*
+		 * the installed NVRAM file with the board's own MAC address,
+		 * front-end subtype and maximum power from its SROM
+		 * (bwfm_nvram_board)
+		 */
+		char *stxt = NULL, *btxt;
+		int slen = 0, blen;
+		u_char *bnv = NULL;
+		size_t bsize, blenc;
+
 		if (nvram == NULL)
 			printf("%s: NVRAM mode 6: no NVRAM file, firmware "
 			    "defaults\\n", DEVNAME(sc));
 		else if (bwfm_pci_srom_nvram(sc, NULL, NULL, NULL,
-		    srommac) != 0 ||
+		    srommac, &stxt, &slen) != 0 ||
 		    bwfm_nvram_setmac(nvram, nvlen, srommac) != 0)
 			printf("%s: NVRAM mode 6: the file as it is (no board "
 			    "MAC address, or no 17-character macaddr)\\n",
 			    DEVNAME(sc));
-		else
-			printf("%s: NVRAM mode 6: the file with MAC "
-			    "%02x:%02x:%02x:%02x:%02x:%02x\\n", DEVNAME(sc),
-			    srommac[0], srommac[1], srommac[2], srommac[3],
-			    srommac[4], srommac[5]);
+		else {
+			/* the variables without the length token at the end */
+			btxt = malloc(nvlen + 256, M_TEMP, M_WAITOK);
+			blen = nvlen > 4 ? bwfm_nvram_board(nvram, nvlen - 4,
+			    stxt, slen, btxt, nvlen + 256) : -1;
+			if (blen > 0) {
+				bsize = blen;
+				bnv = malloc(bsize, M_DEVBUF, M_WAITOK);
+				memcpy(bnv, btxt, bsize);
+				if (bwfm_nvram_convert(0, &bnv, &bsize,
+				    &blenc) != 0) {
+					free(bnv, M_DEVBUF, blen);
+					blen = -1;
+				}
+			}
+			free(btxt, M_TEMP, nvlen + 256);
+			if (blen > 0) {
+				free(nvram, M_DEVBUF, nvsize);
+				nvram = bnv;
+				nvsize = bsize;
+				nvlen = blenc;
+				printf("%s: NVRAM mode 6: the file with MAC "
+				    "%02x:%02x:%02x:%02x:%02x:%02x and the "
+				    "board's front-end subtype and maximum "
+				    "power (%d bytes)\\n", DEVNAME(sc),
+				    srommac[0], srommac[1], srommac[2],
+				    srommac[3], srommac[4], srommac[5],
+				    (int)nvlen);
+			} else
+				printf("%s: NVRAM mode 6: the file with MAC "
+				    "%02x:%02x:%02x:%02x:%02x:%02x (board "
+				    "values not merged)\\n", DEVNAME(sc),
+				    srommac[0], srommac[1], srommac[2],
+				    srommac[3], srommac[4], srommac[5]);
+		}
+		if (stxt != NULL)
+			free(stxt, M_TEMP, BWFM_SROM_NVRAM_MAX);
 	} else if (bwfm->sc_chip.ch_chip == BRCM_CC_43602_CHIP_ID) {
 		if (nvram != NULL) {
 			printf("%s: NVRAM file not used (bwfm_nvram_mode "
@@ -1095,7 +1136,7 @@ e.rep("""	    &nvram, &nvsize, &nvlen) != 0)
 			nvsize = nvlen = 0;
 		}
 		if (bwfm_pci_srom_nvram(sc, &nvram, &nvsize, &nvlen,
-		    srommac) != 0)
+		    srommac, NULL, NULL) != 0)
 			printf("%s: no NVRAM, firmware defaults\\n",
 			    DEVNAME(sc));
 	}
@@ -1242,7 +1283,7 @@ bwfm_pci_shadow_dump(struct bwfm_pci_softc *sc, const char *view,
 
 int
 bwfm_pci_srom_nvram(struct bwfm_pci_softc *sc, u_char **nvram,
-    size_t *nvsize, size_t *nvlen, uint8_t *macp)
+    size_t *nvsize, size_t *nvlen, uint8_t *macp, char **txtp, int *txtlenp)
 {
 	static const char *viewname[2] = { "SROM shadow", "OTP shadow" };
 	struct bwfm_softc *bwfm = (void *)sc;
@@ -1392,8 +1433,16 @@ bwfm_pci_srom_nvram(struct bwfm_pci_softc *sc, u_char **nvram,
 
 	memcpy(macp, mac, sizeof (mac));
 	if (nvram == NULL) {
-		/* the MAC address only (bwfm_nvram_mode 6) */
-		free(txt, M_TEMP, BWFM_SROM_NVRAM_MAX);
+		/*
+		 * bwfm_nvram_mode 6: the MAC address, and the SROM text
+		 * (BWFM_SROM_NVRAM_MAX bytes, the caller frees it) when
+		 * asked for
+		 */
+		if (txtp != NULL) {
+			*txtp = txt;
+			*txtlenp = n;
+		} else
+			free(txt, M_TEMP, BWFM_SROM_NVRAM_MAX);
 		return 0;
 	}
 

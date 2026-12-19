@@ -158,6 +158,21 @@ int	bwfm_srom12_check(const uint8_t *, size_t);
 int	bwfm_nvram_filter(char *, int, int);
 int	bwfm_nvram_r11_header(char *, int, size_t, int, uint16_t, uint16_t);
 int	bwfm_nvram_setmac(uint8_t *, size_t, const uint8_t *);
+/*
+ * bwfm_nvram_board: an NVRAM file's variables (nv, nvlen: NUL-separated
+ * as bwfm_nvram_convert leaves them, or newline-separated text) as text
+ * in out, with the values that belong to this board taken from its own
+ * SROM text (srom, slen: "name=value\n" lines): the front-end control
+ * subtype, boardflags3 bits 0-2 (Broadcom BFL3_FEMCTRL_SUB; the other
+ * boardflags3 bits stay the file's), and the maximum TX power,
+ * maxp2ga<n> and maxp5ga<n> (the first four 5 GHz subbands of the SROM's
+ * maxp5gb<0-3>a<n>) where the file has none.  A file for another board
+ * with the wrong subtype leaves 5 GHz authentication unanswered (the AP
+ * never hears the frames).  Returns the text length, or -1 when out is
+ * too small.
+ */
+int	bwfm_nvram_board(const uint8_t *, size_t, const char *, int, char *,
+	    size_t);
 int	bwfm_srom12_nvram(const uint8_t *, size_t, uint16_t, char *, size_t,
 	    uint8_t *);
 

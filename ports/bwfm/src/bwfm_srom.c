@@ -1130,3 +1130,144 @@ bwfm_nvram_setmac(uint8_t *nv, size_t len, const uint8_t *mac)
 	}
 	return (-1);
 }
+
+/* the value of "name=" in text of "name=value\n" lines, or NULL */
+static const char *
+bwfm_txtval(const char *t, int len, const char *name, int *vlen)
+{
+	size_t k = strlen(name);
+	int i, e;
+
+	for (i = 0; i < len; i = e + 1) {
+		for (e = i; e < len && t[e] != '\n'; e++)
+			;
+		if ((size_t)(e - i) > k && memcmp(t + i, name, k) == 0 &&
+		    t[i + k] == '=') {
+			*vlen = e - i - (int)k - 1;
+			return (t + i + k + 1);
+		}
+	}
+	return (NULL);
+}
+
+/* an unsigned number, 0x hex or decimal; -1 if it is none */
+static long
+bwfm_txtnum(const char *v, int len)
+{
+	long n = 0;
+	int i = 0, base = 10, d;
+
+	if (len > 2 && v[0] == '0' && (v[1] == 'x' || v[1] == 'X')) {
+		base = 16;
+		i = 2;
+	}
+	if (i >= len)
+		return (-1);
+	for (; i < len; i++) {
+		if (v[i] >= '0' && v[i] <= '9')
+			d = v[i] - '0';
+		else if (base == 16 && v[i] >= 'a' && v[i] <= 'f')
+			d = v[i] - 'a' + 10;
+		else if (base == 16 && v[i] >= 'A' && v[i] <= 'F')
+			d = v[i] - 'A' + 10;
+		else
+			return (-1);
+		n = n * base + d;
+		if (n > 0xffffffffL)
+			return (-1);
+	}
+	return (n);
+}
+
+/* append one "name=value\n" line; -1 if it does not fit */
+static int
+bwfm_txtput(char *out, size_t osize, size_t *o, const char *name,
+    const char *v, int vlen)
+{
+	size_t k = strlen(name);
+
+	if (*o + k + 1 + (size_t)vlen + 2 > osize)
+		return (-1);
+	(void) memcpy(out + *o, name, k);
+	out[*o + k] = '=';
+	(void) memcpy(out + *o + k + 1, v, vlen);
+	*o += k + 1 + vlen;
+	out[(*o)++] = '\n';
+	return (0);
+}
+
+int
+bwfm_nvram_board(const uint8_t *nv, size_t nvlen, const char *srom, int slen,
+    char *out, size_t osize)
+{
+	const char *v, *line;
+	char name[16], val[64];
+	size_t i, e, k, o = 0;
+	long sb3 = -1, fb3;
+	int vl, c, b, n, have2[3] = { 0 }, have5[3] = { 0 };
+
+	if ((v = bwfm_txtval(srom, slen, "boardflags3", &vl)) != NULL)
+		sb3 = bwfm_txtnum(v, vl);
+	for (i = 0; i < nvlen; i = e + 1) {
+		for (e = i; e < nvlen && nv[e] != '\0' && nv[e] != '\n'; e++)
+			;
+		if (e == i)
+			continue;
+		line = (const char *)nv + i;
+		k = 12;		/* "boardflags3=" */
+		if (sb3 >= 0 && e - i > k &&
+		    memcmp(line, "boardflags3=", k) == 0 &&
+		    (fb3 = bwfm_txtnum(line + k, (int)(e - i - k))) >= 0) {
+			n = snprintf(val, sizeof (val), "0x%lx",
+			    (fb3 & ~0x7L) | (sb3 & 0x7L));
+			if (bwfm_txtput(out, osize, &o, "boardflags3", val,
+			    n) != 0)
+				return (-1);
+			continue;
+		}
+		for (c = 0; c < 3; c++) {
+			(void) snprintf(name, sizeof (name), "maxp2ga%d=", c);
+			if (e - i > strlen(name) &&
+			    memcmp(line, name, strlen(name)) == 0)
+				have2[c] = 1;
+			(void) snprintf(name, sizeof (name), "maxp5ga%d=", c);
+			if (e - i > strlen(name) &&
+			    memcmp(line, name, strlen(name)) == 0)
+				have5[c] = 1;
+		}
+		if (o + (e - i) + 2 > osize)
+			return (-1);
+		(void) memcpy(out + o, line, e - i);
+		o += e - i;
+		out[o++] = '\n';
+	}
+	for (c = 0; c < 3; c++) {
+		(void) snprintf(name, sizeof (name), "maxp2ga%d", c);
+		if (!have2[c] &&
+		    (v = bwfm_txtval(srom, slen, name, &vl)) != NULL &&
+		    bwfm_txtput(out, osize, &o, name, v, vl) != 0)
+			return (-1);
+	}
+	for (c = 0; c < 3; c++) {
+		if (have5[c])
+			continue;
+		for (b = 0, n = 0; b < 4; b++) {
+			(void) snprintf(name, sizeof (name), "maxp5gb%da%d", b,
+			    c);
+			if ((v = bwfm_txtval(srom, slen, name, &vl)) == NULL ||
+			    n + vl + 2 > (int)sizeof (val))
+				break;
+			if (b > 0)
+				val[n++] = ',';
+			(void) memcpy(val + n, v, vl);
+			n += vl;
+		}
+		(void) snprintf(name, sizeof (name), "maxp5ga%d", c);
+		if (b == 4 && bwfm_txtput(out, osize, &o, name, val, n) != 0)
+			return (-1);
+	}
+	if (o >= osize)
+		return (-1);
+	out[o] = '\0';
+	return ((int)o);
+}

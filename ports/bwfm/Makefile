@@ -84,13 +84,13 @@ OBSD_FILES=	\
   sys/dev/pci/if_bwfm_pci.h:0271c0abd035a766726c8ed03be6ca8942157fc184df27e16abd3608378864fe \
   share/man/man4/bwfm.4:edf268f55dc66a6ac4eb4be6210ce63dd4b1125f0abbbcb174a6aa422dd35c9f
 
-GATE_COMMIT=		86a9cb68d293e6bd09ccd6d2a4317936f4b7ac91
-GATE_SHORT=		86a9cb68d2
-OSNET_VERSION=		0.5.11-2026.0.0.23520
+GATE_COMMIT=		e01f147723b8178eb9cd2b9d1180aee637d00ac7
+GATE_SHORT=		e01f147723
+OSNET_VERSION=		0.5.11-2026.0.0.23572
 GATE_SRC=		illumos-gate-$(GATE_COMMIT)
 GATE_ARCHIVE=		$(GATE_SRC).tar.gz
 GATE_ARCHIVE_HASH=	\
-	sha256:df3d329bb27d0af7714cbfd63d113b636bf7716591254b86b81852a6891e0be6
+	sha256:89848dce1aee858fd8f2bc1274425413c920344014c46fa67e5835594e624dec
 GATE_ARCHIVE_URL=	\
 	https://github.com/illumos/illumos-gate/archive/$(GATE_COMMIT).tar.gz
 
@@ -137,7 +137,7 @@ GATE_ARCHIVE_URL=	\
 # 23520.4: the diagnostics of 23520.2/.3 and the attach messages (chip,
 # firmware files, NVRAM, firmware up, address) to the log only, not the
 # console; one link-up line, the full report with bwfm_rate_log
-PKG_VERSION=		$(OSNET_VERSION).8
+PKG_VERSION=		$(OSNET_VERSION).2
 REPO?=			$(HOME)/oi-local-repo
 GATE?=			$(HOME)/src/oi-userland/tools/oi-manifest-gate
 ARCHIVE_DIR?=		$(HOME)/src/oi-userland/archives
@@ -261,7 +261,8 @@ $(BUILD_DIR)/bwfm: $(OBJS:%=$(BUILD_DIR)/%)
 TEST_CFLAGS=	-m64 -O1 -g -std=gnu99 -Wall -Werror -Wno-unused-function \
 		-Wno-sign-compare
 $(BUILD_DIR)/bwfm_util_test: files/bwfm_util_test.c $(SRC)/bwfm_util.c \
-    $(SRC)/bwfm_srom.c $(SRC)/bwfm_util.h $(SRC)/bwfm_srom12_tbl.h
+    $(SRC)/bwfm_srom.c $(SRC)/bwfm_util.h $(SRC)/bwfm_srom12_tbl.h \
+    files/bwfm_srom12_mbp143.h
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(TEST_CFLAGS) -I$(SRC) -o $(@:$(CURDIR)/%=%) \
 	    files/bwfm_util_test.c $(SRC)/bwfm_util.c $(SRC)/bwfm_srom.c
